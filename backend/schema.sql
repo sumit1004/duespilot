@@ -1,0 +1,220 @@
+CREATE TABLE IF NOT EXISTS users (
+  id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+  name VARCHAR(100) NOT NULL,
+  email VARCHAR(254) NOT NULL UNIQUE,
+  password_hash VARCHAR(100) NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS businesses (
+  id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+  user_id INT UNSIGNED NOT NULL UNIQUE,
+  name VARCHAR(150) NOT NULL,
+  demo BOOLEAN NOT NULL DEFAULT FALSE,
+  mailbox VARCHAR(254) UNIQUE,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS business_settings (
+  business_id INT UNSIGNED NOT NULL PRIMARY KEY,
+  active BOOLEAN NOT NULL DEFAULT TRUE,
+  interval_days SMALLINT UNSIGNED NOT NULL DEFAULT 3,
+  max_reminders SMALLINT UNSIGNED NOT NULL DEFAULT 3,
+  tone ENUM('Professional','Friendly','Firm') NOT NULL DEFAULT 'Professional',
+  language ENUM('English','Hindi') NOT NULL DEFAULT 'English',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS buyers (
+  id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+  business_id INT UNSIGNED NOT NULL,
+  name VARCHAR(150) NOT NULL,
+  email VARCHAR(254) NOT NULL,
+  UNIQUE KEY(id,business_id),
+  INDEX(business_id,email),
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS invoices (
+  id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+  business_id INT UNSIGNED NOT NULL,
+  buyer_id INT UNSIGNED NOT NULL,
+  number VARCHAR(64) NOT NULL,
+  issued DATE NOT NULL,
+  due DATE NOT NULL,
+  total DECIMAL(14,2) NOT NULL,
+  opening_paid DECIMAL(14,2) NOT NULL DEFAULT 0,
+  notes TEXT NOT NULL,
+  paused BOOLEAN NOT NULL DEFAULT FALSE,
+  archived BOOLEAN NOT NULL DEFAULT FALSE,
+  UNIQUE KEY(business_id,number),
+  UNIQUE KEY(id,business_id),
+  INDEX(business_id,archived,due),
+  CHECK(total>0 AND opening_paid>=0 AND opening_paid<=total),
+  CHECK(due>=issued),
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  FOREIGN KEY(buyer_id,business_id) REFERENCES buyers(id,business_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS documents (
+  id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+  business_id INT UNSIGNED NOT NULL,
+  invoice_id INT UNSIGNED,
+  name VARCHAR(180) NOT NULL,
+  kind ENUM('Original','Evidence','Receipt','Report') NOT NULL,
+  mime VARCHAR(80) NOT NULL,
+  bytes MEDIUMBLOB NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE CASCADE,
+  FOREIGN KEY(invoice_id,business_id) REFERENCES invoices(id,business_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS payments (
+  id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+  business_id INT UNSIGNED NOT NULL,
+  invoice_id INT UNSIGNED NOT NULL,
+  amount DECIMAL(14,2) NOT NULL CHECK(amount>0),
+  paid_on DATE NOT NULL,
+  method VARCHAR(48) NOT NULL,
+  reference VARCHAR(120),
+  document_id INT UNSIGNED,
+  request_key VARCHAR(80) NOT NULL,
+  UNIQUE KEY(business_id,request_key),
+  UNIQUE KEY(invoice_id,reference),
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  FOREIGN KEY (invoice_id,business_id) REFERENCES invoices(id,business_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS emails (
+  id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+  business_id INT UNSIGNED NOT NULL,
+  invoice_id INT UNSIGNED NOT NULL,
+  direction ENUM('Incoming','Outgoing') NOT NULL,
+  transport ENUM('Simulated','Gmail') NOT NULL,
+  address VARCHAR(254) NOT NULL,
+  subject VARCHAR(250) NOT NULL,
+  body TEXT NOT NULL,
+  message_id VARCHAR(400) NOT NULL,
+  document_id INT UNSIGNED,
+  analysis ENUM('Pending','Done','Review') NOT NULL DEFAULT 'Done',
+  UNIQUE KEY(business_id,message_id),
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  FOREIGN KEY (invoice_id,business_id) REFERENCES invoices(id,business_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS email_documents (
+  email_id INT UNSIGNED NOT NULL,
+  document_id INT UNSIGNED NOT NULL,
+  PRIMARY KEY(email_id,document_id),
+  FOREIGN KEY(email_id) REFERENCES emails(id) ON DELETE CASCADE,
+  FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS approvals (
+  id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+  business_id INT UNSIGNED NOT NULL,
+  invoice_id INT UNSIGNED NOT NULL,
+  kind ENUM('Reminder','Document','Clarification') NOT NULL,
+  address VARCHAR(254) NOT NULL,
+  subject VARCHAR(250) NOT NULL,
+  body TEXT NOT NULL,
+  reason VARCHAR(600) NOT NULL,
+  document_id INT UNSIGNED,
+  balance DECIMAL(14,2) NOT NULL,
+  version INT NOT NULL DEFAULT 1,
+  state ENUM('Pending','Sending','Accepted','Simulated','Rejected','Cancelled','Uncertain') NOT NULL DEFAULT 'Pending',
+  transport ENUM('Simulated','Gmail') NOT NULL,
+  smtp_result VARCHAR(500),
+  INDEX(business_id,state),
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  FOREIGN KEY (invoice_id,business_id) REFERENCES invoices(id,business_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS email_reconciliations (
+  approval_id INT UNSIGNED PRIMARY KEY,
+  business_id INT UNSIGNED NOT NULL,
+  outcome ENUM('Found in Sent','No submission found') NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY(approval_id) REFERENCES approvals(id) ON DELETE CASCADE,
+  FOREIGN KEY(business_id) REFERENCES businesses(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS payment_commitments (
+  id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+  business_id INT UNSIGNED NOT NULL,
+  invoice_id INT UNSIGNED NOT NULL,
+  amount DECIMAL(14,2) NOT NULL,
+  promised_on DATE NOT NULL,
+  state ENUM('Promised','Met','Missed','Review') NOT NULL DEFAULT 'Promised',
+  UNIQUE KEY(invoice_id,promised_on,amount),
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  FOREIGN KEY (invoice_id,business_id) REFERENCES invoices(id,business_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS followup_tasks (
+  id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+  business_id INT UNSIGNED NOT NULL,
+  invoice_id INT UNSIGNED NOT NULL,
+  kind ENUM('Reminder','Commitment','Verification','Dispute','Clarification','Missed commitment') NOT NULL,
+  due DATE NOT NULL,
+  detail VARCHAR(1000) NOT NULL,
+  state ENUM('Pending','Completed','Cancelled') NOT NULL DEFAULT 'Pending',
+  task_key VARCHAR(180) NOT NULL,
+  UNIQUE KEY(invoice_id,task_key),
+  INDEX(state,due),
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  FOREIGN KEY (invoice_id,business_id) REFERENCES invoices(id,business_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS agent_runs (
+  id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+  business_id INT UNSIGNED NOT NULL,
+  invoice_id INT UNSIGNED NOT NULL,
+  trigger_name VARCHAR(50) NOT NULL,
+  state ENUM('Running','Completed','Failed') NOT NULL DEFAULT 'Running',
+  summary VARCHAR(1000),
+  email_id INT UNSIGNED,
+  UNIQUE KEY(email_id),
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  FOREIGN KEY (invoice_id,business_id) REFERENCES invoices(id,business_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS agent_actions (
+  id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+  business_id INT UNSIGNED NOT NULL,
+  invoice_id INT UNSIGNED NOT NULL,
+  run_id INT UNSIGNED,
+  tool VARCHAR(64) NOT NULL,
+  arguments JSON,
+  result JSON,
+  summary VARCHAR(1000) NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  FOREIGN KEY (invoice_id,business_id) REFERENCES invoices(id,business_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS email_sync_state (
+  business_id INT UNSIGNED NOT NULL PRIMARY KEY,
+  uid_validity VARCHAR(32),
+  last_uid BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  last_success DATETIME,
+  error VARCHAR(300),
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS sessions (
+  session_id VARCHAR(128) COLLATE utf8mb4_bin PRIMARY KEY,
+  expires INT UNSIGNED NOT NULL,
+  data MEDIUMTEXT,
+  INDEX(expires)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE OR REPLACE VIEW invoice_balances AS
+SELECT i.*, b.name buyer, b.email, COALESCE(p.verified,0.00) verified,
+ i.total-i.opening_paid-COALESCE(p.verified,0.00) outstanding
+FROM invoices i JOIN buyers b ON b.id=i.buyer_id AND b.business_id=i.business_id
+LEFT JOIN (SELECT invoice_id, SUM(amount) verified FROM payments GROUP BY invoice_id) p ON p.invoice_id=i.id;
+

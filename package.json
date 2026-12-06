@@ -1,0 +1,52 @@
+{
+  "name": "duespilot-ai",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.js",
+    "build": "vite build frontend",
+    "start": "node backend/server.js",
+    "db:local": "node scripts/local-mysql.js",
+    "db:init": "node backend/scripts/init.js",
+    "db:bind-mailbox": "node backend/scripts/bind.js",
+    "db:seed": "node backend/scripts/seed.js",
+    "test": "node --test tests/*.test.js",
+    "test:integration": "node --test tests/integration.js tests/transport.integration.js",
+    "test:browser": "node tests/browser.js",
+    "test:ai": "node tests/live-ai.js",
+    "test:mail": "node backend/scripts/check-mail.js"
+  },
+  "dependencies": {
+    "@google/genai": "^3.7.0",
+    "@playwright/test": "^1.65.2",
+    "@vitejs/plugin-react": "^6.3.1",
+    "bcryptjs": "^3.0.3",
+    "csv-parse": "^7.0.3",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.5",
+    "express-session": "^1.19.0",
+    "helmet": "^8.3.0",
+    "imapflow": "^2.12.2",
+    "lucide-react": "^1.88.0",
+    "mailparser": "^3.15.2",
+    "multer": "^2.5.0",
+    "mysql2": "^3.26.1",
+    "node-cron": "^4.6.0",
+    "nodemailer": "^10.6.4",
+    "pdf-parse": "^2.4.5",
+    "pdfkit": "^0.21.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router-dom": "^7.18.7",
+    "supertest": "^7.3.2",
+    "vite": "^8.4.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "prettier": "^3.10.2"
+  }
+}

@@ -1,0 +1,4 @@
+number,buyer,email,issued,due,total,opening_paid,currency,notes
+NL-1042,Forma Studio,accounts1@example.invalid,2026-11-02,2026-11-19,68400,0,INR,Fictional sample
+NL-1043,Olive & Oak,accounts2@example.invalid,2026-11-02,2026-11-28,42800,0,INR,Fictional sample
+NL-1044,Meridian Works,accounts3@example.invalid,2026-11-02,2026-11-14,96500,0,INR,Fictional sample

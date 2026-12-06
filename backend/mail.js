@@ -1,0 +1,389 @@
+import nodemailer from 'nodemailer'
+import { ImapFlow } from 'imapflow'
+import { simpleParser } from 'mailparser'
+import { randomUUID, createHash } from 'node:crypto'
+import { env, one, query, tx, exclusive, requireThat, fail, activity } from './db.js'
+import { invoice, settings, cancelDrafts, reminder, task } from './ledger.js'
+import { today, cents, reminderBlock, shiftDate } from './domain.js'
+import { checkLive, mode, permitted } from './transport.js'
+import { runAgent } from './agent.js'
+import { upload } from './files.js'
+const auth = () => ({ user: env.EMAIL_USER, pass: env.EMAIL_APP_PASSWORD })
+const smtp = () =>
+  nodemailer.createTransport({
+    host: 'smtp.gmail.com',
+    port: 465,
+    secure: true,
+    auth: auth(),
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 20000,
+    disableFileAccess: true,
+    disableUrlAccess: true,
+  })
+const imap = () =>
+  new ImapFlow({
+    host: 'imap.gmail.com',
+    port: 993,
+    secure: true,
+    auth: auth(),
+    logger: false,
+    connectionTimeout: 12000,
+    socketTimeout: 30000,
+  })
+export async function testMailbox(s) {
+  checkLive(s)
+  return probeCredentials()
+}
+export async function probeCredentials() {
+  requireThat(
+    env.EMAIL_USER && env.EMAIL_APP_PASSWORD,
+    409,
+    'Set Gmail credentials in backend/.env.',
+  )
+  const results = await Promise.allSettled([
+    smtp().verify(),
+    (async () => {
+      const c = imap()
+      c.on('error', () => {})
+      try {
+        await c.connect()
+      } finally {
+        await c.logout().catch(() => {})
+      }
+    })(),
+  ])
+  return Object.fromEntries(
+    ['SMTP', 'IMAP'].map((k, i) => [
+      k,
+      results[i].status === 'fulfilled' ? 'Connected' : 'Connection failed',
+    ]),
+  )
+}
+async function validateDraft(db, b, d) {
+  const i = await invoice(b, d.invoice_id, db, true),
+    s = await settings(b, db)
+  requireThat(
+    !i.archived &&
+      !i.paused &&
+      s.active &&
+      cents(i.outstanding) > 0n &&
+      cents(i.outstanding) === cents(d.balance),
+    409,
+    'Invoice changed or reminders are paused.',
+  )
+  requireThat(
+    i.email === d.address && mode(s) === d.transport,
+    409,
+    'Recipient or transport changed. Generate a new draft.',
+  )
+  if (d.kind === 'Reminder') {
+    const blocked = reminderBlock(i, s)
+    requireThat(!blocked, 409, blocked)
+  }
+  if (d.transport === 'Gmail') checkLive(s, i.email)
+  let attachment
+  if (d.document_id) {
+    attachment = await one(
+      "SELECT name,bytes,mime FROM documents WHERE id=? AND invoice_id=? AND business_id=? AND kind='Original'",
+      [d.document_id, i.id, b],
+      db,
+    )
+    requireThat(attachment, 409, 'Original invoice attachment unavailable.')
+  }
+  return { i, s, attachment }
+}
+export async function approve(b, id, version, makeTransport = smtp) {
+  const stub = await one('SELECT invoice_id FROM approvals WHERE business_id=? AND id=?', [b, id])
+  requireThat(stub, 404, 'Draft not found.')
+  const msgId = '<' + randomUUID() + '@duespilot.local>'
+  const d = await tx(async (db) => {
+    await invoice(b, stub.invoice_id, db, true)
+    const d = await one(
+      'SELECT * FROM approvals WHERE business_id=? AND id=? FOR UPDATE',
+      [b, id],
+      db,
+    )
+    requireThat(
+      d.state === 'Pending' && d.version === version,
+      409,
+      'Draft already processed or changed. Reload it.',
+    )
+    await validateDraft(db, b, d)
+    await query(
+      "UPDATE approvals SET state='Sending',smtp_result=? WHERE id=? AND business_id=?",
+      [msgId, id, b],
+      db,
+    )
+    return d
+  })
+  let submitting = false
+  try {
+    return await tx(async (db) => {
+      const { i, s, attachment } = await validateDraft(db, b, d)
+      let state = 'Simulated',
+        response = 'Simulated email event.'
+      if (d.transport === 'Gmail') {
+        submitting = true
+        const sent = await makeTransport().sendMail({
+          from: env.EMAIL_USER,
+          to: i.email,
+          subject: d.subject,
+          text: d.body,
+          messageId: msgId,
+          attachments: attachment
+            ? [
+                {
+                  filename: attachment.name,
+                  content: attachment.bytes,
+                  contentType: attachment.mime,
+                },
+              ]
+            : [],
+        })
+        requireThat(
+          sent.accepted?.some((a) => String(a).toLowerCase() === i.email),
+          502,
+          'SMTP did not accept the message.',
+        )
+        response = String(sent.response).slice(0, 500)
+        state = 'Accepted'
+      }
+      await query(
+        'INSERT INTO emails(business_id,invoice_id,direction,transport,address,subject,body,message_id,document_id) VALUES(?,?,?,?,?,?,?,?,?)',
+        [b, i.id, 'Outgoing', d.transport, i.email, d.subject, d.body, msgId, d.document_id],
+        db,
+      )
+      await query(
+        'UPDATE approvals SET state=?,smtp_result=? WHERE business_id=? AND id=?',
+        [state, response, b, id],
+        db,
+      )
+      if (d.kind === 'Reminder') await reminder(db, b, i.id, shiftDate(today(), s.interval_days))
+      await activity(
+        db,
+        b,
+        i.id,
+        'email_approved',
+        state === 'Accepted'
+          ? 'Approved email accepted by Gmail SMTP.'
+          : 'Approved email recorded in simulation.',
+      )
+      return { state }
+    })
+  } catch (e) {
+    await query("UPDATE approvals SET state=? WHERE id=? AND business_id=? AND state='Sending'", [
+      submitting ? 'Uncertain' : 'Cancelled',
+      id,
+      b,
+    ])
+    throw fail(
+      409,
+      submitting
+        ? 'SMTP submission is uncertain. Check the dedicated Sent mailbox before resolving.'
+        : e.status
+          ? e.message
+          : 'Approval failed. Review the invoice.',
+    )
+  }
+}
+export function matchMessage(candidates, from, subject, body, refs, outgoing) {
+  const allowed = candidates.filter((i) => i.email.toLowerCase() === from)
+  const linked = new Set(
+    outgoing.filter((e) => refs.includes(e.message_id)).map((e) => e.invoice_id),
+  )
+  const text = subject + '\n' + body
+  const literal = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return allowed
+    .filter(
+      (i) =>
+        linked.has(i.id) ||
+        new RegExp('(?<![a-zA-Z0-9_-])' + literal(i.number) + '(?![a-zA-Z0-9_-])', 'i').test(text),
+    )
+    .map((i) => i.id)
+}
+export async function persistIncoming(
+  db,
+  b,
+  id,
+  { address, subject, body, messageId, transport, at, attachments = [] },
+) {
+  const i = await invoice(b, id, db, true)
+  requireThat(i.email === address, 409, 'Buyer contact changed.')
+  const exists = await one(
+    'SELECT id FROM emails WHERE business_id=? AND message_id=?',
+    [b, messageId],
+    db,
+  )
+  if (exists) return null
+  const r = await query(
+    "INSERT INTO emails(business_id,invoice_id,direction,transport,address,subject,body,message_id,created_at,analysis) VALUES(?,?,'Incoming',?,?,?,?,?,?,?)",
+    [
+      b,
+      id,
+      transport,
+      address,
+      subject.slice(0, 250),
+      body.slice(0, 12000),
+      messageId,
+      at || new Date(),
+      i.financial === 'Paid' || i.archived ? 'Done' : 'Pending',
+    ],
+    db,
+  )
+  for (const part of attachments.slice(0, 8)) {
+    if (!part.content || part.content.length > 10 * 1024 * 1024) continue
+    let f
+    try {
+      f = upload({ buffer: part.content, originalname: part.filename || 'Buyer attachment' })
+    } catch {
+      continue
+    }
+    const doc = await query(
+      "INSERT INTO documents(business_id,invoice_id,name,kind,mime,bytes) VALUES(?,?,?,'Evidence',?,?)",
+      [b, id, f.name, f.mime, f.bytes],
+      db,
+    )
+    await query(
+      'INSERT INTO email_documents(email_id,document_id) VALUES(?,?)',
+      [r.insertId, doc.insertId],
+      db,
+    )
+  }
+  await cancelDrafts(db, b, id)
+  return r.insertId
+}
+export async function analyzePending(b) {
+  const s = await settings(b)
+  if (!s?.active) return
+  const rows = await query(
+    "SELECT e.id,e.invoice_id FROM emails e JOIN invoice_balances i ON i.id=e.invoice_id WHERE e.business_id=? AND e.analysis='Pending' AND i.archived=0 AND i.outstanding>0 ORDER BY e.id LIMIT 10",
+    [b],
+  )
+  for (const e of rows) {
+    try {
+      await runAgent(b, e.invoice_id, 'Reply', e.id)
+    } catch {
+      /* Run and review state are persisted by the agent. */
+    }
+  }
+}
+export async function syncInbox(b, makeClient = imap) {
+  return exclusive('duespilot:sync:' + b, async () => {
+    const s = await settings(b)
+    checkLive(s)
+    const client = makeClient()
+    client.on('error', () => {})
+    let imported = 0
+    try {
+      await client.connect()
+      const lock = await client.getMailboxLock('INBOX')
+      try {
+        const validity = String(client.mailbox.uidValidity)
+        await query('INSERT IGNORE INTO email_sync_state(business_id) VALUES(?)', [b])
+        const state = await one('SELECT * FROM email_sync_state WHERE business_id=?', [b])
+        const cursor = state.uid_validity === validity ? Number(state.last_uid) : 0
+        const candidates = await query(
+          'SELECT id,number,email FROM invoice_balances WHERE business_id=? AND archived=0',
+          [b],
+        )
+        const ids = client.mailbox.exists
+          ? await client.search({ uid: cursor + 1 + ':*' }, { uid: true })
+          : []
+        for (const uid of (ids || []).filter((v) => v > cursor).slice(0, 60)) {
+          const meta = await client.fetchOne(uid, { envelope: true, size: true }, { uid: true })
+          const sender = meta?.envelope?.from?.[0]?.address?.toLowerCase()
+          if (
+            meta &&
+            meta.size < 12 * 1024 * 1024 &&
+            sender &&
+            permitted(sender) &&
+            candidates.some((i) => i.email === sender)
+          ) {
+            const raw = await client.fetchOne(
+              uid,
+              { source: true, internalDate: true },
+              { uid: true },
+            )
+            if (raw) {
+              const msg = await simpleParser(raw.source, {
+                skipHtmlToText: true,
+                skipTextToHtml: true,
+                skipImageLinks: true,
+              })
+              const refs = [msg.inReplyTo, ...[msg.references || []].flat()]
+                .filter(Boolean)
+                .slice(0, 30)
+              const outgoing = refs.length
+                ? await query(
+                    "SELECT invoice_id,message_id FROM emails WHERE business_id=? AND direction='Outgoing' AND transport='Gmail' AND message_id IN (" +
+                      refs.map(() => '?').join(',') +
+                      ')',
+                    [b, ...refs],
+                  )
+                : []
+              const matches = matchMessage(
+                candidates,
+                sender,
+                msg.subject || '',
+                msg.text || '',
+                refs,
+                outgoing,
+              )
+              const messageId = (msg.messageId || 'uid:' + validity + ':' + uid).slice(0, 400)
+              if (matches.length === 1) {
+                const saved = await tx((db) =>
+                  persistIncoming(db, b, matches[0], {
+                    address: sender,
+                    subject: msg.subject || '',
+                    body:
+                      msg.text || 'Plain-text body unavailable. Please review the original email.',
+                    messageId,
+                    transport: 'Gmail',
+                    at: raw.internalDate,
+                    attachments: msg.attachments,
+                  }),
+                )
+                if (saved) imported++
+              } else if (matches.length > 1) {
+                for (const id of matches)
+                  await tx((db) =>
+                    task(
+                      db,
+                      b,
+                      id,
+                      'Clarification',
+                      today(),
+                      'Email references several invoices. Review the original mailbox thread.',
+                      'match:' + createHash('sha256').update(messageId).digest('hex'),
+                    ),
+                  )
+              }
+            }
+          }
+          await query('UPDATE email_sync_state SET uid_validity=?,last_uid=? WHERE business_id=?', [
+            validity,
+            uid,
+            b,
+          ])
+        }
+        await query(
+          'UPDATE email_sync_state SET last_success=UTC_TIMESTAMP(),error=NULL WHERE business_id=?',
+          [b],
+        )
+      } finally {
+        lock.release()
+      }
+    } catch {
+      await query(
+        "INSERT INTO email_sync_state(business_id,error) VALUES(?,'IMAP sync failed. Check mailbox settings.') ON DUPLICATE KEY UPDATE error=VALUES(error)",
+        [b],
+      )
+      throw fail(503, 'IMAP sync failed. Check mailbox settings.')
+    } finally {
+      await client.logout().catch(() => {})
+    }
+    await analyzePending(b)
+    return { imported }
+  })
+}

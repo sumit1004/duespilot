@@ -1,0 +1,86 @@
+import express from 'express'
+import helmet from 'helmet'
+import { rateLimit } from 'express-rate-limit'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { ZodError } from 'zod'
+import { existsSync } from 'node:fs'
+import { env, query, pool } from './db.js'
+import { auth } from './auth.js'
+import routes from './routes.js'
+import { startJobs } from './jobs.js'
+export function createApp() {
+  const app = express()
+  app.disable('x-powered-by')
+  if(env.COOKIE_SECURE==='true')app.set('trust proxy','loopback')
+  app.use(
+    helmet({
+      strictTransportSecurity: env.COOKIE_SECURE === 'true' ? undefined : false,
+      contentSecurityPolicy: { directives: { 'upgrade-insecure-requests': null } },
+    }),
+  )
+  app.use(
+    '/api',
+    rateLimit({
+      windowMs: 60000,
+      limit: 400,
+      standardHeaders: 'draft-7',
+      legacyHeaders: false,
+      message: { error: 'Too many requests.' },
+    }),
+  )
+  app.use(express.json({ limit: '2mb' }))
+  app.get('/health', async (req, res) => {
+    await query('SELECT 1')
+    res.json({ status: 'ready', database: 'connected' })
+  })
+  auth(app)
+  app.use('/api', routes)
+  app.use('/api', (req, res) => res.status(404).json({ error: 'Resource not found.' }))
+  const dist = fileURLToPath(new URL('../frontend/dist/', import.meta.url))
+  if (existsSync(dist)) {
+    app.use(express.static(dist))
+    app.get('/{*path}', (req, res) => res.sendFile('index.html', { root: dist }))
+  }
+  app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err)
+    if (err instanceof ZodError)
+      return res
+        .status(422)
+        .json({
+          error: err.issues
+            .map((i) => [i.path.join('.'), i.message].filter(Boolean).join(' — '))
+            .join('. '),
+        })
+    if (err.code === 'ER_DUP_ENTRY')
+      return res.status(409).json({ error: 'A record with these details already exists.' })
+    if (err.code === 'LIMIT_FILE_SIZE')
+      return res.status(413).json({ error: 'File exceeds the 10 MB limit.' })
+    if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid JSON.' })
+    const status = err.status >= 400 && err.status <= 599 ? err.status : 500
+    if (status === 500) console.error('Request failed', req.method, req.path, err.code || err.name)
+    res
+      .status(status)
+      .json({
+        error: status === 500 ? 'Request failed. Check the database connection.' : err.message,
+      })
+  })
+  return app
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await query('SELECT 1')
+  await query('DELETE FROM sessions WHERE expires<=UNIX_TIMESTAMP()')
+  const app = createApp(),
+    jobs = startJobs()
+  const server = app.listen(Number(env.PORT) || 5000, '127.0.0.1', () =>
+    console.log('DuesPilot API ready on loopback port ' + (env.PORT || 5000)),
+  )
+  const stop = () => {
+    jobs.stop()
+    server.close(async () => {
+      await pool.end()
+      process.exit(0)
+    })
+  }
+  process.on('SIGTERM', stop)
+  process.on('SIGINT', stop)
+}

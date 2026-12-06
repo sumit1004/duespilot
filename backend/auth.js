@@ -1,0 +1,150 @@
+import session from 'express-session'
+import bcrypt from 'bcryptjs'
+import { randomBytes } from 'node:crypto'
+import { z } from 'zod'
+import { rateLimit } from 'express-rate-limit'
+import { query, one, env, requireThat, tx } from './db.js'
+import { email, password } from './domain.js'
+import { workspace, newDemo } from './demo.js'
+const lifetime = 7 * 86400000
+class SessionStore extends session.Store {
+  get(id, cb) {
+    one('SELECT data FROM sessions WHERE session_id=? AND expires>UNIX_TIMESTAMP()', [id])
+      .then((r) => cb(null, r ? JSON.parse(r.data) : null))
+      .catch(cb)
+  }
+  set(id, v, cb) {
+    query(
+      'INSERT INTO sessions(session_id,expires,data) VALUES(?,?,?) ON DUPLICATE KEY UPDATE expires=VALUES(expires),data=VALUES(data)',
+      [id, Math.ceil(new Date(v.cookie.expires).getTime() / 1000), JSON.stringify(v)],
+    )
+      .then(() => cb?.())
+      .catch(cb)
+  }
+  destroy(id, cb) {
+    query('DELETE FROM sessions WHERE session_id=?', [id])
+      .then(() => cb?.())
+      .catch(cb)
+  }
+}
+const regenerate = (req) =>
+  new Promise((ok, bad) => req.session.regenerate((e) => (e ? bad(e) : ok())))
+const csrf = () => randomBytes(32).toString('hex')
+async function signIn(req, owner) {
+  await regenerate(req)
+  Object.assign(req.session, owner, { csrf: csrf() })
+  return profile(req)
+}
+async function profile(req) {
+  if (!req.session.user) return { user: null, csrf: req.session.csrf }
+  const u = await one(
+    'SELECT u.id,u.name,u.email,b.id business_id,b.name business,b.demo FROM users u JOIN businesses b ON b.user_id=u.id WHERE u.id=? AND b.id=?',
+    [req.session.user, req.session.b],
+  )
+  return { user: u || null, csrf: req.session.csrf }
+}
+export function auth(app) {
+  requireThat(
+    env.SESSION_SECRET?.length >= 32,
+    500,
+    'Set a random SESSION_SECRET of at least 32 characters.',
+  )
+  app.use(
+    '/api',
+    session({
+      name: 'duespilot.sid',
+      secret: env.SESSION_SECRET,
+      store: new SessionStore(),
+      resave: false,
+      saveUninitialized: false,
+      cookie: {
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: env.COOKIE_SECURE === 'true',
+        maxAge: lifetime,
+      },
+    }),
+  )
+  app.use('/api', (req, res, next) => {
+    res.set('Cache-Control', 'no-store')
+    const origin = req.get('origin')
+    const allowed = new URL(env.FRONTEND_URL || 'http://localhost:5173')
+    const origins = new Set([allowed.origin])
+    if (['localhost', '127.0.0.1'].includes(allowed.hostname)) {
+      allowed.hostname = allowed.hostname === 'localhost' ? '127.0.0.1' : 'localhost'
+      origins.add(allowed.origin)
+    }
+    if (origin && !origins.has(origin))
+      return res.status(403).json({ error: 'Origin not allowed.' })
+    if (
+      !['GET', 'HEAD', 'OPTIONS'].includes(req.method) &&
+      (!req.session.csrf || req.get('X-CSRF-Token') !== req.session.csrf)
+    )
+      return res.status(403).json({ error: 'Session expired. Reload the page.' })
+    next()
+  })
+  app.get('/api/auth/me', async (req, res) => {
+    req.session.csrf ||= csrf()
+    res.json(await profile(req))
+  })
+  const limit = rateLimit({
+    windowMs: 15 * 60000,
+    limit: 50,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: 'Too many attempts. Try again later.' },
+  })
+  app.post('/api/auth/signup', limit, async (req, res) => {
+    const v = z
+      .object({
+        name: z.string().trim().min(1).max(100),
+        business: z.string().trim().min(1).max(150),
+        email,
+        password,
+        confirm: z.string(),
+      })
+      .refine((v) => v.password === v.confirm, { message: 'Passwords must match.' })
+      .parse(req.body)
+    const hash = await bcrypt.hash(v.password, 12)
+    const owner = await tx((db) => workspace(db, { ...v, hash }))
+    res.status(201).json(await signIn(req, owner))
+  })
+  app.post('/api/auth/login', limit, async (req, res) => {
+    const v = z.object({ email, password: z.string().max(128) }).parse(req.body)
+    const u = await one(
+      'SELECT u.*,b.id b FROM users u JOIN businesses b ON b.user_id=u.id WHERE u.email=? AND b.demo=0',
+      [v.email],
+    )
+    requireThat(
+      u && (await bcrypt.compare(v.password, u.password_hash)),
+      401,
+      'Email or password is incorrect.',
+    )
+    res.json(await signIn(req, { user: u.id, b: u.b }))
+  })
+  app.post('/api/auth/demo', limit, async (req, res) =>
+    res.json(await signIn(req, await newDemo())),
+  )
+  app.use('/api', (req, res, next) => {
+    if (!req.session.user) return res.status(401).json({ error: 'Please sign in.' })
+    req.b = req.session.b
+    next()
+  })
+  app.post('/api/auth/logout', (req, res, next) =>
+    req.session.destroy((e) => (e ? next(e) : res.clearCookie('duespilot.sid').json({ ok: true }))),
+  )
+  app.post('/api/auth/change-password', limit, async (req, res) => {
+    const v = z.object({ current: z.string().max(128), password }).parse(req.body)
+    const u = await one('SELECT * FROM users WHERE id=?', [req.session.user])
+    requireThat(
+      await bcrypt.compare(v.current, u.password_hash),
+      403,
+      'Current password is incorrect.',
+    )
+    await query('UPDATE users SET password_hash=? WHERE id=?', [
+      await bcrypt.hash(v.password, 12),
+      u.id,
+    ])
+    res.json(await signIn(req, { user: u.id, b: req.b }))
+  })
+}
