@@ -1,17 +1,15 @@
 import { spawn } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
 const run = (file, args = []) =>
   spawn(process.execPath, [file, ...args], { stdio: 'inherit', windowsHide: true })
 const once = (file) =>
   new Promise((resolve, reject) =>
     run(file).on('exit', (code) => (code === 0 ? resolve() : reject(Error(file + ' failed')))),
   )
-if (
-  existsSync('backend/.env') &&
-  readFileSync('backend/.env', 'utf8').includes('LOCAL_MYSQL_INSTANCE=true')
-)
-  await once('scripts/local-mysql.js')
-await once('backend/scripts/init.js')
+try {
+  await once('backend/scripts/init.js')
+} catch {
+  process.exit(1)
+}
 const children = [
   run('backend/server.js'),
   run('node_modules/vite/bin/vite.js', [

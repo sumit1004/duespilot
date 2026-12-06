@@ -4,7 +4,7 @@ import { rateLimit } from 'express-rate-limit'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { ZodError } from 'zod'
 import { existsSync } from 'node:fs'
-import { env, query, pool } from './db.js'
+import { env, query, pool, describeDatabaseError } from './db.js'
 import { auth } from './auth.js'
 import routes from './routes.js'
 import { startJobs } from './jobs.js'
@@ -67,8 +67,14 @@ export function createApp() {
   return app
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  await query('SELECT 1')
-  await query('DELETE FROM sessions WHERE expires<=UNIX_TIMESTAMP()')
+  try {
+    await query('SELECT 1')
+    await query('DELETE FROM sessions WHERE expires<=UNIX_TIMESTAMP()')
+  } catch (e) {
+    console.error(describeDatabaseError(e))
+    await pool.end().catch(() => {})
+    process.exit(1)
+  }
   const app = createApp(),
     jobs = startJobs()
   const server = app.listen(Number(env.PORT) || 5000, '127.0.0.1', () =>

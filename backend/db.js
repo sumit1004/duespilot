@@ -4,30 +4,70 @@ import mysql from 'mysql2/promise'
 import { fileURLToPath } from 'node:url'
 dotenv.config({ path: fileURLToPath(new URL('.env', import.meta.url)), quiet: true })
 export const env = process.env
-const database =
-  env.LOCAL_MYSQL_INSTANCE === 'true'
-    ? {
-        host: '127.0.0.1',
-        port: Number(env.DUESPILOT_LOCAL_PORT || 33317),
-        database: 'duespilot',
-        ...JSON.parse(
-          readFileSync(new URL('../.local/mysql/client.json', import.meta.url), 'utf8'),
-        ),
-        serverPublicKey: readFileSync(
-          new URL('../.local/mysql/data/public_key.pem', import.meta.url),
-          'utf8',
-        ),
-      }
-    : {
-        host: env.DB_HOST || '127.0.0.1',
-        port: Number(env.DB_PORT || 3306),
-        user: env.DB_USER || 'duespilot_user',
-        password: env.DB_PASSWORD,
-        database: env.DB_NAME || 'duespilot',
-        ...(env.DB_SERVER_PUBLIC_KEY_FILE
-          ? { serverPublicKey: readFileSync(env.DB_SERVER_PUBLIC_KEY_FILE, 'utf8') }
-          : {}),
-      }
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1'])
+export function getDatabaseConfig({ includeDatabase = true } = {}) {
+  const host = (env.DB_HOST || '127.0.0.1').trim()
+  const port = Number(env.DB_PORT || 3306)
+  const user = (env.DB_USER || 'duespilot_user').trim()
+  const databaseName = (env.DB_NAME || 'duespilot').trim()
+  const config = {
+    host,
+    port,
+    user,
+    password: env.DB_PASSWORD ?? '',
+    ...(includeDatabase ? { database: databaseName } : {}),
+  }
+  if (env.DB_SERVER_PUBLIC_KEY_FILE) {
+    config.serverPublicKey = readFileSync(env.DB_SERVER_PUBLIC_KEY_FILE, 'utf8')
+  } else if (env.DB_SSL === 'true') {
+    config.ssl = {
+      ...(env.DB_SSL_CA ? { ca: readFileSync(env.DB_SSL_CA, 'utf8') } : {}),
+      rejectUnauthorized: env.DB_SSL_REJECT_UNAUTHORIZED !== 'false',
+    }
+  } else if (
+    env.DB_ALLOW_PUBLIC_KEY_RETRIEVAL === 'true' ||
+    (env.DB_ALLOW_PUBLIC_KEY_RETRIEVAL !== 'false' && LOOPBACK_HOSTS.has(host.toLowerCase()))
+  ) {
+    // Allow caching_sha2_password public key retrieval on local loopback when no key file or TLS is set.
+    config.allowPublicKeyRetrieval = true
+  }
+  return config
+}
+export function describeDatabaseError(err) {
+  const cfg = getDatabaseConfig()
+  const code = err?.code || ''
+  if (['ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EHOSTUNREACH'].includes(code)) {
+    return (
+      `Cannot reach MySQL Server at ${cfg.host}:${cfg.port} (${code}). ` +
+      'Start your MySQL Server service and verify DB_HOST and DB_PORT in backend/.env.'
+    )
+  }
+  if (['ER_ACCESS_DENIED_ERROR', 'ER_ACCESS_DENIED_NO_PASSWORD_ERROR'].includes(code)) {
+    return (
+      `MySQL authentication failed for user '${cfg.user}' on ${cfg.host}:${cfg.port}. ` +
+      'Verify DB_USER and DB_PASSWORD in backend/.env.'
+    )
+  }
+  if (code === 'PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED') {
+    return (
+      `MySQL caching_sha2_password requires TLS (DB_SSL=true) or DB_SERVER_PUBLIC_KEY_FILE for ${cfg.host}:${cfg.port}.`
+    )
+  }
+  if (code === 'ER_BAD_DB_ERROR') {
+    return (
+      `Configured database '${cfg.database}' does not exist on ${cfg.host}:${cfg.port}. ` +
+      'Run `npm run db:init` or create the schema in MySQL Workbench.'
+    )
+  }
+  if (code === 'ER_DBACCESS_DENIED_ERROR') {
+    return (
+      `MySQL user '${cfg.user}' lacks access to database '${cfg.database}'. ` +
+      'Grant privileges in MySQL Workbench.'
+    )
+  }
+  return `MySQL connection error (${code || err?.message || 'unknown error'}).`
+}
+const database = getDatabaseConfig()
 export const pool = mysql.createPool({
   ...database,
   connectionLimit: 16,
