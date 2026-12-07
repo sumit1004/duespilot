@@ -145,7 +145,7 @@ try {
   // Verify delete chat, clear all chats, and delete uploaded invoices workflows in browser
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.getByRole('link', { name: 'Invoices', exact: true }).click()
-  await page.getByRole('link', { name: 'E2E-PDF-1' }).click()
+  await page.getByRole('link', { name: 'E2E-PDF-1', exact: true }).click()
   await page.getByPlaceholder('Write the buyer’s response…').fill('Testing chat delete flow.')
   await page.getByRole('button', { name: 'Add simulated reply' }).click()
   await page.getByText('Testing chat delete flow.').waitFor()
