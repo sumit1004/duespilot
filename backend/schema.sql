@@ -247,3 +247,19 @@ SELECT i.*, b.name buyer, b.email, COALESCE(p.verified,0.00) verified,
 FROM invoices i JOIN buyers b ON b.id=i.buyer_id AND b.business_id=i.business_id
 LEFT JOIN (SELECT invoice_id, SUM(amount) verified FROM payments GROUP BY invoice_id) p ON p.invoice_id=i.id;
 
+
+CREATE OR REPLACE VIEW live_invoice_balances AS
+SELECT v.* FROM invoice_balances v JOIN businesses b ON b.id=v.business_id WHERE b.demo=0
+AND NOT EXISTS (SELECT 1 FROM emails e WHERE e.invoice_id=v.id AND e.transport='Simulated')
+AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.invoice_id=v.id AND a.transport='Simulated');
+
+CREATE TABLE IF NOT EXISTS mail_diagnostics (
+  business_id INT UNSIGNED NOT NULL,
+  request_key CHAR(36) NOT NULL,
+  address VARCHAR(254) NOT NULL,
+  state ENUM('Submitting','Accepted','Uncertain') NOT NULL,
+  message_id VARCHAR(400),
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY(business_id,request_key),
+  FOREIGN KEY(business_id) REFERENCES businesses(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

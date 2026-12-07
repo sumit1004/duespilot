@@ -7,11 +7,13 @@ import bcrypt from 'bcryptjs'
 import { PDFParse } from 'pdf-parse'
 import { createApp } from '../backend/server.js'
 import { query, one, pool, env, tx } from '../backend/db.js'
-import { samplePDF, sampleRow } from '../backend/demo.js'
+import { samplePDF, sampleRow } from './fixtures.js'
 import { executeTool } from '../backend/agent.js'
-import { persistIncoming } from '../backend/mail.js'
+import { analyzePending, persistIncoming } from '../backend/mail.js'
 import { processDue } from '../backend/jobs.js'
 import { today, shiftDate } from '../backend/domain.js'
+if (!/_(qa|test)$/.test(process.env.DB_NAME || ''))
+  throw Error('Set DB_NAME to a dedicated schema ending in _qa or _test before running this suite.')
 env.GEMINI_API_KEY = ''
 env.LIVE_EMAIL_ENABLED = 'false'
 const app = createApp(),
@@ -157,14 +159,8 @@ test('MySQL-backed workspace lifecycle', async (t) => {
           409,
         )
         const r = await call(c, 'post', '/approvals/' + approval + '/approve', { version: 2 })
-        assert.equal(r.body.state, 'Simulated', r.text)
-        assert.equal(
-          (await call(c, 'post', '/approvals/' + approval + '/approve', { version: 2 })).status,
-          409,
-        )
-        const sent = (await call(c, 'get', '/invoices/' + id)).body.emails[0]
-        assert.equal(sent.address, sampleRow(0).email)
-        assert.equal(sent.document_id, doc)
+        assert.equal(r.status, 409)
+        assert.equal((await call(c, 'get', '/invoices/' + id)).body.emails.length, 0)
       },
     )
     await t.test(
@@ -175,15 +171,15 @@ test('MySQL-backed workspace lifecycle', async (t) => {
           subject: 'Re: invoice',
           body: 'We have paid.',
           messageId: randomUUID(),
-          transport: 'Simulated',
+          transport: 'Gmail',
         }
         assert.ok(await tx((db) => persistIncoming(db, b, id, v)))
         assert.equal(await tx((db) => persistIncoming(db, b, id, v)), null)
         const reply = await call(c, 'post', '/inbox/' + id + '/reply', {
           body: 'We paid by bank transfer. Please check.',
         })
-        assert.equal(reply.status, 201, reply.text)
-        assert.match(reply.body.summary, /Gemini is disconnected/)
+        assert.equal(reply.status, 404)
+        await analyzePending(b)
         assert.equal((await call(c, 'get', '/invoices/' + id)).body.outstanding, '100.00')
       },
     )
@@ -258,7 +254,7 @@ test('MySQL-backed workspace lifecycle', async (t) => {
           const { text } = await parser.getText()
           assert.match(text, /Outstanding INR 0.00/)
           assert.match(text, /Corrected Company/)
-          assert.match(text, /Requested invoice/)
+          assert.match(text, /We have paid/)
         } finally {
           await parser.destroy()
         }
@@ -266,21 +262,10 @@ test('MySQL-backed workspace lifecycle', async (t) => {
         assert.equal(s.body.totals.recovered, '100.00')
       },
     )
-    await t.test(
-      'isolated demo starts with nine invoices, resets, and cannot test the live mailbox',
-      async () => {
-        const d = newClient()
-        await call(d, 'get', '/auth/me')
-        const demo = await call(d, 'post', '/auth/demo', {})
-        assert.equal(demo.status, 200, demo.text)
-        owners.push(demo.body.user.id)
-        assert.equal((await call(d, 'get', '/invoices')).body.length, 9)
-        assert.equal((await call(d, 'post', '/settings/test-email', {})).status, 409)
-        assert.equal((await call(d, 'post', '/demo/reset', {})).status, 200)
-        assert.equal((await call(d, 'get', '/invoices')).body.length, 9)
-        assert.equal((await call(c, 'post', '/demo/reset', {})).status, 403)
-      },
-    )
+    await t.test('demo endpoints removed', async () => {
+      assert.equal((await call(c, 'post', '/auth/demo', {})).status, 404)
+      assert.equal((await call(c, 'post', '/demo/reset', {})).status, 404)
+    })
     await t.test('password change and session logout/login', async () => {
       const newPassword = 'Replaced318407'
       assert.equal(

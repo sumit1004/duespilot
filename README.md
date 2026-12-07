@@ -64,7 +64,7 @@ npm run dev
 
 `npm run dev` connects to your configured MySQL Server, ensures the schema is ready, starts the backend API + scheduler, and launches Vite.
 
-Open [DuesPilot on localhost](http://localhost:5173). Choose **Explore Demo** for an isolated workspace containing nine fictional invoices, or **Get Started Free** for an empty business account. Use **Account → Settings → Reset demo data** to restore demo examples.
+Open [DuesPilot on localhost](http://localhost:5173). Sign in to your existing business account or use **Get Started Free** to create an empty workspace.
 
 ### Database Troubleshooting
 
@@ -97,7 +97,7 @@ npm run db:bind-mailbox -- <workspace-id>
 5. Add an overdue synthetic invoice addressed to an allowlisted test recipient. Run analysis, inspect the recipient, attachment, amount and message, then choose **Approve & send**.
 6. Reply from that buyer mailbox in the same thread. Use **Sync inbox** or wait for the scheduled check.
 
-The live connector serves one explicitly authorized business. Other workspaces and demo workspaces use simulated transport.
+The administrator binds a single Gmail mailbox to one workspace. Other businesses see **Email not connected**. If ALLOWED_BUYER_EMAILS is populated, it restricts delivery further. When empty, the bound owner authorizes the exact saved invoice buyer by reviewing and approving that draft. Settings also supports an explicitly confirmed diagnostic email to the connected mailbox, a confirmed buyer or an allowlisted address.
 
 ## Invoice and recovery rules
 
@@ -116,6 +116,8 @@ Ensure `DB_NAME` points to an isolated test database before running destructive 
 ```sh
 npm run db:init
 npm test
+$env:DB_NAME='duespilot_live_qa'
+npm run db:init
 npm run test:integration
 npm run build
 npm run test:browser

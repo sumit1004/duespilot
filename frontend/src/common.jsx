@@ -199,7 +199,7 @@ export function Badge({ children }) {
           ? 'rose'
           : /Pending|Awaiting|Verification|Partially|promised/i.test(children)
             ? 'amber'
-            : /Paid|Closed|Active|Simulated/i.test(children)
+            : /Paid|Closed|Active/i.test(children)
               ? 'mint'
               : 'neutral')
       }

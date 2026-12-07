@@ -2,134 +2,22 @@ import React, { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import {
   ArrowRight,
-  ArrowUpRight,
   ChevronRight,
+  ArrowUpRight,
   FileText,
   ShieldCheck,
-  MailCheck,
   Wallet,
-  LayoutDashboard,
   Inbox,
-  Clock3,
-  Layers,
   Route,
   Eye,
   EyeOff,
-  PanelTop,
   CalendarDays,
   Menu,
   X,
 } from 'lucide-react'
 import { Brand, Field, Notice, Button, api, useApp } from './common'
-const previewTotals = [
-  ['Total outstanding', '₹4,24,200', Layers],
-  ['Overdue amount', '₹3,62,700', Clock3],
-  ['Verified recovered', '₹61,000', Wallet],
-]
-function Preview() {
-  return (
-    <div className="preview-rim">
-      <div className="preview-window">
-        <div className="windowbar">
-          <div className="dots">
-            <i />
-            <i />
-            <i />
-          </div>
-          <span>
-            <ShieldCheck size={12} /> DuesPilot workspace
-          </span>
-          <small>Fictional preview</small>
-        </div>
-        <div className="preview-main">
-          <div className="preview-side">
-            <div className="mini-brand">
-              <img src="/mark.svg" alt="" />
-              DuesPilot
-            </div>
-            {[
-              [LayoutDashboard, 'Overview'],
-              [FileText, 'Invoices'],
-              [Inbox, 'Inbox'],
-            ].map(([Icon, t]) => (
-              <span key={t}>
-                <Icon size={14} />
-                {t}
-              </span>
-            ))}
-            <div className="mini-account">
-              <i>NS</i>Northline Studio
-            </div>
-          </div>
-          <div className="preview-content">
-            <div className="pv-heading">
-              <div>
-                <small>Northline Studio</small>
-                <h3>Receivables overview</h3>
-              </div>
-              <span className="pv-active">
-                <i /> Agent active
-              </span>
-            </div>
-            <div className="pv-stats">
-              {previewTotals.map(([t, val, Icon]) => (
-                <div key={t}>
-                  <span>
-                    <Icon size={13} />
-                    {t}
-                  </span>
-                  <strong>{val}</strong>
-                </div>
-              ))}
-            </div>
-            <div className="pv-bottom">
-              <div className="pv-queue">
-                <strong>Needs your attention</strong>
-                <div>
-                  <i className="pv-icon">
-                    <MailCheck size={16} />
-                  </i>
-                  <span>
-                    <b>Review payment reminder</b>
-                    <small>Forma Studio · NL-1042</small>
-                  </span>
-                  <ChevronRight size={14} />
-                </div>
-                <div>
-                  <i className="pv-icon amber">
-                    <Wallet size={16} />
-                  </i>
-                  <span>
-                    <b>Verify buyer payment</b>
-                    <small>Canvas House · NL-1049</small>
-                  </span>
-                  <ChevronRight size={14} />
-                </div>
-              </div>
-              <div className="pv-agent">
-                <span>
-                  <Route size={16} /> Recovery assistant
-                </span>
-                <strong>Reminder ready for review</strong>
-                <p>Invoice NL-1042 is overdue. A draft is waiting for your approval.</p>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-  )
-}
 export function Landing() {
-  const nav = useNavigate(),
-    { setUser } = useApp(),
-    [menu, setMenu] = useState(false)
-  async function demo() {
-    await api('/auth/me')
-    const r = await api('/auth/demo', 'POST', {})
-    setUser(r.user)
-    nav('/app/overview')
-  }
+  const [menu, setMenu] = useState(false)
   return (
     <div className="public">
       <header className="topnav">
@@ -180,11 +68,10 @@ export function Landing() {
               <Link className="btn primary" to="/signup">
                 Get Started Free <ArrowRight size={17} />
               </Link>
-              <Button onClick={demo}>
-                <PanelTop size={16} /> Explore Demo
-              </Button>
+              <a className="btn" href="#how">
+                How it works
+              </a>
             </div>
-            <Preview />
           </div>
         </section>
         <section id="how" className="public-section">

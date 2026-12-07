@@ -32,9 +32,9 @@ import {
   validateSingleRecord,
 } from './ingest.js'
 import { runAgent } from './agent.js'
-import { approve, persistIncoming, syncInbox, testMailbox } from './mail.js'
+import { approve, sendConnectionTest, syncInbox, testMailbox } from './mail.js'
 import { mode } from './transport.js'
-import { seedDemo } from './demo.js'
+
 const file = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: MAX_FILE_BYTES, files: 1, fields: 16 },
@@ -47,6 +47,11 @@ const batchFiles = multer({
   { name: 'file', maxCount: MAX_FILES_PER_BATCH },
 ])
 const api = Router()
+// Keep quarantined invoices inaccessible even to direct document and mutation URLs.
+api.param('id', async (req, res, next, id) => {
+  if (/^\/(invoices|inbox)\//.test(req.path) && /^\d+$/.test(id)) await invoice(req.b, id)
+  next()
+})
 const payment = z.object({
   amount: money,
   paid_on: date,
@@ -57,14 +62,14 @@ const payment = z.object({
 })
 const attention = async (b) =>
   query(
-    `SELECT a.id,a.invoice_id,i.number,i.buyer,'Approval' kind,a.reason detail,a.created_at FROM approvals a JOIN invoice_balances i ON i.id=a.invoice_id WHERE a.business_id=? AND a.state='Pending'
- UNION ALL SELECT t.id,t.invoice_id,i.number,i.buyer,t.kind,t.detail,t.created_at FROM followup_tasks t JOIN invoice_balances i ON i.id=t.invoice_id WHERE t.business_id=? AND t.state='Pending' AND t.kind NOT IN ('Reminder','Commitment') AND i.archived=0
+    `SELECT a.id,a.invoice_id,i.number,i.buyer,'Approval' kind,a.reason detail,a.created_at FROM approvals a JOIN live_invoice_balances i ON i.id=a.invoice_id WHERE a.business_id=? AND a.state='Pending'
+ UNION ALL SELECT t.id,t.invoice_id,i.number,i.buyer,t.kind,t.detail,t.created_at FROM followup_tasks t JOIN live_invoice_balances i ON i.id=t.invoice_id WHERE t.business_id=? AND t.state='Pending' AND t.kind NOT IN ('Reminder','Commitment') AND i.archived=0
  ORDER BY created_at DESC`,
     [b, b],
   )
 const activityList = (b) =>
   query(
-    'SELECT a.id,a.invoice_id,a.tool,a.summary,a.created_at,i.number FROM agent_actions a JOIN invoices i ON i.id=a.invoice_id WHERE a.business_id=? ORDER BY a.id DESC LIMIT 40',
+    'SELECT a.id,a.invoice_id,a.tool,a.summary,a.created_at,i.number FROM agent_actions a JOIN live_invoice_balances i ON i.id=a.invoice_id WHERE a.business_id=? ORDER BY a.id DESC LIMIT 40',
     [b],
   )
 async function settingsView(b) {
@@ -80,6 +85,12 @@ async function settingsView(b) {
     max_reminders: s.max_reminders,
     transport: mode(s),
     mailbox: mode(s) === 'Gmail' ? s.mailbox : null,
+    last_submission: (
+      await one(
+        "SELECT MAX(created_at) at FROM emails WHERE business_id=? AND transport='Gmail' AND direction='Outgoing'",
+        [b],
+      )
+    ).at,
     ai: !!env.GEMINI_API_KEY,
     model: env.GEMINI_MODEL,
     sync:
@@ -90,19 +101,19 @@ async function settingsView(b) {
 api.get('/dashboard/summary', async (req, res) => {
   const b = req.b
   const totals = await one(
-    'SELECT COALESCE(SUM(IF(archived=0,outstanding,0)),0) outstanding, COALESCE(SUM(IF(archived=0 AND due<?,outstanding,0)),0) overdue,COALESCE(SUM(verified),0) recovered FROM invoice_balances WHERE business_id=?',
+    'SELECT COALESCE(SUM(IF(archived=0,outstanding,0)),0) outstanding, COALESCE(SUM(IF(archived=0 AND due<?,outstanding,0)),0) overdue,COALESCE(SUM(verified),0) recovered FROM live_invoice_balances WHERE business_id=?',
     [today(), b],
   )
   const commitments = await query(
-    "SELECT c.*,i.number,i.buyer FROM payment_commitments c JOIN invoice_balances i ON i.id=c.invoice_id WHERE c.business_id=? AND c.state='Promised' AND i.archived=0 ORDER BY promised_on",
+    "SELECT c.*,i.number,i.buyer FROM payment_commitments c JOIN live_invoice_balances i ON i.id=c.invoice_id WHERE c.business_id=? AND c.state='Promised' AND i.archived=0 ORDER BY promised_on",
     [b],
   )
   const last = await one(
-    "SELECT summary,created_at FROM agent_runs WHERE business_id=? AND state='Completed' ORDER BY id DESC LIMIT 1",
+    "SELECT summary,created_at FROM agent_runs WHERE invoice_id IN (SELECT id FROM live_invoice_balances) AND business_id=? AND state='Completed' ORDER BY id DESC LIMIT 1",
     [b],
   )
   const latest = await one(
-    'SELECT state,summary FROM agent_runs WHERE business_id=? ORDER BY id DESC LIMIT 1',
+    'SELECT state,summary FROM agent_runs WHERE invoice_id IN (SELECT id FROM live_invoice_balances) AND business_id=? ORDER BY id DESC LIMIT 1',
     [b],
   )
   res.json({
@@ -141,19 +152,19 @@ api.patch('/settings', async (req, res) => {
   })
   res.json(await settingsView(req.b))
 })
+api.post('/settings/send-test', async (req, res) => {
+  const v = z
+    .object({
+      address: z.email().transform((v) => v.toLowerCase()),
+      key: z.uuid(),
+      confirmed: z.literal(true),
+    })
+    .parse(req.body)
+  res.json(await sendConnectionTest(req.b, v.address, v.key))
+})
 api.post('/settings/test-email', async (req, res) =>
   res.json(await testMailbox(await settings(req.b))),
 )
-api.post('/demo/reset', async (req, res) => {
-  await tx(async (db) => {
-    const b = await one('SELECT demo FROM businesses WHERE id=? FOR UPDATE', [req.b], db)
-    requireThat(b.demo, 403, 'Demo workspaces only.')
-    await query('DELETE FROM buyers WHERE business_id=?', [req.b], db)
-    await query('DELETE FROM documents WHERE business_id=?', [req.b], db)
-    await seedDemo(db, req.b)
-  })
-  res.json({ ok: true })
-})
 api.post(['/agent/pause', '/agent/resume'], async (req, res) => {
   await query('UPDATE business_settings SET active=? WHERE business_id=?', [
     req.path.endsWith('/resume'),
@@ -170,6 +181,15 @@ api.post('/agent/run', async (req, res) => {
       .sort((a, b) => b.priority - a.priority)
     requireThat(queue.length, 409, 'No overdue invoice is eligible for a new reminder.')
     id = queue[0].id
+  }
+  if (req.body.intent === 'Clarification') {
+    const context = await invoice(req.b, id)
+    requireThat(
+      context.disputed || context.clarify,
+      409,
+      'Open dispute or clarification review required.',
+    )
+    return res.json(await runAgent(req.b, id, 'Clarification'))
   }
   const pending = await one(
     "SELECT e.id FROM emails e LEFT JOIN agent_runs r ON r.email_id=e.id WHERE e.business_id=? AND e.invoice_id=? AND e.direction='Incoming' AND (r.id IS NULL OR (e.analysis='Review' AND r.state='Failed')) ORDER BY e.id DESC LIMIT 1",
@@ -374,8 +394,12 @@ api.post('/invoices/upload/preview', batchFiles, async (req, res) => {
     confirmKeys = parsed.confirmKeys || []
   } else {
     await query(
-      "INSERT INTO upload_batches(id,business_id,payload,expires_at) VALUES(?,?,?,DATE_ADD(UTC_TIMESTAMP(),INTERVAL 2 HOUR))",
-      [batchId, req.b, JSON.stringify({ files: [], records: [], importedRecordIds: [], confirmKeys: [] })],
+      'INSERT INTO upload_batches(id,business_id,payload,expires_at) VALUES(?,?,?,DATE_ADD(UTC_TIMESTAMP(),INTERVAL 2 HOUR))',
+      [
+        batchId,
+        req.b,
+        JSON.stringify({ files: [], records: [], importedRecordIds: [], confirmKeys: [] }),
+      ],
     )
   }
 
@@ -402,7 +426,7 @@ api.post('/invoices/upload/preview', batchFiles, async (req, res) => {
   )
 
   const workspaceInvoices = await query(
-    'SELECT id,number,buyer,email,total FROM invoice_balances WHERE business_id=?',
+    'SELECT id,number,buyer,email,total FROM live_invoice_balances WHERE business_id=?',
     [req.b],
   )
   const view = finalizeBatchView(
@@ -438,7 +462,7 @@ api.get('/invoices/upload/batches/:batchId', async (req, res) => {
   requireThat(batch, 404, 'Upload batch not found.')
   const parsed = JSON.parse(batch.payload)
   const workspaceInvoices = await query(
-    'SELECT id,number,buyer,email,total FROM invoice_balances WHERE business_id=?',
+    'SELECT id,number,buyer,email,total FROM live_invoice_balances WHERE business_id=?',
     [req.b],
   )
   res.json(
@@ -483,7 +507,7 @@ api.post('/invoices/upload/batches/:batchId/files/:fileId/retry', async (req, re
     ...retried.records,
   ]
   const workspaceInvoices = await query(
-    'SELECT id,number,buyer,email,total FROM invoice_balances WHERE business_id=?',
+    'SELECT id,number,buyer,email,total FROM live_invoice_balances WHERE business_id=?',
     [req.b],
   )
   const view = finalizeBatchView(
@@ -531,7 +555,7 @@ api.delete('/invoices/upload/batches/:batchId/files/:fileId', async (req, res) =
   const nextFiles = (parsed.files || []).filter((f) => f.id !== targetFile.id)
   const nextRecords = (parsed.records || []).filter((r) => r.file_id !== targetFile.id)
   const workspaceInvoices = await query(
-    'SELECT id,number,buyer,email,total FROM invoice_balances WHERE business_id=?',
+    'SELECT id,number,buyer,email,total FROM live_invoice_balances WHERE business_id=?',
     [req.b],
   )
   const view = finalizeBatchView(
@@ -623,7 +647,11 @@ api.post('/invoices/upload/confirm', async (req, res) => {
       const sourceRec = batchRecordMap.get(row.record_id)
       requireThat(sourceRec, 404, 'One or more invoice records do not belong to this upload batch.')
       if (importedRecordIds.has(row.record_id)) {
-        skipped.push({ record_id: row.record_id, number: row.number, reason: 'Already imported from this batch.' })
+        skipped.push({
+          record_id: row.record_id,
+          number: row.number,
+          reason: 'Already imported from this batch.',
+        })
         continue
       }
 
@@ -646,7 +674,8 @@ api.post('/invoices/upload/confirm', async (req, res) => {
         skipped.push({
           record_id: row.record_id,
           number: checked.number,
-          reason: 'Duplicate invoice: an invoice with this number already exists in your workspace.',
+          reason:
+            'Duplicate invoice: an invoice with this number already exists in your workspace.',
         })
         continue
       }
@@ -663,10 +692,7 @@ api.post('/invoices/upload/confirm', async (req, res) => {
     }
 
     if (invalid.length) {
-      throw fail(
-        422,
-        `Cannot import ${invalid.length} invalid record(s): ${invalid[0].error}`,
-      )
+      throw fail(422, `Cannot import ${invalid.length} invalid record(s): ${invalid[0].error}`)
     }
 
     const importedIds = []
@@ -711,7 +737,9 @@ api.post('/invoices/upload/confirm', async (req, res) => {
     }
 
     const nextImportedIds = [...importedRecordIds]
-    const remainingAttention = batchRecords.filter((r) => !importedRecordIds.has(r.record_id)).length
+    const remainingAttention = batchRecords.filter(
+      (r) => !importedRecordIds.has(r.record_id),
+    ).length
     const allAlreadyImported = importedIds.length === 0 && skipped.length === v.rows.length
     const result = {
       imported_count: importedIds.length,
@@ -727,7 +755,7 @@ api.post('/invoices/upload/confirm', async (req, res) => {
     }
 
     await query(
-      "UPDATE upload_batches SET state=?,payload=? WHERE id=? AND business_id=?",
+      'UPDATE upload_batches SET state=?,payload=? WHERE id=? AND business_id=?',
       [
         remainingAttention === 0 ? 'Imported' : 'Ready',
         JSON.stringify({
@@ -754,14 +782,16 @@ api.post('/invoices/import', file, async (req, res) => {
     const fileId = randomUUID()
     const extracted =
       format === 'CSV'
-        ? await extractCsvRecords(req.file.buffer, req.file.originalname, fileId, { allowAI: false })
+        ? await extractCsvRecords(req.file.buffer, req.file.originalname, fileId, {
+            allowAI: false,
+          })
         : format === 'XLSX' || format === 'XLS'
           ? await extractExcelRecords(req.file.buffer, req.file.originalname, fileId, format, {
               allowAI: false,
             })
           : await extractPdfRecords(req.file.buffer, req.file.originalname, fileId, null)
     const workspaceInvoices = await query(
-      'SELECT id,number,buyer,email,total FROM invoice_balances WHERE business_id=?',
+      'SELECT id,number,buyer,email,total FROM live_invoice_balances WHERE business_id=?',
       [req.b],
     )
     const evaluated = evaluateBatchRecords(extracted.records, workspaceInvoices)
@@ -797,7 +827,7 @@ api.post('/invoices/import', file, async (req, res) => {
 api.delete('/invoices', async (req, res) => {
   const result = await tx(async (db) => {
     const rows = await query(
-      'SELECT id, buyer_id FROM invoices WHERE business_id=? FOR UPDATE',
+      'SELECT id, buyer_id FROM live_invoice_balances WHERE business_id=? FOR UPDATE',
       [req.b],
       db,
     )
@@ -808,7 +838,11 @@ api.delete('/invoices', async (req, res) => {
       db,
     )
     requireThat(!blocked, 409, 'Resolve uncertain email submissions before deleting invoices.')
-    await query('DELETE FROM invoices WHERE business_id=?', [req.b], db)
+    await query(
+      'DELETE FROM invoices WHERE business_id=? AND id IN (SELECT live.id FROM (SELECT id FROM live_invoice_balances LIMIT 18446744073709551615) live)',
+      [req.b],
+      db,
+    )
     await query(
       'DELETE FROM buyers WHERE business_id=? AND NOT EXISTS (SELECT 1 FROM invoices WHERE business_id=? AND buyer_id=buyers.id)',
       [req.b, req.b],
@@ -953,9 +987,13 @@ api.get('/invoices/:id/documents/:doc', async (req, res) => {
     [req.b, req.params.id, req.params.doc],
   )
   requireThat(d, 404, 'Document not found.')
-  if(req.query.preview==='1'&&d.mime==='application/pdf'){
-    res.set('Content-Security-Policy',"sandbox; default-src 'none'").set('Content-Disposition','inline').type('pdf').send(d.bytes)
-  }else res.attachment(d.name).type(d.mime).send(d.bytes)
+  if (req.query.preview === '1' && d.mime === 'application/pdf') {
+    res
+      .set('Content-Security-Policy', "sandbox; default-src 'none'")
+      .set('Content-Disposition', 'inline')
+      .type('pdf')
+      .send(d.bytes)
+  } else res.attachment(d.name).type(d.mime).send(d.bytes)
 })
 api.delete('/invoices/:id/documents/:doc', async (req, res) => {
   await tx(async (db) => {
@@ -1058,16 +1096,25 @@ api.get('/inbox', async (req, res) => {
 async function clearInvoiceConversation(db, businessId, invoiceId) {
   await editable(db, businessId, invoiceId)
   const evidenceDocs = await query(
-    "SELECT DISTINCT ed.document_id FROM email_documents ed JOIN emails e ON e.id=ed.email_id WHERE e.business_id=? AND e.invoice_id=?",
+    'SELECT DISTINCT ed.document_id FROM email_documents ed JOIN emails e ON e.id=ed.email_id WHERE e.business_id=? AND e.invoice_id=?',
     [businessId, invoiceId],
     db,
   )
-  await query('DELETE FROM agent_runs WHERE business_id=? AND invoice_id=? AND email_id IS NOT NULL', [
-    businessId,
-    invoiceId,
-  ], db)
-  await query('DELETE FROM emails WHERE business_id=? AND invoice_id=?', [businessId, invoiceId], db)
-  await query('DELETE FROM approvals WHERE business_id=? AND invoice_id=?', [businessId, invoiceId], db)
+  await query(
+    'DELETE FROM agent_runs WHERE invoice_id IN (SELECT id FROM live_invoice_balances) AND business_id=? AND invoice_id=? AND email_id IS NOT NULL',
+    [businessId, invoiceId],
+    db,
+  )
+  await query(
+    'DELETE FROM emails WHERE business_id=? AND invoice_id=?',
+    [businessId, invoiceId],
+    db,
+  )
+  await query(
+    'DELETE FROM approvals WHERE business_id=? AND invoice_id=?',
+    [businessId, invoiceId],
+    db,
+  )
   await query(
     "UPDATE followup_tasks SET state='Cancelled' WHERE business_id=? AND invoice_id=? AND state='Pending' AND kind IN ('Dispute','Verification','Clarification')",
     [businessId, invoiceId],
@@ -1080,7 +1127,13 @@ async function clearInvoiceConversation(db, businessId, invoiceId) {
       db,
     )
   }
-  await activity(db, businessId, invoiceId, 'inbox_cleared', 'Owner deleted the inbox conversation.')
+  await activity(
+    db,
+    businessId,
+    invoiceId,
+    'inbox_cleared',
+    'Owner deleted the inbox conversation.',
+  )
 }
 
 api.get('/inbox/:id', async (req, res) => res.json(await details(req.b, req.params.id)))
@@ -1088,7 +1141,7 @@ api.get('/inbox/:id', async (req, res) => res.json(await details(req.b, req.para
 api.delete('/inbox', async (req, res) => {
   const result = await tx(async (db) => {
     const rows = await query(
-      `SELECT DISTINCT i.id FROM invoices i
+      `SELECT DISTINCT i.id FROM live_invoice_balances i
        WHERE i.business_id=? AND (
          EXISTS(SELECT 1 FROM emails e WHERE e.business_id=i.business_id AND e.invoice_id=i.id)
          OR EXISTS(SELECT 1 FROM approvals a WHERE a.business_id=i.business_id AND a.invoice_id=i.id)
@@ -1123,16 +1176,16 @@ api.delete('/inbox/:id/messages/:emailId', async (req, res) => {
       [msg.id],
       db,
     )
-    await query('DELETE FROM agent_runs WHERE business_id=? AND invoice_id=? AND email_id=?', [
-      req.b,
-      i.id,
-      msg.id,
-    ], db)
-    await query('DELETE FROM emails WHERE business_id=? AND invoice_id=? AND id=?', [
-      req.b,
-      i.id,
-      msg.id,
-    ], db)
+    await query(
+      'DELETE FROM agent_runs WHERE invoice_id IN (SELECT id FROM live_invoice_balances) AND business_id=? AND invoice_id=? AND email_id=?',
+      [req.b, i.id, msg.id],
+      db,
+    )
+    await query(
+      'DELETE FROM emails WHERE business_id=? AND invoice_id=? AND id=?',
+      [req.b, i.id, msg.id],
+      db,
+    )
     for (const row of evidenceDocs) {
       await query(
         "DELETE FROM documents WHERE business_id=? AND invoice_id=? AND id=? AND kind='Evidence' AND NOT EXISTS (SELECT 1 FROM email_documents ed WHERE ed.document_id=documents.id)",
@@ -1144,37 +1197,7 @@ api.delete('/inbox/:id/messages/:emailId', async (req, res) => {
   res.json({ ok: true })
 })
 api.post('/inbox/sync', async (req, res) => {
-  const s = await settings(req.b)
-  if (mode(s) === 'Simulated')
-    return res.json({
-      summary: 'Simulation is up to date. Use a conversation to add a buyer reply.',
-    })
   res.json(await syncInbox(req.b))
-})
-api.post('/inbox/:id/reply', async (req, res) => {
-  const s = await settings(req.b)
-  requireThat(mode(s) === 'Simulated', 403, 'Simulated transport only.')
-  const body = z.string().trim().min(1).max(12000).parse(req.body.body)
-  const i = await invoice(req.b, req.params.id)
-  requireThat(!i.archived, 409, 'Invoice archived.')
-  const eid = await tx((db) =>
-    persistIncoming(db, req.b, i.id, {
-      address: i.email,
-      subject: 'Re: ' + i.number,
-      body,
-      messageId: randomUUID(),
-      transport: 'Simulated',
-    }),
-  )
-  let summary = 'Simulated reply saved.'
-  if (s.active && i.financial !== 'Paid') {
-    try {
-      summary += ' ' + (await runAgent(req.b, i.id, 'Reply', eid)).summary
-    } catch (e) {
-      summary += ' ' + (e.status ? e.message : 'Analysis requires review.')
-    }
-  }
-  res.status(201).json({ summary })
 })
 api.post('/approvals/:id/reconcile', async (req, res) => {
   const v = z

@@ -1,4 +1,4 @@
-import { newDemo, sampleRow, samplePDF } from '../demo.js'
+import { sampleRow, samplePDF } from '../../tests/fixtures.js'
 import { pool } from '../db.js'
 import { mkdir, writeFile } from 'node:fs/promises'
 try {
@@ -27,10 +27,7 @@ try {
         .join('\r\n') +
       '\r\n',
   )
-  if (process.argv.includes('--workspace')) {
-    console.log('Isolated demo workspace created:', (await newDemo()).b)
-  }
-  console.log('Sample PDF and CSV written. Explore Demo creates a new isolated workspace.')
+  console.log('Sample documents written.')
 } finally {
   await pool.end()
 }

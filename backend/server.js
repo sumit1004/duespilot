@@ -11,7 +11,7 @@ import { startJobs } from './jobs.js'
 export function createApp() {
   const app = express()
   app.disable('x-powered-by')
-  if(env.COOKIE_SECURE==='true')app.set('trust proxy','loopback')
+  if (env.COOKIE_SECURE === 'true') app.set('trust proxy', 'loopback')
   app.use(
     helmet({
       strictTransportSecurity: env.COOKIE_SECURE === 'true' ? undefined : false,
@@ -29,7 +29,8 @@ export function createApp() {
     }),
   )
   app.use(express.json({ limit: '2mb' }))
-  app.get('/health', async (req, res) => {
+  app.get('/health/live', (req, res) => res.json({ status: 'up' }))
+  app.get(['/health', '/health/ready'], async (req, res) => {
     await query('SELECT 1')
     res.json({ status: 'ready', database: 'connected' })
   })
@@ -44,13 +45,11 @@ export function createApp() {
   app.use((err, req, res, next) => {
     if (res.headersSent) return next(err)
     if (err instanceof ZodError)
-      return res
-        .status(422)
-        .json({
-          error: err.issues
-            .map((i) => [i.path.join('.'), i.message].filter(Boolean).join(' — '))
-            .join('. '),
-        })
+      return res.status(422).json({
+        error: err.issues
+          .map((i) => [i.path.join('.'), i.message].filter(Boolean).join(' — '))
+          .join('. '),
+      })
     if (err.code === 'ER_DUP_ENTRY')
       return res.status(409).json({ error: 'A record with these details already exists.' })
     if (err.code === 'LIMIT_FILE_SIZE')
@@ -60,11 +59,9 @@ export function createApp() {
     if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid JSON.' })
     const status = err.status >= 400 && err.status <= 599 ? err.status : 500
     if (status === 500) console.error('Request failed', req.method, req.path, err.code || err.name)
-    res
-      .status(status)
-      .json({
-        error: status === 500 ? 'Request failed. Check the database connection.' : err.message,
-      })
+    res.status(status).json({
+      error: status === 500 ? 'Request failed. Check the database connection.' : err.message,
+    })
   })
   return app
 }
@@ -77,14 +74,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     await pool.end().catch(() => {})
     process.exit(1)
   }
-  const app = createApp(),
-    jobs = startJobs()
-  const server = app.listen(Number(env.PORT) || 5000, '127.0.0.1', () =>
-    console.log('DuesPilot API ready on loopback port ' + (env.PORT || 5000)),
-  )
+  const app=createApp()
+  let jobs
+  const server=app.listen(Number(env.PORT)||5000,env.HOST||'127.0.0.1',async err=>{
+    if(err){console.error('HTTP startup failed:',err.code||'listen error');await pool.end();process.exit(1)}
+    jobs=startJobs()
+    console.log('DuesPilot API listening on port '+(env.PORT||5000))
+  })
   const stop = () => {
-    jobs.stop()
+    const drained = jobs?.stop()
     server.close(async () => {
+      await drained
       await pool.end()
       process.exit(0)
     })

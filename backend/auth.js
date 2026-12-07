@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { rateLimit } from 'express-rate-limit'
 import { query, one, env, requireThat, tx } from './db.js'
 import { email, password } from './domain.js'
-import { workspace, newDemo } from './demo.js'
+import { workspace } from './workspace.js'
 const lifetime = 7 * 86400000
 class SessionStore extends session.Store {
   get(id, cb) {
@@ -38,7 +38,7 @@ async function signIn(req, owner) {
 async function profile(req) {
   if (!req.session.user) return { user: null, csrf: req.session.csrf }
   const u = await one(
-    'SELECT u.id,u.name,u.email,b.id business_id,b.name business,b.demo FROM users u JOIN businesses b ON b.user_id=u.id WHERE u.id=? AND b.id=?',
+    'SELECT u.id,u.name,u.email,b.id business_id,b.name business,b.demo FROM users u JOIN businesses b ON b.user_id=u.id WHERE u.id=? AND b.id=? AND b.demo=0',
     [req.session.user, req.session.b],
   )
   return { user: u || null, csrf: req.session.csrf }
@@ -122,11 +122,15 @@ export function auth(app) {
     )
     res.json(await signIn(req, { user: u.id, b: u.b }))
   })
-  app.post('/api/auth/demo', limit, async (req, res) =>
-    res.json(await signIn(req, await newDemo())),
-  )
-  app.use('/api', (req, res, next) => {
+  app.use('/api', async (req, res, next) => {
     if (!req.session.user) return res.status(401).json({ error: 'Please sign in.' })
+    if (
+      !(await one('SELECT id FROM businesses WHERE id=? AND user_id=? AND demo=0', [
+        req.session.b,
+        req.session.user,
+      ]))
+    )
+      return res.status(401).json({ error: 'Please sign in to your business account.' })
     req.b = req.session.b
     next()
   })

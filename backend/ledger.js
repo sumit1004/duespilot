@@ -2,15 +2,15 @@ import { query, one, requireThat, activity } from './db.js'
 import { describe, today, shiftDate, cents, invoiceSchema } from './domain.js'
 const select = `SELECT v.*,
  (SELECT COUNT(*) FROM approvals a WHERE a.invoice_id=v.id AND a.state IN ('Pending','Sending','Uncertain') AND NOT EXISTS(SELECT 1 FROM email_reconciliations r WHERE r.approval_id=a.id)) pending,
- (SELECT COUNT(*) FROM approvals a WHERE a.invoice_id=v.id AND a.kind='Reminder' AND (a.state IN ('Accepted','Simulated') OR EXISTS(SELECT 1 FROM email_reconciliations r WHERE r.approval_id=a.id AND r.outcome='Found in Sent'))) sent,
- (SELECT MAX(DATE(DATE_ADD(a.updated_at,INTERVAL 330 MINUTE))) FROM approvals a WHERE a.invoice_id=v.id AND a.kind='Reminder' AND (a.state IN ('Accepted','Simulated') OR EXISTS(SELECT 1 FROM email_reconciliations r WHERE r.approval_id=a.id AND r.outcome='Found in Sent'))) last_sent,
+ (SELECT COUNT(*) FROM approvals a WHERE a.invoice_id=v.id AND a.kind='Reminder' AND (a.state='Accepted' OR EXISTS(SELECT 1 FROM email_reconciliations r WHERE r.approval_id=a.id AND r.outcome='Found in Sent'))) sent,
+ (SELECT MAX(DATE(DATE_ADD(a.updated_at,INTERVAL 330 MINUTE))) FROM approvals a WHERE a.invoice_id=v.id AND a.kind='Reminder' AND (a.state='Accepted' OR EXISTS(SELECT 1 FROM email_reconciliations r WHERE r.approval_id=a.id AND r.outcome='Found in Sent'))) last_sent,
  EXISTS(SELECT 1 FROM emails e WHERE e.invoice_id=v.id AND e.analysis='Pending') unread_reply,
  EXISTS(SELECT 1 FROM payment_commitments c WHERE c.invoice_id=v.id AND c.state='Promised') promised,
  EXISTS(SELECT 1 FROM payment_commitments c WHERE c.invoice_id=v.id AND c.state='Missed') missed,
  EXISTS(SELECT 1 FROM followup_tasks t WHERE t.invoice_id=v.id AND t.state='Pending' AND t.kind='Dispute') disputed,
  EXISTS(SELECT 1 FROM followup_tasks t WHERE t.invoice_id=v.id AND t.state='Pending' AND t.kind='Verification') verifying,
  EXISTS(SELECT 1 FROM followup_tasks t WHERE t.invoice_id=v.id AND t.state='Pending' AND t.kind='Clarification') clarify
- FROM invoice_balances v WHERE v.business_id=?`
+ FROM live_invoice_balances v WHERE v.business_id=?`
 export async function invoices(b, db) {
   return (await query(select + ' ORDER BY v.id DESC', [b], db)).map((r) => describe(r))
 }

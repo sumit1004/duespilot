@@ -7,7 +7,7 @@ export function Settings() {
     { setUser, notify } = useApp(),
     nav = useNavigate(),
     [test, setTest] = useState(null),
-    [reset, setReset] = useState(false),
+    [diagnostic, setDiagnostic] = useState(null),
     [err, setErr] = useState(''),
     [busy, wait] = useState(false)
   if (!s) return <Load error={error} refresh={refresh} />
@@ -107,7 +107,7 @@ export function Settings() {
         </div>
         <p>
           {s.mailbox ||
-            'Email is simulated in this workspace. A local administrator can bind a dedicated test mailbox to one live business using its workspace ID.'}
+            'Email is not connected to this workspace. A local administrator can bind a dedicated test mailbox to one live business using its workspace ID.'}
         </p>
         <Button
           disabled={s.transport !== 'Gmail'}
@@ -116,6 +116,53 @@ export function Settings() {
           <ShieldCheck size={16} />
           Test SMTP and IMAP
         </Button>
+        <Button
+          disabled={s.transport !== 'Gmail'}
+          onClick={() => setDiagnostic({ address: s.mailbox, key: crypto.randomUUID() })}
+        >
+          Send test email
+        </Button>
+        <Button
+          disabled={s.transport !== 'Gmail'}
+          onClick={async () => {
+            const r = await api('/inbox/sync', 'POST', {})
+            await refresh()
+            notify(r.imported + ' replies imported.')
+          }}
+        >
+          Sync inbox
+        </Button>
+        <p>
+          Last inbox sync (UTC) · {s.sync?.last_success || 'No successful sync yet'}
+          <br />
+          Last invoice email submission (UTC) · {s.last_submission || 'None yet'}
+        </p>
+        <Notice bad>{s.sync?.error}</Notice>
+        {diagnostic && (
+          <Modal title="Confirm test email" onClose={() => setDiagnostic(null)}>
+            <Field
+              label="Authorized test recipient"
+              type="email"
+              value={diagnostic.address}
+              onChange={(e) => setDiagnostic({ ...diagnostic, address: e.target.value })}
+            />
+            <Button
+              onClick={async () => {
+                try {
+                  const r = await api('/settings/send-test', 'POST', {
+                    ...diagnostic,
+                    confirmed: true,
+                  })
+                  notify(r.summary)
+                } finally {
+                  setDiagnostic(null)
+                }
+              }}
+            >
+              Confirm and send test email
+            </Button>
+          </Modal>
+        )}
         {test && (
           <Notice>
             SMTP · {test.SMTP} &nbsp; IMAP · {test.IMAP}
@@ -156,12 +203,6 @@ export function Settings() {
         </form>
       )}
       <div className="buttons">
-        {s.demo && (
-          <Button onClick={() => setReset(true)}>
-            <RefreshCw size={15} />
-            Reset demo data
-          </Button>
-        )}
         <Button
           onClick={async () => {
             await api('/auth/logout', 'POST', {})
@@ -173,24 +214,6 @@ export function Settings() {
           Log out
         </Button>
       </div>
-      {reset && (
-        <Modal title="Reset this demo workspace?" onClose={() => setReset(false)}>
-          <p>
-            This replaces your demo invoices, messages and payments with the original fictional
-            examples.
-          </p>
-          <Button
-            onClick={async () => {
-              await api('/demo/reset', 'POST', {})
-              setReset(false)
-              nav('/app/overview')
-              notify('Demo records restored.')
-            }}
-          >
-            Reset demo data
-          </Button>
-        </Modal>
-      )}
     </>
   )
 }

@@ -92,5 +92,5 @@ test('opening balance requires explicit confirmation and paid amount', () => {
   ])
     assert.equal(invoiceSchema.safeParse({ ...base, ...change }).success, false)
 })
-test('demo stays simulated even with mailbox settings', () =>
-  assert.equal(mode({ demo: 1, mailbox: process.env.EMAIL_USER }), 'Simulated'))
+test('legacy demo cannot use Gmail', () =>
+  assert.equal(mode({ demo: 1, mailbox: process.env.EMAIL_USER }), 'Email not connected'))

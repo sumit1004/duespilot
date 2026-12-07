@@ -3,11 +3,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { env, tx, query, one, pool } from '../backend/db.js'
-import { workspace, sampleRow } from '../backend/demo.js'
+import { workspace, sampleRow } from './fixtures.js'
 import { createInvoice, details } from '../backend/ledger.js'
 import { executeTool } from '../backend/agent.js'
 import { approve, syncInbox } from '../backend/mail.js'
 import { today, shiftDate } from '../backend/domain.js'
+if (!/_(qa|test)$/.test(process.env.DB_NAME || ''))
+  throw Error('Set DB_NAME to a dedicated schema ending in _qa or _test before running this suite.')
 const address = 'buyer@example.invalid',
   mailbox = randomUUID() + '@example.invalid'
 Object.assign(env, {
@@ -59,7 +61,7 @@ test('mail protocol fixtures and approval boundaries', async (t) => {
       'recipient allowlist and approval version enforced before submission',
       async () => {
         draft = (await create()).draft
-        env.ALLOWED_BUYER_EMAILS = ''
+        env.ALLOWED_BUYER_EMAILS = 'different@example.invalid'
         await assert.rejects(
           approve(owner.b, draft, 1, () => {
             throw Error('unexpected submission')

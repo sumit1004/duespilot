@@ -31,6 +31,53 @@ const imap = () =>
     connectionTimeout: 12000,
     socketTimeout: 30000,
   })
+export async function sendConnectionTest(b, address, key) {
+  const s = await settings(b)
+  checkLive(s, address)
+  const saved = await one(
+    'SELECT id FROM live_invoice_balances WHERE business_id=? AND email=? AND archived=0 LIMIT 1',
+    [b, address],
+  )
+  requireThat(
+    saved ||
+      address === s.mailbox ||
+      (env.ALLOWED_BUYER_EMAILS || '')
+        .toLowerCase()
+        .split(',')
+        .map((v) => v.trim())
+        .includes(address),
+    403,
+    'Choose the connected mailbox, an allowed test recipient or a confirmed invoice buyer.',
+  )
+  await query(
+    "INSERT INTO mail_diagnostics(business_id,request_key,address,state) VALUES(?,?,?,'Submitting')",
+    [b, key, address],
+  )
+  try {
+    const sent = await smtp().sendMail({
+      from: s.mailbox,
+      to: address,
+      subject: 'DuesPilot AI — Live Email Connection Test',
+      text: 'This is a test email confirming the live email integration of DuesPilot AI. No payment is required.',
+    })
+    requireThat(
+      sent.accepted?.some((a) => String(a).toLowerCase() === address),
+      502,
+      'Recipient not accepted.',
+    )
+    await query(
+      "UPDATE mail_diagnostics SET state='Accepted',message_id=? WHERE business_id=? AND request_key=?",
+      [sent.messageId, b, key],
+    )
+    return { summary: 'Test email accepted by Gmail SMTP.' }
+  } catch {
+    await query(
+      "UPDATE mail_diagnostics SET state='Uncertain' WHERE business_id=? AND request_key=?",
+      [b, key],
+    )
+    throw fail(502, 'Test submission unconfirmed. Check the Sent mailbox before trying again.')
+  }
+}
 export async function testMailbox(s) {
   checkLive(s)
   return probeCredentials()
@@ -56,7 +103,11 @@ export async function probeCredentials() {
   return Object.fromEntries(
     ['SMTP', 'IMAP'].map((k, i) => [
       k,
-      results[i].status === 'fulfilled' ? 'Connected' : 'Connection failed',
+      results[i].status === 'fulfilled'
+        ? 'Connected'
+        : results[i].reason?.code === 'EAUTH' || results[i].reason?.authenticationFailed
+          ? 'Authentication failed. Check the Gmail address and App Password.'
+          : 'Connection failed. Check Gmail access, TLS and network reachability.',
     ]),
   )
 }
@@ -81,7 +132,7 @@ async function validateDraft(db, b, d) {
     const blocked = reminderBlock(i, s)
     requireThat(!blocked, 409, blocked)
   }
-  if (d.transport === 'Gmail') checkLive(s, i.email)
+  checkLive(s, i.email)
   let attachment
   if (d.document_id) {
     attachment = await one(
@@ -121,37 +172,43 @@ export async function approve(b, id, version, makeTransport = smtp) {
   try {
     return await tx(async (db) => {
       const { i, s, attachment } = await validateDraft(db, b, d)
-      let state = 'Simulated',
-        response = 'Simulated email event.'
-      if (d.transport === 'Gmail') {
-        submitting = true
-        const sent = await makeTransport().sendMail({
-          from: env.EMAIL_USER,
-          to: i.email,
-          subject: d.subject,
-          text: d.body,
-          messageId: msgId,
-          attachments: attachment
-            ? [
-                {
-                  filename: attachment.name,
-                  content: attachment.bytes,
-                  contentType: attachment.mime,
-                },
-              ]
-            : [],
-        })
-        requireThat(
-          sent.accepted?.some((a) => String(a).toLowerCase() === i.email),
-          502,
-          'SMTP did not accept the message.',
-        )
-        response = String(sent.response).slice(0, 500)
-        state = 'Accepted'
-      }
+      submitting = true
+      const sent = await makeTransport().sendMail({
+        from: env.EMAIL_USER,
+        to: i.email,
+        subject: d.subject,
+        text: d.body,
+        messageId: msgId,
+        attachments: attachment
+          ? [
+              {
+                filename: attachment.name,
+                content: attachment.bytes,
+                contentType: attachment.mime,
+              },
+            ]
+          : [],
+      })
+      requireThat(
+        sent.accepted?.some((a) => String(a).toLowerCase() === i.email),
+        502,
+        'SMTP did not accept the message.',
+      )
+      const response = String(sent.response).slice(0, 500)
+      const state = 'Accepted'
       await query(
         'INSERT INTO emails(business_id,invoice_id,direction,transport,address,subject,body,message_id,document_id) VALUES(?,?,?,?,?,?,?,?,?)',
-        [b, i.id, 'Outgoing', d.transport, i.email, d.subject, d.body, msgId, d.document_id],
+        [
+          b,
+          i.id,
+          'Outgoing',
+          d.transport,
+          i.email,
+          d.subject,
+          d.body,
+          sent.messageId || msgId,
+          d.document_id,
+        ],
         db,
       )
       await query(
@@ -160,15 +217,7 @@ export async function approve(b, id, version, makeTransport = smtp) {
         db,
       )
       if (d.kind === 'Reminder') await reminder(db, b, i.id, shiftDate(today(), s.interval_days))
-      await activity(
-        db,
-        b,
-        i.id,
-        'email_approved',
-        state === 'Accepted'
-          ? 'Approved email accepted by Gmail SMTP.'
-          : 'Approved email recorded in simulation.',
-      )
+      await activity(db, b, i.id, 'email_approved', 'Approved email accepted by Gmail SMTP.')
       return { state }
     })
   } catch (e) {
@@ -257,7 +306,7 @@ export async function analyzePending(b) {
   const s = await settings(b)
   if (!s?.active) return
   const rows = await query(
-    "SELECT e.id,e.invoice_id FROM emails e JOIN invoice_balances i ON i.id=e.invoice_id WHERE e.business_id=? AND e.analysis='Pending' AND i.archived=0 AND i.outstanding>0 ORDER BY e.id LIMIT 10",
+    "SELECT e.id,e.invoice_id FROM emails e JOIN live_invoice_balances i ON i.id=e.invoice_id WHERE e.business_id=? AND e.analysis='Pending' AND i.archived=0 AND i.outstanding>0 ORDER BY e.id LIMIT 10",
     [b],
   )
   for (const e of rows) {
@@ -282,9 +331,23 @@ export async function syncInbox(b, makeClient = imap) {
         const validity = String(client.mailbox.uidValidity)
         await query('INSERT IGNORE INTO email_sync_state(business_id) VALUES(?)', [b])
         const state = await one('SELECT * FROM email_sync_state WHERE business_id=?', [b])
-        const cursor = state.uid_validity === validity ? Number(state.last_uid) : 0
+        let cursor = state.uid_validity === validity ? Number(state.last_uid) : 0
+        if (
+          !state.uid_validity &&
+          !(await one(
+            "SELECT id FROM emails WHERE business_id=? AND transport='Gmail' AND direction='Outgoing' LIMIT 1",
+            [b],
+          ))
+        ) {
+          cursor = Math.max(0, Number(client.mailbox.uidNext || 1) - 1)
+          await query('UPDATE email_sync_state SET uid_validity=?,last_uid=? WHERE business_id=?', [
+            validity,
+            cursor,
+            b,
+          ])
+        }
         const candidates = await query(
-          'SELECT id,number,email FROM invoice_balances WHERE business_id=? AND archived=0',
+          'SELECT id,number,email FROM live_invoice_balances WHERE business_id=? AND archived=0',
           [b],
         )
         const ids = client.mailbox.exists

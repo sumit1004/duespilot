@@ -7,3 +7,8 @@ dist/
 *.log
 test-results/
 
+
+backups/
+*.sql.gz
+*.eml
+*.mbox

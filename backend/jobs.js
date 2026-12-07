@@ -9,7 +9,7 @@ export async function processDue(b) {
     const s = await settings(b)
     if (!s.active) return
     const due = await query(
-      "SELECT * FROM followup_tasks WHERE business_id=? AND state='Pending' AND due<=? AND kind IN ('Reminder','Commitment') ORDER BY kind='Commitment' DESC,due LIMIT 30",
+      "SELECT * FROM followup_tasks WHERE business_id=? AND state='Pending' AND invoice_id IN (SELECT id FROM live_invoice_balances) AND due<=? AND kind IN ('Reminder','Commitment') ORDER BY kind='Commitment' DESC,due LIMIT 30",
       [b, today()],
     )
     for (const t of due) {
@@ -74,7 +74,7 @@ export async function processDue(b) {
 export function startJobs() {
   let running = false
   const seconds = Math.max(5, Math.min(59, Number(env.EMAIL_SYNC_INTERVAL_SECONDS) || 30))
-  return cron.schedule('*/' + seconds + ' * * * * *', async () => {
+  const job = cron.schedule('*/' + seconds + ' * * * * *', async () => {
     if (running) return
     running = true
     try {
@@ -92,7 +92,7 @@ export function startJobs() {
       await query(
         "DELETE FROM documents WHERE invoice_id IS NULL AND kind='Original' AND created_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 2 HOUR) AND NOT EXISTS (SELECT 1 FROM upload_batch_files ubf WHERE ubf.document_id = documents.id)",
       )
-      for (const b of await query('SELECT id,mailbox,demo FROM businesses')) {
+      for (const b of await query('SELECT id,mailbox,demo FROM businesses WHERE demo=0')) {
         if (
           !b.demo &&
           b.mailbox &&
@@ -109,4 +109,10 @@ export function startJobs() {
       running = false
     }
   })
+  return {
+    async stop() {
+      await job.stop()
+      while (running) await new Promise((resolve) => setTimeout(resolve, 100))
+    },
+  }
 }

@@ -3,11 +3,13 @@ export function mode(s) {
   return !s.demo &&
     env.LIVE_EMAIL_ENABLED === 'true' &&
     env.EMAIL_USER &&
+    env.EMAIL_APP_PASSWORD &&
     s.mailbox === env.EMAIL_USER.toLowerCase().trim()
     ? 'Gmail'
-    : 'Simulated'
+    : 'Email not connected'
 }
 export function permitted(address) {
+  if (!(env.ALLOWED_BUYER_EMAILS || '').trim()) return true // The owner approves the exact saved buyer on each versioned draft.
   return (env.ALLOWED_BUYER_EMAILS || '')
     .toLowerCase()
     .split(',')

@@ -90,13 +90,7 @@ function Draft({ d, refresh, id }) {
   async function decide(action) {
     const r = await api('/approvals/' + d.id + '/' + action, 'POST', { version: d.version })
     await refresh()
-    notify(
-      r.state === 'Accepted'
-        ? 'Submission accepted by Gmail SMTP.'
-        : r.state === 'Simulated'
-          ? 'Simulated email recorded.'
-          : 'Draft rejected.',
-    )
+    notify(r.state === 'Accepted' ? 'Submission accepted by Gmail SMTP.' : 'Draft rejected.')
   }
   return (
     <article className="draft">
@@ -117,7 +111,7 @@ function Draft({ d, refresh, id }) {
       <div className="buttons">
         <Button kind="primary" onClick={() => decide('approve')}>
           <Send size={15} />
-          {d.transport === 'Gmail' ? 'Approve & send' : 'Approve simulation'}
+          Approve & send
         </Button>
         <Button onClick={() => set(true)}>Edit draft</Button>
         <Button kind="quiet" onClick={() => decide('reject')}>
@@ -147,26 +141,9 @@ function Draft({ d, refresh, id }) {
     </article>
   )
 }
-export function Conversation({ i, refresh, simulated }) {
-  const [reply, set] = useState(''),
-    [busy, wait] = useState(false),
-    [msg, status] = useState(''),
-    [confirmMsg, setConfirmMsg] = useState(null),
+export function Conversation({ i, refresh }) {
+  const [confirmMsg, setConfirmMsg] = useState(null),
     { notify } = useApp()
-  async function submit(e) {
-    e.preventDefault()
-    wait(true)
-    try {
-      const r = await api('/inbox/' + i.id + '/reply', 'POST', { body: reply })
-      set('')
-      status(r.summary)
-      await refresh()
-    } catch (ex) {
-      status(ex.message)
-    } finally {
-      wait(false)
-    }
-  }
   return (
     <>
       <div className="messages">
@@ -226,25 +203,7 @@ export function Conversation({ i, refresh, simulated }) {
         .map((d) => (
           <Reconcile key={d.id} d={d} refresh={refresh} />
         ))}
-      {simulated && !i.archived && (
-        <form className="replyform" onSubmit={submit}>
-          <Field label="Simulate a buyer reply">
-            <textarea
-              value={reply}
-              onChange={(e) => set(e.target.value)}
-              placeholder="Write the buyer’s response…"
-              required
-              maxLength={12000}
-              rows={3}
-            />
-          </Field>
-          <button className="btn" disabled={busy || !reply.trim()}>
-            <Send size={14} />
-            {busy ? 'Processing…' : 'Add simulated reply'}
-          </button>
-          <Notice>{msg}</Notice>
-        </form>
-      )}
+
       {confirmMsg && (
         <Modal title="Delete this message?" onClose={() => setConfirmMsg(null)}>
           <p>
@@ -427,14 +386,19 @@ export function Detail() {
             )}
             <Button
               disabled={closed || !!i.pending || !s?.active}
-              onClick={() => mutate('/agent/run', { invoice_id: i.id })}
+              onClick={() =>
+                mutate('/agent/run', {
+                  invoice_id: i.id,
+                  intent: i.disputed || i.clarify ? 'Clarification' : 'Reminder',
+                })
+              }
             >
               <Mail size={14} />
-              Prepare reminder
+              {i.disputed || i.clarify ? 'Prepare clarification' : 'Prepare reminder'}
             </Button>
           </div>
         </div>
-        <Conversation i={i} refresh={refresh} simulated={s?.transport === 'Simulated'} />
+        <Conversation i={i} refresh={refresh} />
       </section>
       <div className="overview-grid">
         <section className="card">
@@ -493,8 +457,21 @@ export function Detail() {
               {d.name}
               <small>{d.kind}</small>
             </span>
-            {d.mime==='application/pdf'&&<a href={'/api/invoices/'+id+'/documents/'+d.id+'?preview=1'} target="_blank" rel="noreferrer">Preview</a>}
-            <a aria-label={'Download '+d.name} href={'/api/invoices/'+id+'/documents/'+d.id}><Download size={15}/></a>
+            {d.mime === 'application/pdf' && (
+              <a
+                href={'/api/invoices/' + id + '/documents/' + d.id + '?preview=1'}
+                target="_blank"
+                rel="noreferrer"
+              >
+                Preview
+              </a>
+            )}
+            <a
+              aria-label={'Download ' + d.name}
+              href={'/api/invoices/' + id + '/documents/' + d.id}
+            >
+              <Download size={15} />
+            </a>
             <button
               type="button"
               className="icon danger"
@@ -615,7 +592,9 @@ export function Detail() {
       )}
       {confirmDoc && (
         <Modal title="Delete document?" onClose={() => setConfirmDoc(null)}>
-          <p>Permanently remove “{confirmDoc.name}” ({confirmDoc.kind}) from invoice {i.number}?</p>
+          <p>
+            Permanently remove “{confirmDoc.name}” ({confirmDoc.kind}) from invoice {i.number}?
+          </p>
           <div className="form-actions">
             <button type="button" onClick={() => setConfirmDoc(null)}>
               Cancel
@@ -637,7 +616,7 @@ export function Detail() {
     </>
   )
 }
-function Thread({ id, simulated, onDeleted }) {
+function Thread({ id, onDeleted }) {
   const { data: i, error, refresh } = useData('/inbox/' + id, true),
     [confirmClear, setConfirmClear] = useState(false),
     { notify } = useApp()
@@ -656,7 +635,7 @@ function Thread({ id, simulated, onDeleted }) {
           </Button>
         </div>
       </div>
-      <Conversation i={i} refresh={refresh} simulated={simulated} />
+      <Conversation i={i} refresh={refresh} />
       <details>
         <summary>Analysis & next actions</summary>
         <Reviews i={i} refresh={refresh} />
@@ -731,7 +710,7 @@ export function InboxPage() {
       >
         {s?.transport === 'Gmail'
           ? 'Gmail · Last synced ' + stamp(s.sync?.last_success)
-          : 'Simulated email transport'}
+          : 'Email not connected'}
       </PageHead>
       <Notice bad>{s?.sync?.error}</Notice>
       <div className={'inboxgrid ' + (params.has('invoice') ? 'show-thread' : 'show-list')}>
@@ -770,7 +749,7 @@ export function InboxPage() {
           <Thread
             key={selected.id}
             id={selected.id}
-            simulated={s?.transport === 'Simulated'}
+
             onDeleted={async () => {
               setParams({})
               await refresh()
@@ -797,7 +776,9 @@ export function InboxPage() {
                 const res = await api('/inbox', 'DELETE')
                 setConfirmClearAll(false)
                 setParams({})
-                notify(`Cleared ${res.cleared} ${res.cleared === 1 ? 'conversation' : 'conversations'}.`)
+                notify(
+                  `Cleared ${res.cleared} ${res.cleared === 1 ? 'conversation' : 'conversations'}.`,
+                )
                 await refresh()
               }}
             >

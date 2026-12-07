@@ -54,7 +54,7 @@ export function Layout() {
           <span>{user.business.slice(0, 1)}</span>
           <div>
             <strong>{user.business}</strong>
-            <small>{user.demo ? 'Demo workspace' : 'Business workspace'}</small>
+            <small>Business workspace</small>
           </div>
         </div>
         <nav aria-label="Workspace navigation">
@@ -109,7 +109,6 @@ export function Layout() {
           <span>
             <PanelLeft size={16} /> Workspace <ChevronRight size={13} /> {user.business}
           </span>
-          {user.demo ? <Badge>Simulated demo</Badge> : null}
         </div>
         <div className="appbody">
           <Outlet />

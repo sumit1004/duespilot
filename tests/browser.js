@@ -6,7 +6,9 @@ import { randomUUID } from 'node:crypto'
 import * as XLSX from 'xlsx'
 import { env, query, pool } from '../backend/db.js'
 import { createApp } from '../backend/server.js'
-import { samplePDF, sampleRow } from '../backend/demo.js'
+import { samplePDF, sampleRow } from './fixtures.js'
+if (!/_(qa|test)$/.test(process.env.DB_NAME || ''))
+  throw Error('Set DB_NAME to a dedicated schema ending in _qa or _test before running this suite.')
 // Use a separate local HTTP server, real MySQL, and deterministic offline integration configuration.
 env.GEMINI_API_KEY = ''
 env.LIVE_EMAIL_ENABLED = 'false'
@@ -20,7 +22,7 @@ const executable =
     'C:/Program Files/Google/Chrome/Application/chrome.exe',
     'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
   ].find(existsSync)
-let browser, owner, signupEmail
+let browser, signupEmail
 try {
   browser = await chromium.launch({ executablePath: executable, headless: true })
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } })
@@ -33,9 +35,16 @@ try {
   await page.goto(origin)
   await page.getByRole('heading', { name: /Stop chasing payments/ }).waitFor()
   await page.screenshot({ path: 'test-results/landing.png' })
-  await page.getByRole('button', { name: 'Explore Demo' }).click()
-  await page.getByRole('heading', { name: /Welcome, / }).waitFor()
-  owner = (await (await page.request.get(origin + '/api/auth/me')).json()).user.id
+  await page.getByRole('link', { name: 'Get Started Free', exact: true }).first().click()
+  signupEmail = randomUUID() + '@example.invalid'
+  await page.getByLabel('Full name').fill('Browser Owner')
+  await page.getByLabel('Business name').fill('Browser Business')
+  await page.getByLabel('Email address').fill(signupEmail)
+  await page.locator('input[name=password]').fill('DemoPass32095')
+  await page.getByLabel('Confirm password').fill('DemoPass32095')
+  await page.getByRole('button', { name: 'Create workspace' }).click()
+  await page.getByRole('heading', { name: 'Welcome, Browser' }).waitFor()
+
   await page.screenshot({ path: 'test-results/overview.png' })
   await page.getByRole('link', { name: 'Invoices', exact: true }).click()
   await page.getByRole('button', { name: 'Add Invoice' }).click()
@@ -63,18 +72,7 @@ try {
   await page.getByRole('link', { name: 'Export evidence' }).click()
   assert.match((await download).suggestedFilename(), /\.pdf$/)
   await page.getByRole('link', { name: 'Inbox', exact: true }).click()
-  await page
-    .getByRole('combobox', { name: 'Conversations', exact: true })
-    .selectOption('Needs approval')
-  await page.getByRole('button', { name: 'Edit draft' }).click()
-  await page
-    .getByRole('textbox', { name: 'Subject', exact: true })
-    .fill('Edited fictional reminder')
-  await page.getByRole('button', { name: 'Save draft' }).click()
-  await page.getByRole('heading', { name: 'Edited fictional reminder' }).waitFor()
-  await page.getByRole('button', { name: 'Approve simulation' }).click()
-  await page.getByText('Simulated email recorded.', { exact: true }).waitFor()
-  await page.getByRole('button', { name: /Aarav Shah/ }).click()
+  await page.getByRole('button', { name: /Browser Owner/ }).click()
   await page.getByRole('link', { name: 'Settings', exact: true }).click()
   await page.getByRole('heading', { name: 'Workspace settings' }).waitFor()
   await page.getByLabel('Email language').selectOption('Hindi')
@@ -88,16 +86,7 @@ try {
   await page.goto(origin)
   await page.screenshot({ path: 'test-results/mobile-landing.png' })
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
-  await page.getByRole('link', { name: 'Get Started Free', exact: true }).first().click()
-  signupEmail = randomUUID() + '@example.invalid'
-  await page.getByLabel('Full name').fill('Browser Owner')
-  await page.getByLabel('Business name').fill('Browser Business')
-  await page.getByLabel('Email address').fill(signupEmail)
-  await page.locator('input[name=password]').fill('DemoPass32095')
-  await page.getByLabel('Confirm password').fill('DemoPass32095')
-  await page.getByRole('button', { name: 'Create workspace' }).click()
-  await page.getByRole('heading', { name: 'Welcome, Browser' }).waitFor()
-
+  await page.goto(origin + '/app/overview')
   // Test T: complete universal multi-file upload workflow (CSV + XLSX + PDF) -> review -> edit -> import -> verify dashboard & MySQL
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.getByRole('button', { name: 'Add Invoice' }).click()
@@ -106,8 +95,24 @@ try {
   XLSX.utils.book_append_sheet(
     wb,
     XLSX.utils.aoa_to_sheet([
-      ['Invoice No', 'Customer Name', 'Email Address', 'Invoice Date', 'Due Date', 'Invoice Total', 'Amount Paid'],
-      ['E2E-XLSX-1', 'Excel Client', 'excelclient@example.invalid', '2026-01-05', '2026-01-20', 6000, 1000],
+      [
+        'Invoice No',
+        'Customer Name',
+        'Email Address',
+        'Invoice Date',
+        'Due Date',
+        'Invoice Total',
+        'Amount Paid',
+      ],
+      [
+        'E2E-XLSX-1',
+        'Excel Client',
+        'excelclient@example.invalid',
+        '2026-01-05',
+        '2026-01-20',
+        6000,
+        1000,
+      ],
     ]),
     'Invoices',
   )
@@ -120,7 +125,11 @@ try {
   )
   await page.locator('input[type="file"]').setInputFiles([
     { name: 'batch.csv', mimeType: 'text/csv', buffer: csvBuffer },
-    { name: 'work.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: xlsxBuffer },
+    {
+      name: 'work.xlsx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      buffer: xlsxBuffer,
+    },
     { name: 'doc.pdf', mimeType: 'application/pdf', buffer: pdfBuffer },
   ])
   await page.getByText('Selected files (3)').waitFor()
@@ -129,7 +138,9 @@ try {
   await page.getByLabel('Buyer email row 1').fill('fixedbuyer@example.invalid')
   await page.getByLabel('Opening paid row 4').fill('0')
   await page.screenshot({ path: 'test-results/upload-preview.png' })
-  await page.getByLabel('I verified the opening payment information for all selected invoices.').check()
+  await page
+    .getByLabel('I verified the opening payment information for all selected invoices.')
+    .check()
   await page.getByRole('button', { name: 'Import 3 invoices' }).click()
   await page.getByText('Imported 3 invoices.', { exact: true }).waitFor()
   await page.getByRole('button', { name: 'Done' }).click()
@@ -138,7 +149,7 @@ try {
   await page.getByText('E2E-CSV-1').waitFor()
   await page.getByText('E2E-PDF-1').waitFor()
   await page.getByRole('link', { name: 'Overview', exact: true }).click()
-  await page.getByText('₹12,000').first().waitFor()
+  await page.getByText('₹13,000').first().waitFor()
   await page.setViewportSize({ width: 390, height: 844 })
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
 
@@ -146,9 +157,11 @@ try {
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.getByRole('link', { name: 'Invoices', exact: true }).click()
   await page.getByRole('link', { name: 'E2E-PDF-1', exact: true }).click()
-  await page.getByPlaceholder('Write the buyer’s response…').fill('Testing chat delete flow.')
-  await page.getByRole('button', { name: 'Add simulated reply' }).click()
-  await page.getByText('Testing chat delete flow.').waitFor()
+  const selectedId = Number(new URL(page.url()).pathname.split('/').at(-1))
+  await query(
+    "INSERT INTO emails(business_id,invoice_id,direction,transport,address,subject,body,message_id) SELECT business_id,id,'Incoming','Gmail',email,'Browser fixture','Fixture for conversation deletion',? FROM live_invoice_balances WHERE id=? AND number='E2E-PDF-1'",
+    [randomUUID(), selectedId],
+  )
   await page.getByRole('link', { name: 'Inbox', exact: true }).click()
   await page.getByRole('button', { name: 'Delete chat' }).click()
   await page.getByRole('dialog').getByRole('button', { name: 'Delete chat' }).click()
@@ -167,12 +180,11 @@ try {
 
   assert.deepEqual(errors, [])
   console.log(
-    'Browser PASS: landing, isolated demo, manual invoice, partial payment, evidence download, draft editing and approval, settings, mobile layout, signup, and universal multi-file upload.',
+    'Browser PASS: landing, signup, manual invoice, partial payment, evidence download, settings, mobile layout, signup, and universal multi-file upload.',
   )
 } finally {
   await browser?.close()
   await new Promise((ok) => server.close(ok))
-  if (owner) await query('DELETE FROM users WHERE id=? AND email LIKE ?', [owner, '%@demo.invalid'])
   if (signupEmail) await query('DELETE FROM users WHERE email=?', [signupEmail])
   await pool.end()
 }
