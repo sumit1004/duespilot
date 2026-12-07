@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS invoices (
   total DECIMAL(14,2) NOT NULL,
   opening_paid DECIMAL(14,2) NOT NULL DEFAULT 0,
   notes TEXT NOT NULL,
+  is_test BOOLEAN NOT NULL DEFAULT FALSE,
   paused BOOLEAN NOT NULL DEFAULT FALSE,
   archived BOOLEAN NOT NULL DEFAULT FALSE,
   UNIQUE KEY(business_id,number),
@@ -77,13 +78,25 @@ CREATE TABLE IF NOT EXISTS payments (
   business_id INT UNSIGNED NOT NULL,
   invoice_id INT UNSIGNED NOT NULL,
   amount DECIMAL(14,2) NOT NULL CHECK(amount>0),
+  currency CHAR(3) NOT NULL DEFAULT 'INR',
   paid_on DATE NOT NULL,
   method VARCHAR(48) NOT NULL,
+  payment_source VARCHAR(32) NOT NULL DEFAULT 'Manual',
+  status VARCHAR(24) NOT NULL DEFAULT 'Verified',
   reference VARCHAR(120),
+  provider_payment_id VARCHAR(64) NULL,
+  provider_payment_link_id VARCHAR(64) NULL,
+  provider_order_id VARCHAR(64) NULL,
+  provider_account_id VARCHAR(64) NULL,
+  provider_mode VARCHAR(16) NULL,
+  is_test BOOLEAN NOT NULL DEFAULT FALSE,
+  verification_source VARCHAR(32) NOT NULL DEFAULT 'Manual',
+  verified_at DATETIME NULL,
   document_id INT UNSIGNED,
   request_key VARCHAR(80) NOT NULL,
   UNIQUE KEY(business_id,request_key),
   UNIQUE KEY(invoice_id,reference),
+  UNIQUE KEY uq_payments_provider (provider_account_id,provider_mode,provider_payment_id),
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   FOREIGN KEY (invoice_id,business_id) REFERENCES invoices(id,business_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -117,12 +130,13 @@ CREATE TABLE IF NOT EXISTS approvals (
   id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
   business_id INT UNSIGNED NOT NULL,
   invoice_id INT UNSIGNED NOT NULL,
-  kind ENUM('Reminder','Document','Clarification') NOT NULL,
+  kind ENUM('Reminder','Document','Clarification','PaymentLink','Acknowledgement') NOT NULL,
   address VARCHAR(254) NOT NULL,
   subject VARCHAR(250) NOT NULL,
   body TEXT NOT NULL,
   reason VARCHAR(600) NOT NULL,
   document_id INT UNSIGNED,
+  payment_link_id INT UNSIGNED NULL,
   balance DECIMAL(14,2) NOT NULL,
   version INT NOT NULL DEFAULT 1,
   state ENUM('Pending','Sending','Accepted','Simulated','Rejected','Cancelled','Uncertain') NOT NULL DEFAULT 'Pending',
@@ -158,7 +172,7 @@ CREATE TABLE IF NOT EXISTS followup_tasks (
   id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
   business_id INT UNSIGNED NOT NULL,
   invoice_id INT UNSIGNED NOT NULL,
-  kind ENUM('Reminder','Commitment','Verification','Dispute','Clarification','Missed commitment') NOT NULL,
+  kind ENUM('Reminder','Commitment','Verification','Dispute','Clarification','Missed commitment','Payment Review') NOT NULL,
   due DATE NOT NULL,
   detail VARCHAR(1000) NOT NULL,
   state ENUM('Pending','Completed','Cancelled') NOT NULL DEFAULT 'Pending',
@@ -241,12 +255,156 @@ CREATE TABLE IF NOT EXISTS upload_batch_files (
   FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-CREATE OR REPLACE VIEW invoice_balances AS
-SELECT i.*, b.name buyer, b.email, COALESCE(p.verified,0.00) verified,
- i.total-i.opening_paid-COALESCE(p.verified,0.00) outstanding
-FROM invoices i JOIN buyers b ON b.id=i.buyer_id AND b.business_id=i.business_id
-LEFT JOIN (SELECT invoice_id, SUM(amount) verified FROM payments GROUP BY invoice_id) p ON p.invoice_id=i.id;
+CREATE TABLE IF NOT EXISTS payment_settings (
+  business_id INT UNSIGNED PRIMARY KEY,
+  allow_partial_payments TINYINT(1) NOT NULL DEFAULT 1,
+  link_expiry_days INT UNSIGNED NOT NULL DEFAULT 7,
+  auto_attach_payment_link TINYINT(1) NOT NULL DEFAULT 1,
+  auto_acknowledge_payment TINYINT(1) NOT NULL DEFAULT 1,
+  connection_status VARCHAR(40) NOT NULL DEFAULT 'Not configured',
+  last_verified_at DATETIME NULL,
+  last_webhook_at DATETIME NULL,
+  last_poll_attempt_at DATETIME NULL,
+  next_poll_at DATETIME NULL,
+  polling_status VARCHAR(40) NOT NULL DEFAULT 'Idle',
+  last_reconciled_at DATETIME NULL,
+  last_error VARCHAR(255) NOT NULL DEFAULT '',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS payment_link_operations (
+  id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+  business_id INT UNSIGNED NOT NULL,
+  invoice_id INT UNSIGNED NOT NULL,
+  reference_id VARCHAR(40) NOT NULL,
+  request_key VARCHAR(80) NOT NULL,
+  amount_paise BIGINT UNSIGNED NOT NULL,
+  currency CHAR(3) NOT NULL DEFAULT 'INR',
+  status VARCHAR(24) NOT NULL DEFAULT 'Pending',
+  provider_payment_link_id VARCHAR(64) NULL,
+  last_error VARCHAR(255) NOT NULL DEFAULT '',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uq_plink_op_ref (reference_id),
+  UNIQUE KEY uq_plink_op_req (business_id,request_key),
+  INDEX idx_plink_op_inv (business_id,invoice_id,status),
+  FOREIGN KEY (invoice_id,business_id) REFERENCES invoices(id,business_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS payment_links (
+  id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+  business_id INT UNSIGNED NOT NULL,
+  invoice_id INT UNSIGNED NOT NULL,
+  provider VARCHAR(24) NOT NULL DEFAULT 'razorpay',
+  provider_account_id VARCHAR(64) NOT NULL,
+  provider_mode VARCHAR(16) NOT NULL,
+  is_test BOOLEAN NOT NULL DEFAULT FALSE,
+  provider_payment_link_id VARCHAR(64) NOT NULL,
+  reference_id VARCHAR(40) NOT NULL,
+  short_url VARCHAR(255) NOT NULL,
+  amount DECIMAL(14,2) NOT NULL,
+  amount_paise BIGINT UNSIGNED NOT NULL,
+  amount_paid_paise BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  currency CHAR(3) NOT NULL DEFAULT 'INR',
+  accept_partial TINYINT(1) NOT NULL DEFAULT 1,
+  is_tranche BOOLEAN NOT NULL DEFAULT FALSE,
+  status VARCHAR(32) NOT NULL DEFAULT 'created',
+  callback_url VARCHAR(255) NULL,
+  expires_at DATETIME NULL,
+  cancelled_at DATETIME NULL,
+  last_synced_at DATETIME NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uq_payment_link_provider (provider_account_id,provider_mode,provider_payment_link_id),
+  UNIQUE KEY uq_payment_link_ref (reference_id),
+  INDEX idx_payment_links_inv (business_id,invoice_id,status),
+  FOREIGN KEY (invoice_id,business_id) REFERENCES invoices(id,business_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS payment_webhook_events (
+  id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+  business_id INT UNSIGNED NULL,
+  provider VARCHAR(24) NOT NULL DEFAULT 'razorpay',
+  provider_account_id VARCHAR(64) NOT NULL DEFAULT '',
+  provider_mode VARCHAR(16) NOT NULL DEFAULT '',
+  event_id VARCHAR(96) NULL,
+  delivery_hash CHAR(64) NOT NULL,
+  event_type VARCHAR(64) NOT NULL,
+  signature_verified TINYINT(1) NOT NULL DEFAULT 0,
+  payload JSON NOT NULL,
+  processing_status VARCHAR(24) NOT NULL DEFAULT 'Received',
+  attempts INT UNSIGNED NOT NULL DEFAULT 0,
+  next_retry_at DATETIME NULL,
+  error_message VARCHAR(255) NOT NULL DEFAULT '',
+  received_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  processed_at DATETIME NULL,
+  UNIQUE KEY uq_webhook_delivery (provider,delivery_hash),
+  UNIQUE KEY uq_webhook_event (provider,provider_account_id,event_id),
+  INDEX idx_webhook_status (processing_status,next_retry_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS payment_reconciliations (
+  id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+  business_id INT UNSIGNED NOT NULL,
+  invoice_id INT UNSIGNED NOT NULL,
+  payment_id INT UNSIGNED NULL,
+  payment_link_id INT UNSIGNED NULL,
+  event_kind VARCHAR(32) NOT NULL,
+  provider VARCHAR(24) NOT NULL DEFAULT 'razorpay',
+  provider_account_id VARCHAR(64) NOT NULL DEFAULT '',
+  provider_mode VARCHAR(16) NOT NULL DEFAULT '',
+  provider_payment_id VARCHAR(64) NULL,
+  provider_refund_id VARCHAR(64) NULL,
+  provider_dispute_id VARCHAR(64) NULL,
+  external_ref VARCHAR(96) NOT NULL,
+  amount DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  excess_amount DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  balance_adjustment DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  status VARCHAR(24) NOT NULL DEFAULT 'Reconciled',
+  summary VARCHAR(255) NOT NULL,
+  details JSON NULL,
+  resolved_at DATETIME NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uq_reconcile_ext (provider,provider_account_id,provider_mode,event_kind,external_ref),
+  INDEX idx_reconcile_inv (business_id,invoice_id,status),
+  FOREIGN KEY (invoice_id,business_id) REFERENCES invoices(id,business_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE OR REPLACE VIEW invoice_balances AS
+SELECT i.*, b.name buyer, b.email,
+ COALESCE(p.verified,0.00) verified,
+ COALESCE(p.razorpay_verified,0.00) razorpay_verified,
+ COALESCE(p.manual_verified,0.00) manual_verified,
+ COALESCE(r.refunded,0.00) refunded,
+ COALESCE(p.verified,0.00)-COALESCE(r.refunded,0.00) net_recovered,
+ COALESCE(p.razorpay_verified,0.00)-COALESCE(r.refunded,0.00) razorpay_recovered,
+ COALESCE(p.manual_verified,0.00) manual_recovered,
+ COALESCE(p.test_verified,0.00) test_verified,
+ COALESCE(r.test_refunded,0.00) test_refunded,
+ COALESCE(p.test_verified,0.00)-COALESCE(r.test_refunded,0.00) test_recovered,
+ GREATEST(0.00, i.total-i.opening_paid-COALESCE(p.verified,0.00)+COALESCE(r.refunded,0.00)-COALESCE(p.test_verified,0.00)+COALESCE(r.test_refunded,0.00)) test_outstanding,
+ CASE WHEN i.is_test=1
+  THEN GREATEST(0.00, i.total-i.opening_paid-COALESCE(p.verified,0.00)+COALESCE(r.refunded,0.00)-COALESCE(p.test_verified,0.00)+COALESCE(r.test_refunded,0.00))
+  ELSE GREATEST(0.00, i.total-i.opening_paid-COALESCE(p.verified,0.00)+COALESCE(r.refunded,0.00))
+ END outstanding
+FROM invoices i JOIN buyers b ON b.id=i.buyer_id AND b.business_id=i.business_id
+LEFT JOIN (
+ SELECT invoice_id,
+  SUM(CASE WHEN is_test=0 AND COALESCE(provider_mode,'live')<>'test' THEN amount ELSE 0.00 END) verified,
+  SUM(CASE WHEN payment_source='Razorpay' AND is_test=0 AND COALESCE(provider_mode,'live')<>'test' THEN amount ELSE 0.00 END) razorpay_verified,
+  SUM(CASE WHEN payment_source<>'Razorpay' AND is_test=0 THEN amount ELSE 0.00 END) manual_verified,
+  SUM(CASE WHEN is_test=1 OR provider_mode='test' THEN amount ELSE 0.00 END) test_verified
+ FROM payments GROUP BY invoice_id
+) p ON p.invoice_id=i.id
+LEFT JOIN (
+ SELECT invoice_id,
+  SUM(CASE WHEN COALESCE(provider_mode,'live')<>'test' AND event_kind IN ('Refund','ChargebackLost') AND status='Reconciled' THEN balance_adjustment ELSE 0.00 END) refunded,
+  SUM(CASE WHEN provider_mode='test' AND event_kind IN ('Refund','ChargebackLost') AND status='Reconciled' THEN balance_adjustment ELSE 0.00 END) test_refunded
+ FROM payment_reconciliations GROUP BY invoice_id
+) r ON r.invoice_id=i.id;
 
 CREATE OR REPLACE VIEW live_invoice_balances AS
 SELECT v.* FROM invoice_balances v JOIN businesses b ON b.id=v.business_id WHERE b.demo=0

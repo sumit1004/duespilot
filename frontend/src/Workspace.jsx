@@ -185,6 +185,42 @@ export function Overview() {
           </div>
         ))}
       </div>
+      <div className="metrics-sub">
+        <span>
+          Razorpay recovered: <strong>{inr(d.totals.razorpay_recovered || 0)}</strong>
+        </span>
+        <span>
+          Manual recovered: <strong>{inr(d.totals.manual_recovered || 0)}</strong>
+        </span>
+        {(Number(d.totals.test_recovered || 0) > 0 ||
+          Number(d.totals.test_outstanding || 0) > 0 ||
+          s?.payment?.mode === 'test') && (
+          <span>
+            Test Mode recovered: <strong>{inr(d.totals.test_recovered || 0)}</strong>
+          </span>
+        )}
+        <span>
+          Status: <strong>{d.totals.paid_count || 0}</strong> Paid ·{' '}
+          <strong>{d.totals.partial_count || 0}</strong> Partial ·{' '}
+          <strong>{d.totals.unpaid_count || 0}</strong> Unpaid
+        </span>
+        <span>
+          Active links: <strong>{d.totals.pending_links_count || 0}</strong>
+          {Number(d.totals.reconciliation_issues_count || 0) > 0 && (
+            <>
+              {' · '}
+              <strong className="err-text">
+                {d.totals.reconciliation_issues_count} review needed
+              </strong>
+            </>
+          )}
+          {Number(d.totals.refunded || 0) > 0 && (
+            <>
+              {' · '}Refunded: <strong>{inr(d.totals.refunded)}</strong>
+            </>
+          )}
+        </span>
+      </div>
       <section className="assistant-card">
         <div className="agent-icon">
           <Route size={25} />
@@ -440,6 +476,7 @@ export function Invoices() {
                     </td>
                     <td>
                       <InvoiceLink id={i.id}>{i.number}</InvoiceLink>
+                      {i.is_test && <small className="test-tag">Test</small>}
                     </td>
                     <td>{i.buyer}</td>
                     <td>{inr(i.total)}</td>

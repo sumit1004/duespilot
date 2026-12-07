@@ -73,7 +73,74 @@ export async function processDue(b) {
 }
 export function startJobs() {
   let running = false
+  let razorpayPollRunning = false
+  let pollTimer = null
+  let initialPollTimeout = null
   const seconds = Math.max(5, Math.min(59, Number(env.EMAIL_SYNC_INTERVAL_SECONDS) || 30))
+
+  async function runRazorpayPollCycle() {
+    if (razorpayPollRunning) return
+    const {
+      readRazorpayConfig,
+      reconcilePendingPayments,
+      updatePollingWorkerState,
+    } = await import('./razorpay.js')
+    const rzpCfg = readRazorpayConfig()
+    if (!rzpCfg.enabled || !rzpCfg.pollingEnabled) {
+      updatePollingWorkerState({ running: false, activePoll: false, nextTickAt: null })
+      return
+    }
+    razorpayPollRunning = true
+    const nowIso = new Date().toISOString().slice(0, 19).replace('T', ' ')
+    updatePollingWorkerState({ activePoll: true, lastTickAt: nowIso })
+    try {
+      const biz = await one(
+        'SELECT id FROM businesses WHERE id=? AND demo=0',
+        [rzpCfg.workspaceId],
+      )
+      if (biz) {
+        await reconcilePendingPayments(biz.id)
+      }
+      const nextIso = new Date(Date.now() + rzpCfg.reconcileIntervalSeconds * 1000)
+        .toISOString()
+        .slice(0, 19)
+        .replace('T', ' ')
+      updatePollingWorkerState({
+        activePoll: false,
+        lastSuccessAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+        nextTickAt: nextIso,
+        lastError: '',
+      })
+    } catch (err) {
+      updatePollingWorkerState({
+        activePoll: false,
+        lastError: err?.message || 'Razorpay polling error',
+      })
+    } finally {
+      razorpayPollRunning = false
+    }
+  }
+
+  import('./razorpay.js')
+    .then(({ readRazorpayConfig, updatePollingWorkerState }) => {
+      const rzpCfg = readRazorpayConfig()
+      if (rzpCfg.enabled && rzpCfg.pollingEnabled) {
+        const intervalMs = Math.max(10, rzpCfg.reconcileIntervalSeconds) * 1000
+        updatePollingWorkerState({
+          running: true,
+          startedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+          nextTickAt: new Date(Date.now() + 1500).toISOString().slice(0, 19).replace('T', ' '),
+        })
+        initialPollTimeout = setTimeout(() => {
+          void runRazorpayPollCycle()
+        }, 1500)
+        pollTimer = setInterval(() => {
+          void runRazorpayPollCycle()
+        }, intervalMs)
+      }
+    })
+    .catch(() => {})
+
   const job = cron.schedule('*/' + seconds + ' * * * * *', async () => {
     if (running) return
     running = true
@@ -111,8 +178,14 @@ export function startJobs() {
   })
   return {
     async stop() {
+      if (initialPollTimeout) clearTimeout(initialPollTimeout)
+      if (pollTimer) clearInterval(pollTimer)
+      const { updatePollingWorkerState } = await import('./razorpay.js').catch(() => ({}))
+      updatePollingWorkerState?.({ running: false, activePoll: false, nextTickAt: null })
       await job.stop()
-      while (running) await new Promise((resolve) => setTimeout(resolve, 100))
+      while (running || razorpayPollRunning) {
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
     },
   }
 }

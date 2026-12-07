@@ -7,6 +7,7 @@ import { Landing, AuthPage } from './Public'
 import { Layout, Overview, Invoices } from './Workspace'
 import { Detail, InboxPage } from './Detail'
 import { Settings } from './Settings'
+import { PaymentStatus } from './PaymentStatus'
 import './styles.css'
 function App() {
   const [user, setUser] = useState(undefined),
@@ -38,6 +39,7 @@ function App() {
         <Route path="/" element={<Landing />} />
         <Route path="/login" element={<AuthPage key="login" />} />
         <Route path="/signup" element={<AuthPage key="signup" signup />} />
+        <Route path="/payment/status" element={<PaymentStatus />} />
         <Route
           path="/app"
           element={

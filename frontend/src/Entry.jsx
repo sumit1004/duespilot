@@ -31,6 +31,7 @@ const initial = {
   total: '',
   opening_paid: '',
   notes: '',
+  is_test: false,
   currency: 'INR',
 }
 
@@ -203,7 +204,7 @@ function ManualInvoiceForm({ existing, onBack, onClose, onSaved }) {
       const result = await api(
         existing ? '/invoices/' + existing.id : '/invoices',
         existing ? 'PATCH' : 'POST',
-        { ...v, confirmed },
+        { ...v, is_test: Boolean(v.is_test), confirmed },
       )
       await onSaved(result.id || existing?.id)
       onClose()
@@ -262,6 +263,14 @@ function ManualInvoiceForm({ existing, onBack, onClose, onSaved }) {
             />
           </Field>
         </div>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={Boolean(v.is_test)}
+            onChange={(e) => put('is_test', e.target.checked)}
+          />
+          Test Mode invoice (for Razorpay Test checkout only; excluded from live revenue)
+        </label>
         <label className="check">
           <input
             type="checkbox"

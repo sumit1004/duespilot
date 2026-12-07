@@ -1,6 +1,6 @@
 import React, { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Save, ShieldCheck, RefreshCw, LogOut } from 'lucide-react'
+import { Save, ShieldCheck, RefreshCw, LogOut, CreditCard, Copy, HelpCircle } from 'lucide-react'
 import { PageHead, useData, Load, api, Field, Button, Notice, Badge, useApp, Modal } from './common'
 export function Settings() {
   const { data: s, error, refresh } = useData('/settings'),
@@ -8,6 +8,8 @@ export function Settings() {
     nav = useNavigate(),
     [test, setTest] = useState(null),
     [diagnostic, setDiagnostic] = useState(null),
+    [payGuide, setPayGuide] = useState(false),
+    [payBusy, setPayBusy] = useState(false),
     [err, setErr] = useState(''),
     [busy, wait] = useState(false)
   if (!s) return <Load error={error} refresh={refresh} />
@@ -175,6 +177,16 @@ export function Settings() {
             : 'Disconnected. Configure the API key in backend/.env.'}
         </p>
       </section>
+      <RazorpaySettingsCard
+        p={s.payment}
+        busy={payBusy}
+        setBusy={setPayBusy}
+        setErr={setErr}
+        refresh={refresh}
+        notify={notify}
+        onOpenGuide={() => setPayGuide(true)}
+      />
+      {payGuide && <RazorpaySetupModal p={s.payment} onClose={() => setPayGuide(false)} />}
       {!s.demo && (
         <form className="card" onSubmit={change}>
           <h2>Change password</h2>
@@ -215,5 +227,238 @@ export function Settings() {
         </Button>
       </div>
     </>
+  )
+}
+
+function RazorpaySettingsCard({ p, busy, setBusy, setErr, refresh, notify, onOpenGuide }) {
+  if (!p) return null
+  async function savePaymentPrefs(e) {
+    e.preventDefault()
+    const f = Object.fromEntries(new FormData(e.currentTarget))
+    setBusy(true)
+    setErr('')
+    try {
+      await api('/settings/payments', 'PATCH', {
+        allowPartialPayments: f.allowPartialPayments === 'on',
+        linkExpiryDays: Number(f.linkExpiryDays),
+        autoAttachPaymentLink: f.autoAttachPaymentLink === 'on',
+        autoAcknowledgePayment: f.autoAcknowledgePayment === 'on',
+      })
+      await refresh()
+      notify('Razorpay collection preferences saved.')
+    } catch (ex) {
+      setErr(ex.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  async function runPayAction(path, okMessage) {
+    setBusy(true)
+    setErr('')
+    try {
+      const r = await api(path, 'POST', {})
+      await refresh()
+      if (r.ok === false && r.error) setErr(r.error)
+      else notify(okMessage)
+    } catch (ex) {
+      setErr(ex.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <section className="card">
+      <div className="split">
+        <h2>
+          <CreditCard size={18} /> Online payment collection (Razorpay)
+        </h2>
+        <div className="buttons">
+          {p.authorized && p.environmentLabel && (
+            <Badge>{p.environmentLabel === 'Test' ? 'Test Mode' : 'Live Mode'}</Badge>
+          )}
+          <Badge>{p.status}</Badge>
+        </div>
+      </div>
+      <p>{p.summary}</p>
+      {p.authorized && p.pollingEnabled && p.pollingWorkerRunning && (
+        <div className="poll-banner">
+          Automatic payment verification is active through Razorpay API polling. Webhooks are not
+          required for local development.
+        </div>
+      )}
+      {p.authorized && (
+        <>
+          <div className="factgrid">
+            <div>
+              <small>Provider & environment</small>
+              {p.provider || 'Razorpay'} · {p.environmentLabel || 'Live'}
+            </div>
+            <div>
+              <small>Authorized workspace</small>
+              {p.workspaceName} (ID {p.workspaceId})
+            </div>
+            <div>
+              <small>API connectivity</small>
+              {p.connected ? 'Verified' : p.status}
+            </div>
+            <div>
+              <small>API Key ID</small>
+              {p.keyHint || 'Not set in backend/.env'}
+            </div>
+            <div>
+              <small>Verification method</small>
+              {p.verificationMethod}
+            </div>
+            <div>
+              <small>Polling worker & interval</small>
+              {p.pollingEnabled
+                ? `${p.pollingStatus || 'Active'} · Every ${p.pollingIntervalSeconds}s`
+                : 'Disabled'}
+            </div>
+            <div>
+              <small>Webhook configuration</small>
+              {p.webhookStatus || (p.webhookConfigured ? 'Configured' : 'Not configured')}
+            </div>
+            <div>
+              <small>Last verified (UTC)</small>
+              {p.lastVerifiedAt || 'Not verified yet'}
+            </div>
+            <div>
+              <small>Last reconciliation (UTC)</small>
+              {p.lastReconciledAt || 'Pending first check'}
+            </div>
+            <div>
+              <small>Next scheduled check (UTC)</small>
+              {p.nextPollAt || 'Pending'}
+            </div>
+          </div>
+          {p.webhookEnabled && p.webhookUrl && (
+            <div className="copyline">
+              <span>
+                <small>Webhook URL</small>
+                <code>{p.webhookUrl}</code>
+              </span>
+              <Button
+                type="button"
+                onClick={async () => {
+                  await navigator.clipboard.writeText(p.webhookUrl)
+                  notify('Webhook URL copied.')
+                }}
+              >
+                <Copy size={14} /> Copy URL
+              </Button>
+            </div>
+          )}
+          <Notice bad>{p.lastError}</Notice>
+          <div className="buttons">
+            <Button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                runPayAction(
+                  '/settings/payments/test-connection',
+                  'Razorpay API credentials verified.',
+                )
+              }
+            >
+              <ShieldCheck size={15} /> Test Connection
+            </Button>
+            <Button
+              type="button"
+              disabled={busy || !p.enabled}
+              onClick={() =>
+                runPayAction(
+                  '/settings/payments/sync',
+                  'Payment links and recent transactions synced.',
+                )
+              }
+            >
+              <RefreshCw size={15} /> Sync Payments Now
+            </Button>
+            <Button type="button" kind="quiet" onClick={onOpenGuide}>
+              <HelpCircle size={15} /> Setup Instructions
+            </Button>
+          </div>
+          <form onSubmit={savePaymentPrefs} className="prefs-form">
+            <div className="formgrid">
+              <Field
+                label="Payment link expiry (days)"
+                name="linkExpiryDays"
+                type="number"
+                min="1"
+                max="90"
+                defaultValue={p.linkExpiryDays}
+                required
+              />
+            </div>
+            <label className="check">
+              <input
+                type="checkbox"
+                name="allowPartialPayments"
+                defaultChecked={p.allowPartialPayments}
+              />
+              Allow partial payments on Razorpay links
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                name="autoAttachPaymentLink"
+                defaultChecked={p.autoAttachPaymentLink}
+              />
+              Automatically include Razorpay payment links in reminder drafts
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                name="autoAcknowledgePayment"
+                defaultChecked={p.autoAcknowledgePayment}
+              />
+              Prepare owner-approved acknowledgement email when invoice settles
+            </label>
+            <button className="btn primary" disabled={busy}>
+              <Save size={15} /> Save payment preferences
+            </button>
+          </form>
+        </>
+      )}
+    </section>
+  )
+}
+
+function RazorpaySetupModal({ p, onClose }) {
+  return (
+    <Modal title="Razorpay Setup Instructions" onClose={onClose}>
+      <p>
+        API secrets remain strictly in <code>backend/.env</code> on your server and are never stored
+        in browser storage or database tables.
+      </p>
+      <ol className="guide-list">
+        <li>
+          Complete Razorpay merchant KYC and generate Live API Keys in Razorpay Dashboard under{' '}
+          <strong>Account & Settings &rarr; API Keys</strong>.
+        </li>
+        <li>
+          In <code>backend/.env</code>, set <code>RAZORPAY_ENABLED=true</code>,{' '}
+          <code>RAZORPAY_MODE=live</code>, <code>RAZORPAY_KEY_ID</code>,{' '}
+          <code>RAZORPAY_KEY_SECRET</code>, <code>RAZORPAY_WEBHOOK_SECRET</code>, and your public
+          HTTPS URL as <code>PUBLIC_BASE_URL</code>.
+        </li>
+        <li>
+          In Razorpay Dashboard &rarr; Webhooks, point the endpoint URL to{' '}
+          <code>{p?.webhookUrl || 'https://your-domain/api/webhooks/razorpay'}</code> with the same{' '}
+          <code>RAZORPAY_WEBHOOK_SECRET</code>.
+        </li>
+        <li>
+          Subscribe to events: <code>payment_link.paid</code>,{' '}
+          <code>payment_link.partially_paid</code>, <code>payment_link.cancelled</code>,{' '}
+          <code>payment_link.expired</code>, <code>payment.captured</code>,{' '}
+          <code>payment.failed</code>, <code>refund.processed</code>, and{' '}
+          <code>payment.dispute.created</code>.
+        </li>
+        <li>
+          Restart DuesPilot backend and click <strong>Test Connection</strong> here.
+        </li>
+      </ol>
+    </Modal>
   )
 }

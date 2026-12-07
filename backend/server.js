@@ -8,6 +8,7 @@ import { env, query, pool, describeDatabaseError } from './db.js'
 import { auth } from './auth.js'
 import routes from './routes.js'
 import { startJobs } from './jobs.js'
+import { ingestWebhookEvent, verifyAndRecordCallback } from './razorpay.js'
 export function createApp() {
   const app = express()
   app.disable('x-powered-by')
@@ -28,6 +29,34 @@ export function createApp() {
       message: { error: 'Too many requests.' },
     }),
   )
+  const webhookLimiter = rateLimit({
+    windowMs: 60000,
+    limit: 120,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: 'Too many webhook requests.' },
+  })
+  app.post(
+    '/api/webhooks/razorpay',
+    webhookLimiter,
+    express.raw({ type: 'application/json', limit: '1mb' }),
+    async (req, res, next) => {
+      try {
+        const result = await ingestWebhookEvent(req.body, req.headers)
+        res.json(result)
+      } catch (err) {
+        next(err)
+      }
+    },
+  )
+  app.get('/api/payment-status', async (req, res, next) => {
+    try {
+      const result = await verifyAndRecordCallback(req.query)
+      res.json(result)
+    } catch (err) {
+      next(err)
+    }
+  })
   app.use(express.json({ limit: '2mb' }))
   app.get('/health/live', (req, res) => res.json({ status: 'up' }))
   app.get(['/health', '/health/ready'], async (req, res) => {

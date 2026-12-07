@@ -157,6 +157,8 @@ try {
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.getByRole('link', { name: 'Invoices', exact: true }).click()
   await page.getByRole('link', { name: 'E2E-PDF-1', exact: true }).click()
+  await page.getByText('Online payment collection').waitFor()
+  await page.getByText('Payment gateway not connected for this workspace.').waitFor()
   const selectedId = Number(new URL(page.url()).pathname.split('/').at(-1))
   await query(
     "INSERT INTO emails(business_id,invoice_id,direction,transport,address,subject,body,message_id) SELECT business_id,id,'Incoming','Gmail',email,'Browser fixture','Fixture for conversation deletion',? FROM live_invoice_balances WHERE id=? AND number='E2E-PDF-1'",
@@ -177,10 +179,20 @@ try {
   await page.getByText('Your workspace is empty. Add your first invoice to get started.').waitFor()
   await page.getByRole('link', { name: 'Overview', exact: true }).click()
   await page.getByText('₹0').first().waitFor()
+  await page.getByText('Razorpay recovered:').waitFor()
+  await page.getByRole('button', { name: /Account/i }).click()
+  await page.getByRole('link', { name: 'Settings', exact: true }).click()
+  await page.getByText('Online payment collection (Razorpay)').waitFor()
+  await page.getByText('Payment gateway not connected', { exact: true }).first().waitFor()
+  await page.goto(
+    origin +
+      '/payment/status?razorpay_payment_id=pay_invalid&razorpay_payment_link_id=plink_invalid&razorpay_payment_link_status=paid&razorpay_signature=bad',
+  )
+  await page.getByRole('heading', { name: 'Payment verification incomplete' }).waitFor()
 
   assert.deepEqual(errors, [])
   console.log(
-    'Browser PASS: landing, signup, manual invoice, partial payment, evidence download, settings, mobile layout, signup, and universal multi-file upload.',
+    'Browser PASS: landing, signup, manual invoice, partial payment, evidence download, settings, mobile layout, Razorpay gateway UI, and universal multi-file upload.',
   )
 } finally {
   await browser?.close()

@@ -114,15 +114,27 @@ export async function probeCredentials() {
 async function validateDraft(db, b, d) {
   const i = await invoice(b, d.invoice_id, db, true),
     s = await settings(b, db)
-  requireThat(
-    !i.archived &&
-      !i.paused &&
-      s.active &&
-      cents(i.outstanding) > 0n &&
-      cents(i.outstanding) === cents(d.balance),
-    409,
-    'Invoice changed or reminders are paused.',
-  )
+  if (d.kind === 'Acknowledgement') {
+    requireThat(
+      !i.archived &&
+        s.active &&
+        !i.disputed &&
+        cents(i.outstanding) === 0n &&
+        cents(d.balance) === 0n,
+      409,
+      'Invoice is not settled cleanly or has an open dispute.',
+    )
+  } else {
+    requireThat(
+      !i.archived &&
+        !i.paused &&
+        s.active &&
+        cents(i.outstanding) > 0n &&
+        cents(i.outstanding) === cents(d.balance),
+      409,
+      'Invoice changed or reminders are paused.',
+    )
+  }
   requireThat(
     i.email === d.address && mode(s) === d.transport,
     409,
@@ -142,7 +154,66 @@ async function validateDraft(db, b, d) {
     )
     requireThat(attachment, 409, 'Original invoice attachment unavailable.')
   }
-  return { i, s, attachment }
+  let paymentLink = null
+  if (d.payment_link_id) {
+    const { readRazorpayConfig } = await import('./razorpay.js')
+    const cfg = readRazorpayConfig()
+    requireThat(
+      cfg.enabled && Number(b) === cfg.workspaceId,
+      409,
+      'Payment gateway not connected for this workspace.',
+    )
+    paymentLink = await one(
+      'SELECT * FROM payment_links WHERE id=? AND business_id=? AND invoice_id=? AND provider_account_id=? AND provider_mode=?',
+      [d.payment_link_id, b, i.id, cfg.providerAccountId, cfg.mode],
+      db,
+    )
+    const linkRem = paymentLink
+      ? BigInt(paymentLink.amount_paise) - BigInt(paymentLink.amount_paid_paise)
+      : 0n
+    requireThat(
+      paymentLink &&
+        ['created', 'partially_paid'].includes(paymentLink.status) &&
+        (!paymentLink.expires_at ||
+          Date.parse(String(paymentLink.expires_at).replace(' ', 'T') + 'Z') > Date.now()) &&
+        linkRem > 0n &&
+        linkRem <= cents(i.outstanding) &&
+        (linkRem === cents(i.outstanding) || Boolean(paymentLink.is_tranche)),
+      409,
+      'Attached Razorpay payment link expired or no longer matches the unpaid balance.',
+    )
+  }
+  return { i, s, attachment, paymentLink }
+}
+function escapeHtml(text) {
+  return String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+function buildPaymentEmailHtml(s, i, bodyText, paymentLink) {
+  if (!paymentLink?.short_url) return undefined
+  const url = escapeHtml(paymentLink.short_url)
+  const paragraphs = String(bodyText || '')
+    .split(/\n{2,}/)
+    .map((p) => `<p style="margin:0 0 14px;line-height:1.55;color:#1f2933;">${escapeHtml(p).replace(/\n/g, '<br>')}</p>`)
+    .join('')
+  return [
+    '<div style="font-family:Arial,Helvetica,sans-serif;max-width:600px;margin:0 auto;color:#1f2933;">',
+    paragraphs,
+    '<div style="margin:20px 0;padding:16px;border:1px solid #d1e7dd;border-radius:8px;background:#f8fbf9;">',
+    paymentLink.is_test || paymentLink.provider_mode === 'test'
+      ? '<div style="font-size:11px;font-weight:700;color:#856018;background:#fff4d8;display:inline-block;padding:3px 8px;border-radius:99px;margin-bottom:8px;">Razorpay Test Mode &middot; No real money will be deducted</div>'
+      : '',
+    `<div style="font-size:13px;color:#495057;margin-bottom:6px;">Invoice <strong>${escapeHtml(i.number)}</strong> &middot; Balance due: <strong>INR ${escapeHtml(i.outstanding)}</strong>${paymentLink.is_tranche ? ` &middot; This link collects <strong>INR ${escapeHtml(paymentLink.amount)}</strong>` : ''}</div>`,
+    `<a href="${url}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:11px 22px;background:#087f5b;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;font-size:14px;">Pay Invoice Now</a>`,
+    `<div style="font-size:12px;color:#6c757d;margin-top:10px;word-break:break-all;">Or open secure Razorpay link: <a href="${url}" style="color:#087f5b;">${url}</a></div>`,
+    '</div>',
+    `<div style="font-size:12px;color:#6c757d;">Sent on behalf of ${escapeHtml(s.name)}</div>`,
+    '</div>',
+  ].join('')
 }
 export async function approve(b, id, version, makeTransport = smtp) {
   const stub = await one('SELECT invoice_id FROM approvals WHERE business_id=? AND id=?', [b, id])
@@ -171,14 +242,28 @@ export async function approve(b, id, version, makeTransport = smtp) {
   let submitting = false
   try {
     return await tx(async (db) => {
-      const { i, s, attachment } = await validateDraft(db, b, d)
+      const { i, s, attachment, paymentLink } = await validateDraft(db, b, d)
       submitting = true
+      const priorMsgs = await query(
+        'SELECT message_id FROM emails WHERE business_id=? AND invoice_id=? ORDER BY id ASC',
+        [b, i.id],
+        db,
+      )
+      const threadIds = priorMsgs.map((m) => m.message_id).filter(Boolean)
+      const inReplyTo = threadIds.length ? threadIds[threadIds.length - 1] : undefined
+      const plainText =
+        paymentLink?.short_url && !d.body.includes(paymentLink.short_url)
+          ? `${d.body}\n\nPay online securely via Razorpay: ${paymentLink.short_url}`
+          : d.body
+      const htmlBody = buildPaymentEmailHtml(s, i, d.body, paymentLink)
       const sent = await makeTransport().sendMail({
         from: env.EMAIL_USER,
         to: i.email,
         subject: d.subject,
-        text: d.body,
+        text: plainText,
+        ...(htmlBody ? { html: htmlBody } : {}),
         messageId: msgId,
+        ...(inReplyTo ? { inReplyTo, references: threadIds.slice(-10) } : {}),
         attachments: attachment
           ? [
               {
@@ -205,7 +290,7 @@ export async function approve(b, id, version, makeTransport = smtp) {
           d.transport,
           i.email,
           d.subject,
-          d.body,
+          plainText,
           sent.messageId || msgId,
           d.document_id,
         ],

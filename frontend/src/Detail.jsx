@@ -18,6 +18,10 @@ import {
   ShieldCheck,
   Paperclip,
   Trash2,
+  Copy,
+  ExternalLink,
+  CreditCard,
+  XCircle,
 } from 'lucide-react'
 import {
   useData,
@@ -95,7 +99,16 @@ function Draft({ d, refresh, id }) {
   return (
     <article className="draft">
       <div className="split">
-        <strong>Email draft</strong>
+        <strong>
+          Email draft
+          {d.kind === 'Acknowledgement'
+            ? ' · Payment Acknowledgement'
+            : d.kind === 'PaymentLink'
+              ? ' · Payment Link Email'
+              : d.payment_link_id
+                ? ' · Razorpay Link Attached'
+                : ''}
+        </strong>
         <Badge>{d.transport}</Badge>
       </div>
       <small>To {d.address}</small>
@@ -314,7 +327,8 @@ export function Detail() {
         <div className="split">
           <h2>Invoice details</h2>
           <div className="buttons">
-            <Badge>{i.financial}</Badge>
+            {i.is_test && <Badge>Test Invoice</Badge>}
+            <Badge>{i.test_settled ? 'Paid (Test Mode)' : i.financial}</Badge>
             <Badge>{i.archived ? 'Archived' : i.recovery}</Badge>
           </div>
         </div>
@@ -342,6 +356,14 @@ export function Detail() {
         </div>
         {i.notes && <p>{i.notes}</p>}
       </section>
+      <PaymentCollectionCard
+        i={i}
+        paymentSettings={s?.payment}
+        closed={closed}
+        mutate={mutate}
+        notify={notify}
+        refresh={refresh}
+      />
       <section className="assistant-card">
         <div className="agent-icon">
           <Route />
@@ -428,9 +450,14 @@ export function Detail() {
           i.payments.map((p) => (
             <div className="listrow" key={p.id}>
               <span>
-                <strong>{inr(p.amount)}</strong> · {p.method}
+                <strong>{inr(p.amount)}</strong> · {p.method}{' '}
+                <Badge>{p.payment_source || 'Manual'}</Badge>{' '}
+                {(p.is_test || p.provider_mode === 'test') && <Badge>Test Mode</Badge>}{' '}
+                {p.status && p.status !== 'Verified' && <Badge>{p.status}</Badge>}
                 <small>
-                  {p.reference || 'No reference'} · {day(p.paid_on)}
+                  {p.provider_payment_id ? `${p.provider_payment_id} · ` : ''}
+                  {p.reference && p.reference !== p.provider_payment_id ? `${p.reference} · ` : ''}
+                  {p.verification_source || 'Manual'} · {day(p.paid_on)}
                 </small>
               </span>
               {p.document_id && (
@@ -440,6 +467,20 @@ export function Detail() {
           ))
         ) : (
           <Empty>No payments recorded in DuesPilot.</Empty>
+        )}
+        {i.payment_reconciliations?.length > 0 && (
+          <div className="reconcile-block">
+            <h3>Reconciliation & gateway events</h3>
+            {i.payment_reconciliations.map((r) => (
+              <div className="listrow" key={r.id}>
+                <span>
+                  <strong>{r.event_kind}</strong> · {inr(r.amount)} <Badge>{r.status}</Badge>
+                  <small>{r.summary}</small>
+                </span>
+                <small>{stamp(r.created_at)}</small>
+              </div>
+            ))}
+          </div>
         )}
       </section>
       <section className="card">
@@ -788,5 +829,247 @@ export function InboxPage() {
         </Modal>
       )}
     </>
+  )
+}
+
+function PaymentCollectionCard({ i, paymentSettings, closed, mutate, notify, refresh }) {
+  const [busy, setBusy] = useState(false)
+  const totalNum = Number(i.total || 0)
+  const settledNum = Math.max(0, totalNum - Number(i.outstanding || 0))
+  const pct = totalNum > 0 ? Math.min(100, Math.round((settledNum / totalNum) * 100)) : 0
+  const activeLink = (i.payment_links || []).find((l) =>
+    ['created', 'partially_paid'].includes(l.status),
+  )
+
+  async function runAction(path, data = {}, msg) {
+    setBusy(true)
+    try {
+      const r = await api(path, 'POST', data)
+      await refresh()
+      notify(msg || (r.reused ? 'Active Razorpay payment link loaded.' : 'Payment link ready.'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section className="card">
+      <div className="split">
+        <h2>
+          <CreditCard size={18} /> Online payment collection
+        </h2>
+        <div className="buttons">
+          {(paymentSettings?.mode === 'test' || i.is_test) && (
+            <Badge>Razorpay Test Mode</Badge>
+          )}
+          <Badge>{paymentSettings?.authorized ? paymentSettings.status : 'Not connected'}</Badge>
+        </div>
+      </div>
+      <div className="pay-progress-wrap">
+        <div className="split">
+          <small>
+            {i.is_test ? 'Test recovered ' : 'Recovered '}
+            {inr(settledNum)} of {inr(i.total)} ({pct}%)
+          </small>
+          <small>
+            {i.is_test ? 'Outstanding test balance: ' : 'Remaining: '}
+            {inr(i.outstanding)}
+          </small>
+        </div>
+        <div className="pay-progress">
+          <div style={{ width: pct + '%' }} />
+        </div>
+        {Number(i.refunded || 0) > 0 && (
+          <small className="err-text">Refunded / reversed total: {inr(i.refunded)}</small>
+        )}
+      </div>
+
+      {paymentSettings?.authorized && (
+        <div className="factgrid">
+          <div>
+            <small>Environment</small>
+            {paymentSettings.mode === 'test' ? 'Razorpay Test Mode' : 'Razorpay Live Mode'}
+          </div>
+          <div>
+            <small>API connection</small>
+            {paymentSettings.connected ? 'Connected' : paymentSettings.status}
+          </div>
+          <div>
+            <small>Verification method</small>
+            {paymentSettings.verificationMethod || 'API Polling'}
+          </div>
+          <div>
+            <small>Webhook status</small>
+            {paymentSettings.webhookStatus || 'Not configured'}
+          </div>
+          <div>
+            <small>Last payment sync (UTC)</small>
+            {paymentSettings.lastReconciledAt || 'Pending'}
+          </div>
+          <div>
+            <small>Next scheduled sync (UTC)</small>
+            {paymentSettings.nextPollAt || 'Pending'}
+          </div>
+        </div>
+      )}
+
+      {paymentSettings?.authorized &&
+        paymentSettings.pollingEnabled &&
+        paymentSettings.pollingWorkerRunning && (
+          <div className="poll-banner">
+            Automatic payment verification is active through Razorpay API polling. Webhooks are not
+            required for local development.
+          </div>
+        )}
+
+      {!paymentSettings?.authorized ? (
+        <p>Payment gateway not connected for this workspace.</p>
+      ) : closed ? (
+        <p>
+          {i.is_test
+            ? 'Test invoice settled in Razorpay Test Mode — no real funds were collected and recovery is closed.'
+            : 'Invoice closed — no further online payment link is needed.'}
+        </p>
+      ) : !paymentSettings?.enabled ? (
+        <p>
+          Razorpay online collection is not configured yet. Configure credentials in{' '}
+          <Link to="/app/settings">Workspace Settings</Link>.
+        </p>
+      ) : (
+        <div className="pay-box">
+          {activeLink ? (
+            <>
+              <div className="split">
+                <span>
+                  <strong>Active Razorpay Link</strong> · {activeLink.provider_payment_link_id}{' '}
+                  {Boolean(activeLink.is_tranche) && <Badge>Installment tranche</Badge>}
+                </span>
+                <Badge>{activeLink.status}</Badge>
+              </div>
+              <div className="copyline">
+                <span>
+                  <small>
+                    Remaining link balance:{' '}
+                    {inr((Number(activeLink.amount_paise) - Number(activeLink.amount_paid_paise || 0)) / 100)}
+                    {Boolean(activeLink.is_tranche) ? ` (of ${inr(i.outstanding)} invoice balance · gateway cap)` : ''}
+                    {activeLink.expires_at ? ` · Expires ${stamp(activeLink.expires_at)}` : ''}
+                  </small>
+                  <code>{activeLink.short_url}</code>
+                </span>
+              </div>
+              <div className="buttons">
+                <Button
+                  type="button"
+                  disabled={busy}
+                  onClick={async () => {
+                    await navigator.clipboard.writeText(activeLink.short_url)
+                    notify('Razorpay link copied to clipboard.')
+                  }}
+                >
+                  <Copy size={14} /> Copy Payment Link
+                </Button>
+                <a
+                  className="btn"
+                  href={activeLink.short_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <ExternalLink size={14} /> Open Payment Link
+                </a>
+                <Button
+                  type="button"
+                  kind="primary"
+                  disabled={busy || !!i.pending || i.paused}
+                  onClick={() =>
+                    runAction(
+                      '/invoices/' + i.id + '/payment-link/share',
+                      {},
+                      'Payment link draft prepared in timeline for your approval.',
+                    )
+                  }
+                >
+                  <Mail size={14} /> Prepare Payment Email
+                </Button>
+                <Button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    runAction(
+                      '/invoices/' + i.id + '/payments/sync',
+                      {},
+                      'Synced payment status with Razorpay.',
+                    )
+                  }
+                >
+                  <RefreshCw size={14} /> Sync Payment Status
+                </Button>
+                {activeLink.status === 'created' && (
+                  <Button
+                    type="button"
+                    kind="quiet danger"
+                    disabled={busy}
+                    onClick={() =>
+                      runAction(
+                        '/invoices/' + i.id + '/payment-link/cancel',
+                        { linkId: activeLink.id },
+                        'Payment link cancelled.',
+                      )
+                    }
+                  >
+                    <XCircle size={14} /> Cancel Link
+                  </Button>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="buttons">
+              <Button
+                type="button"
+                kind="primary"
+                disabled={busy}
+                onClick={() =>
+                  runAction(
+                    '/invoices/' + i.id + '/payment-link',
+                    {},
+                    'Razorpay payment link generated.',
+                  )
+                }
+              >
+                <CreditCard size={15} /> Generate Payment Link
+              </Button>
+              <Button
+                type="button"
+                disabled={busy || !i.payment_links?.length}
+                onClick={() =>
+                  runAction(
+                    '/invoices/' + i.id + '/payments/sync',
+                    {},
+                    'Synced payment history with Razorpay.',
+                  )
+                }
+              >
+                <RefreshCw size={14} /> Sync Payment Status
+              </Button>
+              {paymentSettings?.lastError && (
+                <Button
+                  type="button"
+                  kind="quiet"
+                  disabled={busy}
+                  onClick={() =>
+                    runAction(
+                      '/invoices/' + i.id + '/payment-links/retry',
+                      {},
+                      'Retried Razorpay payment sync.',
+                    )
+                  }
+                >
+                  <RefreshCw size={14} /> Retry Failed Operation
+                </Button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
   )
 }

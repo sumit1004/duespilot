@@ -148,14 +148,27 @@ export async function report(b, id, db) {
   return makePDF('Receivables evidence report', [
     [
       'Business and buyer',
-      [s.name, i.buyer, i.email, 'Invoice ' + i.number, 'Issued ' + i.issued + ' | Due ' + i.due],
+      [
+        s.name,
+        i.buyer,
+        i.email,
+        'Invoice ' + i.number + (i.is_test ? ' [Test Mode / Fictional]' : ''),
+        'Issued ' + i.issued + ' | Due ' + i.due,
+      ],
     ],
     [
       'Verified ledger',
       [
         'Total INR ' + i.total,
         'Opening verified paid INR ' + i.opening_paid,
-        'Subsequent verified payments INR ' + i.verified,
+        'Live verified payments INR ' + i.verified,
+        'Razorpay live recovered INR ' + (i.razorpay_recovered || '0.00'),
+        'Manual verified recovered INR ' + (i.manual_recovered || '0.00'),
+        'Refunded / Reversed INR ' + (i.refunded || '0.00'),
+        'Live net recovered INR ' + (i.net_recovered || i.verified || '0.00'),
+        ...(i.is_test || Number(i.test_recovered || 0) > 0
+          ? ['Razorpay Test Mode recovered INR ' + (i.test_recovered || '0.00') + ' (No real funds collected)']
+          : []),
         'Outstanding INR ' + i.outstanding,
         i.financial + ' | ' + i.recovery,
       ],
@@ -163,7 +176,50 @@ export async function report(b, id, db) {
     [
       'Verified payment history',
       i.payments.map(
-        (p) => p.paid_on + '   INR ' + p.amount + '   ' + p.method + '   ' + (p.reference || ''),
+        (p) =>
+          p.paid_on +
+          '   INR ' +
+          p.amount +
+          '   ' +
+          p.method +
+          ' [' +
+          (p.payment_source || 'Manual') +
+          (p.is_test || p.provider_mode === 'test' ? ' Test Mode' : '') +
+          ' / ' +
+          (p.status || 'Verified') +
+          ']   ' +
+          (p.provider_payment_id ? 'Razorpay ID: ' + p.provider_payment_id + '   ' : '') +
+          (p.reference || ''),
+      ),
+    ],
+    [
+      'Razorpay payment links',
+      (i.payment_links || []).map(
+        (l) =>
+          l.provider_payment_link_id +
+          ' | INR ' +
+          l.amount +
+          ' | Paid INR ' +
+          (Number(l.amount_paid_paise || 0) / 100).toFixed(2) +
+          ' | ' +
+          l.status +
+          ' | ' +
+          l.short_url,
+      ),
+    ],
+    [
+      'Payment reconciliations and adjustments',
+      (i.payment_reconciliations || []).map(
+        (r) =>
+          r.created_at +
+          ' UTC | ' +
+          r.event_kind +
+          ' | INR ' +
+          r.amount +
+          ' | ' +
+          r.status +
+          ' | ' +
+          r.summary,
       ),
     ],
     [

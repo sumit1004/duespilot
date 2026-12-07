@@ -40,6 +40,7 @@ export const invoiceSchema = z
     total: money,
     opening_paid: money,
     notes: z.string().trim().max(3000).default(''),
+    is_test: z.boolean().default(false),
     currency: z.literal('INR').default('INR'),
     confirmed: z.literal(true),
     document_id: z.number().int().positive().optional(),
@@ -91,7 +92,16 @@ export function describe(row, day = today()) {
         Math.min(40, Math.floor(Number(row.outstanding) / 10000)) +
         (row.missed ? 40 : 0) -
         (row.sent ? 5 : 0)
-  return { ...row, overdue, financial, recovery, priority }
+  return {
+    ...row,
+    overdue,
+    financial,
+    recovery,
+    priority,
+    is_test: Boolean(row.is_test),
+    has_test_payments: cents(row.test_verified || 0) > 0n,
+    test_settled: Boolean(row.is_test && paid && cents(row.test_recovered || 0) > 0n),
+  }
 }
 export function reminderBlock(i, s, day = today()) {
   if (

@@ -19,5 +19,6 @@ export async function workspace(db, { name, business, email, hash, demo = false 
     ],
     db,
   )
+  await query('INSERT IGNORE INTO payment_settings(business_id) VALUES(?)', [row.insertId], db)
   return { user: user.insertId, b: row.insertId }
 }

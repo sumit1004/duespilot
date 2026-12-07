@@ -34,6 +34,18 @@ import {
 import { runAgent } from './agent.js'
 import { approve, sendConnectionTest, syncInbox, testMailbox } from './mail.js'
 import { mode } from './transport.js'
+import {
+  assertWorkspaceAuthorized,
+  cancelPaymentLink,
+  getOrCreatePaymentLink,
+  getPaymentSettingsView,
+  listInvoicePaymentLinks,
+  reconcilePendingPayments,
+  retireStaleCreatedLinks,
+  syncInvoicePayments,
+  testConnection,
+  updatePaymentSettings,
+} from './razorpay.js'
 
 const file = multer({
   storage: multer.memoryStorage(),
@@ -96,13 +108,31 @@ async function settingsView(b) {
     sync:
       (await one('SELECT last_success,error FROM email_sync_state WHERE business_id=?', [b])) ||
       null,
+    payment: await getPaymentSettingsView(b),
   }
 }
 api.get('/dashboard/summary', async (req, res) => {
   const b = req.b
   const totals = await one(
-    'SELECT COALESCE(SUM(IF(archived=0,outstanding,0)),0) outstanding, COALESCE(SUM(IF(archived=0 AND due<?,outstanding,0)),0) overdue,COALESCE(SUM(verified),0) recovered FROM live_invoice_balances WHERE business_id=?',
+    `SELECT COALESCE(SUM(IF(archived=0,outstanding,0)),0) outstanding,
+     COALESCE(SUM(IF(archived=0 AND due<?,outstanding,0)),0) overdue,
+     COALESCE(SUM(net_recovered),0) recovered,
+     COALESCE(SUM(razorpay_recovered),0) razorpay_recovered,
+     COALESCE(SUM(manual_recovered),0) manual_recovered,
+     COALESCE(SUM(refunded),0) refunded,
+     COALESCE(SUM(test_recovered),0) test_recovered,
+     COALESCE(SUM(IF(archived=0 AND is_test=1,outstanding,0)),0) test_outstanding,
+     COALESCE(SUM(CASE WHEN archived=0 AND outstanding=0 THEN 1 ELSE 0 END),0) paid_count,
+     COALESCE(SUM(CASE WHEN archived=0 AND outstanding>0 AND outstanding<total THEN 1 ELSE 0 END),0) partial_count,
+     COALESCE(SUM(CASE WHEN archived=0 AND outstanding=total THEN 1 ELSE 0 END),0) unpaid_count
+     FROM live_invoice_balances WHERE business_id=?`,
     [today(), b],
+  )
+  const linkCounts = await one(
+    `SELECT
+     (SELECT COUNT(*) FROM payment_links WHERE business_id=? AND status IN ('created','partially_paid') AND (expires_at IS NULL OR expires_at>UTC_TIMESTAMP())) pending_links_count,
+     (SELECT COUNT(*) FROM payment_reconciliations WHERE business_id=? AND status='NeedsReview') reconciliation_issues_count`,
+    [b, b],
   )
   const commitments = await query(
     "SELECT c.*,i.number,i.buyer FROM payment_commitments c JOIN live_invoice_balances i ON i.id=c.invoice_id WHERE c.business_id=? AND c.state='Promised' AND i.archived=0 ORDER BY promised_on",
@@ -117,7 +147,11 @@ api.get('/dashboard/summary', async (req, res) => {
     [b],
   )
   res.json({
-    totals,
+    totals: {
+      ...totals,
+      pending_links_count: Number(linkCounts?.pending_links_count || 0),
+      reconciliation_issues_count: Number(linkCounts?.reconciliation_issues_count || 0),
+    },
     actions: await attention(b),
     commitments,
     last,
@@ -165,6 +199,28 @@ api.post('/settings/send-test', async (req, res) => {
 api.post('/settings/test-email', async (req, res) =>
   res.json(await testMailbox(await settings(req.b))),
 )
+api.get('/settings/payments', async (req, res) =>
+  res.json(await getPaymentSettingsView(req.b)),
+)
+api.patch('/settings/payments', async (req, res) => {
+  const v = z
+    .object({
+      allowPartialPayments: z.boolean().optional(),
+      linkExpiryDays: z.number().int().min(1).max(90).optional(),
+      autoAttachPaymentLink: z.boolean().optional(),
+      autoAcknowledgePayment: z.boolean().optional(),
+    })
+    .parse(req.body || {})
+  res.json(await updatePaymentSettings(req.b, v))
+})
+api.post('/settings/payments/test-connection', async (req, res) =>
+  res.json(await testConnection(req.b)),
+)
+api.post('/settings/payments/sync', async (req, res) => {
+  await assertWorkspaceAuthorized(req.b)
+  await reconcilePendingPayments(req.b)
+  res.json({ ok: true, settings: await getPaymentSettingsView(req.b) })
+})
 api.post(['/agent/pause', '/agent/resume'], async (req, res) => {
   await query('UPDATE business_settings SET active=? WHERE business_id=?', [
     req.path.endsWith('/resume'),
@@ -924,8 +980,8 @@ api.patch('/invoices/:id', async (req, res) => {
         'Invoice number, total and opening payment are locked after communication or payment.',
       )
     await query(
-      'UPDATE invoices SET number=?,issued=?,due=?,total=?,opening_paid=?,notes=? WHERE business_id=? AND id=?',
-      [v.number, v.issued, v.due, v.total, v.opening_paid, v.notes, req.b, id],
+      'UPDATE invoices SET number=?,issued=?,due=?,total=?,opening_paid=?,notes=?,is_test=? WHERE business_id=? AND id=?',
+      [v.number, v.issued, v.due, v.total, v.opening_paid, v.notes, v.is_test ? 1 : 0, req.b, id],
       db,
     )
     await query(
@@ -1040,7 +1096,9 @@ api.post('/invoices/:id/payments', file, async (req, res) => {
     confirmed: req.body.confirmed === true || req.body.confirmed === 'true',
   })
   if (req.file) v.receipt = upload(req.file)
-  res.status(201).json(await tx((db) => recordPayment(db, req.b, req.params.id, v)))
+  const updated = await tx((db) => recordPayment(db, req.b, req.params.id, v))
+  await retireStaleCreatedLinks(req.b, req.params.id).catch(() => {})
+  res.status(201).json(updated)
 })
 api.get('/invoices/:id/payments', async (req, res) => {
   await invoice(req.b, req.params.id)
@@ -1050,6 +1108,101 @@ api.get('/invoices/:id/payments', async (req, res) => {
       req.params.id,
     ]),
   )
+})
+api.get('/invoices/:id/payment-links', async (req, res) => {
+  await invoice(req.b, req.params.id)
+  res.json(await listInvoicePaymentLinks(req.b, req.params.id))
+})
+api.post('/invoices/:id/payment-link', async (req, res) => {
+  const v = z
+    .object({
+      acceptPartial: z.boolean().optional(),
+      expiryDays: z.number().int().min(1).max(90).optional(),
+      forceNew: z.boolean().optional(),
+      requestKey: z.string().trim().min(1).max(80).optional(),
+    })
+    .parse(req.body || {})
+  const result = await getOrCreatePaymentLink(req.b, req.params.id, v)
+  res.status(result.reused || result.alreadyPaid ? 200 : 201).json(result)
+})
+api.post('/invoices/:id/payment-link/cancel', async (req, res) => {
+  const v = z
+    .object({ linkId: z.number().int().positive().optional() })
+    .parse(req.body || {})
+  res.json(await cancelPaymentLink(req.b, req.params.id, v.linkId))
+})
+api.post('/invoices/:id/payment-link/share', async (req, res) => {
+  const created = await getOrCreatePaymentLink(req.b, req.params.id)
+  requireThat(!created.alreadyPaid, 409, 'Invoice is already settled with zero balance due.')
+  const link = created.link
+  const inv = await invoice(req.b, req.params.id)
+  const s = await settings(req.b)
+  requireThat(mode(s) === 'Gmail', 409, 'Connect your business Gmail mailbox first before preparing an email draft.')
+  requireThat(s.active && !inv.archived && !inv.paused, 409, 'Invoice or recovery is paused.')
+  requireThat(!inv.pending, 409, 'An email draft is already awaiting owner decision.')
+  const isTestTx = Boolean(link.is_test || inv.is_test)
+  const subject = `Payment Link — Invoice ${inv.number} (INR ${inv.outstanding} due)`
+  const original = await one(
+    "SELECT id FROM documents WHERE business_id=? AND invoice_id=? AND kind='Original' ORDER BY id LIMIT 1",
+    [req.b, inv.id],
+  )
+  const body = [
+    `Dear ${inv.buyer},`,
+    '',
+    `Please find below the secure Razorpay payment link for Invoice ${inv.number} (due ${inv.due}).`,
+    `Total balance due: INR ${inv.outstanding}`,
+    ...(link.is_tranche
+      ? [`Installment payment link amount: INR ${link.amount} (gateway per-transaction limit; remaining balance can be settled with a follow-up link)`]
+      : []),
+    '',
+    `You can complete the payment using the secure Razorpay link below:`,
+    link.short_url,
+    ...(isTestTx ? ['', 'This is a Razorpay Test Mode transaction. No real money will be deducted.'] : []),
+    '',
+    `Regards,`,
+    s.name,
+  ].join('\n')
+  const draftRes = await tx(async (db) => {
+    const r = await query(
+      "INSERT INTO approvals(business_id,invoice_id,kind,address,subject,body,reason,document_id,payment_link_id,balance,transport) VALUES(?,?,'PaymentLink',?,?,?,?,?,?,?,?)",
+      [
+        req.b,
+        inv.id,
+        inv.email,
+        subject,
+        body,
+        'Owner requested payment link email draft for buyer approval.',
+        original?.id || null,
+        link.id,
+        inv.outstanding,
+        mode(s),
+      ],
+      db,
+    )
+    await activity(
+      db,
+      req.b,
+      inv.id,
+      'prepare_payment_link_email',
+      `Prepared owner-approved email draft containing Razorpay payment link ${link.provider_payment_link_id}.`,
+    )
+    return r.insertId
+  })
+  res.status(201).json({ ok: true, draftId: draftRes, link })
+})
+api.post('/invoices/:id/payments/sync', async (req, res) =>
+  res.json(await syncInvoicePayments(req.b, req.params.id)),
+)
+api.post('/invoices/:id/payment-links/retry', async (req, res) => {
+  await assertWorkspaceAuthorized(req.b)
+  await query(
+    "UPDATE payment_link_operations SET status='Aborted',last_error='' WHERE business_id=? AND invoice_id=? AND status IN ('Pending','Uncertain')",
+    [req.b, req.params.id],
+  )
+  await query("UPDATE payment_settings SET last_error='',polling_status='Active' WHERE business_id=?", [
+    req.b,
+  ])
+  res.json(await syncInvoicePayments(req.b, req.params.id))
 })
 api.post('/tasks/:id/resolve', async (req, res) => {
   await tx(async (db) => {
