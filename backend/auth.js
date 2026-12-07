@@ -43,6 +43,18 @@ async function profile(req) {
   )
   return { user: u || null, csrf: req.session.csrf }
 }
+function addAllowedOrigin(origins, rawUrl) {
+  if (!rawUrl) return
+  try {
+    const url = new URL(String(rawUrl).trim())
+    origins.add(url.origin)
+    if (['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
+      const port = url.port ? `:${url.port}` : ''
+      origins.add(`${url.protocol}//localhost${port}`)
+      origins.add(`${url.protocol}//127.0.0.1${port}`)
+    }
+  } catch {}
+}
 export function auth(app) {
   requireThat(
     env.SESSION_SECRET?.length >= 32,
@@ -68,11 +80,16 @@ export function auth(app) {
   app.use('/api', (req, res, next) => {
     res.set('Cache-Control', 'no-store')
     const origin = req.get('origin')
-    const allowed = new URL(env.FRONTEND_URL || 'http://localhost:5173')
-    const origins = new Set([allowed.origin])
-    if (['localhost', '127.0.0.1'].includes(allowed.hostname)) {
-      allowed.hostname = allowed.hostname === 'localhost' ? '127.0.0.1' : 'localhost'
-      origins.add(allowed.origin)
+    const origins = new Set()
+    addAllowedOrigin(origins, env.FRONTEND_URL || 'http://localhost:5173')
+    addAllowedOrigin(origins, env.PUBLIC_BASE_URL)
+    for (const extra of String(env.CORS_ORIGINS || '').split(',')) {
+      addAllowedOrigin(origins, extra)
+    }
+    if (env.COOKIE_SECURE !== 'true') {
+      const serverPort = Number(env.PORT) || 5000
+      origins.add(`http://localhost:${serverPort}`)
+      origins.add(`http://127.0.0.1:${serverPort}`)
     }
     if (origin && !origins.has(origin))
       return res.status(403).json({ error: 'Origin not allowed.' })

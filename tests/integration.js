@@ -48,6 +48,22 @@ test('MySQL-backed workspace lifecycle', async (t) => {
     await t.test('protected data and CSRF checks precede mutations', async () => {
       assert.equal((await call(c, 'get', '/invoices')).status, 401)
       assert.equal((await call(c, 'post', '/auth/signup', {})).status, 403)
+      await call(c, 'get', '/auth/me')
+      for (const okOrigin of ['http://localhost:5000', 'http://127.0.0.1:5000', 'http://localhost:5173']) {
+        const okRes = await c.http
+          .post('/api/auth/login')
+          .set('Origin', okOrigin)
+          .set('X-CSRF-Token', c.csrf)
+          .send({})
+        assert.equal(okRes.status, 422)
+      }
+      const badOriginRes = await c.http
+        .post('/api/auth/login')
+        .set('Origin', 'https://evil.example')
+        .set('X-CSRF-Token', c.csrf)
+        .send({})
+      assert.equal(badOriginRes.status, 403)
+      assert.equal(badOriginRes.body.error, 'Origin not allowed.')
     })
     await t.test(
       'signup creates an empty workspace, stores hash, and rejects duplicate email',
