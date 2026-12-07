@@ -158,13 +158,29 @@ try {
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.getByRole('link', { name: 'Invoices', exact: true }).click()
   await page.getByRole('link', { name: 'E2E-PDF-1', exact: true }).click()
+  await page.getByRole('tab', { name: /Payments/ }).click()
   await page.getByText('Online payment collection').waitFor()
-  await page.getByText('Payment gateway not connected for this workspace.').waitFor()
+  await page.getByText('Payment gateway not connected for this workspace.').first().waitFor()
+  await page.getByRole('tab', { name: /Recovery/ }).click()
+  await page.getByText('Recovery audit & AI activity').waitFor()
+  await page.getByRole('tab', { name: /Documents/ }).click()
+  await page.getByText('Documents & evidence').waitFor()
+  await page.getByRole('tab', { name: /Conversation/ }).click()
   const selectedId = Number(new URL(page.url()).pathname.split('/').at(-1))
   await query(
-    "INSERT INTO emails(business_id,invoice_id,direction,transport,address,subject,body,message_id) SELECT business_id,id,'Incoming','Gmail',email,'Browser fixture','Fixture for conversation deletion',? FROM live_invoice_balances WHERE id=? AND number='E2E-PDF-1'",
+    "INSERT INTO emails(business_id,invoice_id,direction,transport,address,subject,body,normalized_body,quoted_body,message_id,processing_source,delivery_mode) SELECT business_id,id,'Incoming','Gmail',email,'Browser fixture','Fixture reply text\n\nOn Mon wrote:\n> Quoted line here','Fixture reply text','On Mon wrote:\n> Quoted line here',?, 'AI', NULL FROM live_invoice_balances WHERE id=? AND number='E2E-PDF-1'",
     [randomUUID(), selectedId],
   )
+  await page.reload()
+  await page.getByText('Fixture reply text').waitFor()
+  assert.equal(await page.getByText('> Quoted line here').count(), 0)
+  await page.getByRole('button', { name: 'Show quoted history' }).click()
+  await page.getByText('> Quoted line here').waitFor()
+  await page.screenshot({ path: 'test-results/detail-conversation.png' })
+
+  await page.getByLabel('Invoice recovery mode').selectOption('manual')
+  await page.getByText('Manual override').waitFor()
+
   await page.getByRole('link', { name: 'Inbox', exact: true }).click()
   await page.getByRole('button', { name: 'Delete chat' }).click()
   await page.getByRole('dialog').getByRole('button', { name: 'Delete chat' }).click()
@@ -183,8 +199,11 @@ try {
   await page.getByText('Razorpay recovered:').waitFor()
   await page.getByRole('button', { name: /Account/i }).click()
   await page.getByRole('link', { name: 'Settings', exact: true }).click()
+  await page.getByText('Recovery Autopilot mode').waitFor()
+  await page.getByText('AI Engine & optimization').waitFor()
   await page.getByText('Online payment collection (Razorpay)').waitFor()
   await page.getByText('Payment gateway not connected', { exact: true }).first().waitFor()
+  await page.screenshot({ path: 'test-results/settings-ai-autopilot.png' })
   await page.goto(
     origin +
       '/payment/status?razorpay_payment_id=pay_invalid&razorpay_payment_link_id=plink_invalid&razorpay_payment_link_status=paid&razorpay_signature=bad',

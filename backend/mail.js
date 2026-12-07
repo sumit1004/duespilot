@@ -8,6 +8,8 @@ import { today, cents, reminderBlock, shiftDate } from './domain.js'
 import { checkLive, mode, permitted } from './transport.js'
 import { runAgent } from './agent.js'
 import { upload } from './files.js'
+import { normalizeEmailContent, detectAutomatedEmail, isClosingAcknowledgementOnly } from './normalize.js'
+import { getEffectiveRecoveryMode, evaluateCommunicationPolicy } from './policy.js'
 const auth = () => ({ user: env.EMAIL_USER, pass: env.EMAIL_APP_PASSWORD })
 const smtp = () =>
   nodemailer.createTransport({
@@ -195,12 +197,19 @@ function escapeHtml(text) {
     .replace(/'/g, '&#39;')
 }
 function buildPaymentEmailHtml(s, i, bodyText, paymentLink) {
-  if (!paymentLink?.short_url) return undefined
-  const url = escapeHtml(paymentLink.short_url)
   const paragraphs = String(bodyText || '')
     .split(/\n{2,}/)
     .map((p) => `<p style="margin:0 0 14px;line-height:1.55;color:#1f2933;">${escapeHtml(p).replace(/\n/g, '<br>')}</p>`)
     .join('')
+  if (!paymentLink?.short_url) {
+    return [
+      '<div style="font-family:Arial,Helvetica,sans-serif;max-width:600px;margin:0 auto;color:#1f2933;">',
+      paragraphs,
+      `<div style="font-size:12px;color:#6c757d;margin-top:16px;padding-top:10px;border-top:1px solid #e9efec;">Sent via DuesPilot AI on behalf of ${escapeHtml(s.name)}</div>`,
+      '</div>',
+    ].join('')
+  }
+  const url = escapeHtml(paymentLink.short_url)
   return [
     '<div style="font-family:Arial,Helvetica,sans-serif;max-width:600px;margin:0 auto;color:#1f2933;">',
     paragraphs,
@@ -212,16 +221,17 @@ function buildPaymentEmailHtml(s, i, bodyText, paymentLink) {
     `<a href="${url}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:11px 22px;background:#087f5b;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;font-size:14px;">Pay Invoice Now</a>`,
     `<div style="font-size:12px;color:#6c757d;margin-top:10px;word-break:break-all;">Or open secure Razorpay link: <a href="${url}" style="color:#087f5b;">${url}</a></div>`,
     '</div>',
-    `<div style="font-size:12px;color:#6c757d;">Sent on behalf of ${escapeHtml(s.name)}</div>`,
+    `<div style="font-size:12px;color:#6c757d;">Sent via DuesPilot AI on behalf of ${escapeHtml(s.name)}</div>`,
     '</div>',
   ].join('')
 }
-export async function approve(b, id, version, makeTransport = smtp) {
+
+async function submitApprovalInternal(b, id, version, makeTransport = smtp, opts = { isAutomatic: false }) {
   const stub = await one('SELECT invoice_id FROM approvals WHERE business_id=? AND id=?', [b, id])
   requireThat(stub, 404, 'Draft not found.')
   const msgId = '<' + randomUUID() + '@duespilot.local>'
   const d = await tx(async (db) => {
-    await invoice(b, stub.invoice_id, db, true)
+    const invLocked = await invoice(b, stub.invoice_id, db, true)
     const d = await one(
       'SELECT * FROM approvals WHERE business_id=? AND id=? FOR UPDATE',
       [b, id],
@@ -232,14 +242,44 @@ export async function approve(b, id, version, makeTransport = smtp) {
       409,
       'Draft already processed or changed. Reload it.',
     )
-    await validateDraft(db, b, d)
+    const { s, paymentLink } = await validateDraft(db, b, d)
+    if (opts.isAutomatic) {
+      const modeCheck = getEffectiveRecoveryMode(s, invLocked)
+      const incoming = d.in_reply_to_email_id
+        ? await one('SELECT * FROM emails WHERE business_id=? AND id=?', [b, d.in_reply_to_email_id], db)
+        : null
+      const policyCheck = await evaluateCommunicationPolicy({
+        db,
+        businessId: b,
+        settings: s,
+        invoice: invLocked,
+        kind: d.kind,
+        subject: d.subject,
+        body: d.body,
+        recipient: d.address,
+        documentId: d.document_id,
+        paymentLink,
+        incomingEmail: incoming,
+      })
+      if (modeCheck.effectiveMode !== 'automatic' || policyCheck.decision !== 'auto_send') {
+        await query(
+          "UPDATE approvals SET delivery_mode='Manual',policy_decision=?,policy_reason=?,version=version+1 WHERE id=? AND business_id=?",
+          [policyCheck.decision, policyCheck.reason.slice(0, 300), id, b],
+          db,
+        )
+        return { abortedToManual: true, reason: policyCheck.reason }
+      }
+    }
     await query(
-      "UPDATE approvals SET state='Sending',smtp_result=? WHERE id=? AND business_id=?",
-      [msgId, id, b],
+      "UPDATE approvals SET state='Sending',smtp_result=?,delivery_mode=? WHERE id=? AND business_id=?",
+      [msgId, opts.isAutomatic ? 'Automatic' : 'Manual', id, b],
       db,
     )
     return d
   })
+  if (d?.abortedToManual) {
+    return { state: 'Pending', abortedToManual: true, reason: d.reason }
+  }
   let submitting = false
   try {
     return await tx(async (db) => {
@@ -282,8 +322,9 @@ export async function approve(b, id, version, makeTransport = smtp) {
       )
       const response = String(sent.response).slice(0, 500)
       const state = 'Accepted'
+      const deliveryMode = opts.isAutomatic ? 'Automatic' : 'Manual'
       await query(
-        'INSERT INTO emails(business_id,invoice_id,direction,transport,address,subject,body,message_id,document_id) VALUES(?,?,?,?,?,?,?,?,?)',
+        'INSERT INTO emails(business_id,invoice_id,direction,transport,address,subject,body,normalized_body,message_id,document_id,processing_source,delivery_mode,approval_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
         [
           b,
           i.id,
@@ -292,19 +333,38 @@ export async function approve(b, id, version, makeTransport = smtp) {
           i.email,
           d.subject,
           plainText,
+          plainText,
           sent.messageId || msgId,
           d.document_id,
+          d.processing_source || 'AI',
+          deliveryMode,
+          id,
         ],
         db,
       )
       await query(
-        'UPDATE approvals SET state=?,smtp_result=? WHERE business_id=? AND id=?',
-        [state, response, b, id],
+        'UPDATE approvals SET state=?,smtp_result=?,delivery_mode=? WHERE business_id=? AND id=?',
+        [state, response, deliveryMode, b, id],
         db,
       )
-      if (d.kind === 'Reminder') await reminder(db, b, i.id, shiftDate(today(), s.interval_days))
-      await activity(db, b, i.id, 'email_approved', 'Approved email accepted by Gmail SMTP.')
-      return { state }
+      if (d.in_reply_to_email_id) {
+        await query(
+          "UPDATE emails SET processing_status='Processed' WHERE business_id=? AND id=?",
+          [b, d.in_reply_to_email_id],
+          db,
+        )
+      }
+      if (d.kind === 'Reminder') await reminder(db, b, i.id, shiftDate(today(), Number(s?.interval_days || 7)))
+      await activity(
+        db,
+        b,
+        i.id,
+        opts.isAutomatic ? 'email_auto_sent' : 'email_approved',
+        opts.isAutomatic
+          ? `Automatically sent (${d.kind}) email via Gmail SMTP (${d.processing_source || 'Policy'}).`
+          : 'Approved email accepted by Gmail SMTP.',
+      )
+      return { state, deliveryMode }
     })
   } catch (e) {
     await query("UPDATE approvals SET state=? WHERE id=? AND business_id=? AND state='Sending'", [
@@ -321,6 +381,67 @@ export async function approve(b, id, version, makeTransport = smtp) {
           : 'Approval failed. Review the invoice.',
     )
   }
+}
+
+export async function approve(b, id, version, makeTransport = smtp) {
+  const res = await submitApprovalInternal(b, id, version, makeTransport, { isAutomatic: false })
+  return { state: res.state }
+}
+
+export async function dispatchAutomaticApproval(b, id, makeTransport = smtp) {
+  const row = await one('SELECT version FROM approvals WHERE business_id=? AND id=?', [b, id])
+  if (!row) return { state: 'Cancelled' }
+  return submitApprovalInternal(b, id, row.version, makeTransport, { isAutomatic: true })
+}
+
+export async function sendManualEmail(
+  b,
+  invoiceId,
+  { subject, body, attachOriginal = false, includePaymentLink = false, makeTransport = smtp },
+) {
+  const s = await settings(b)
+  const i = await invoice(b, invoiceId)
+  requireThat(!i.archived, 409, 'Invoice is archived.')
+  requireThat(mode(s) === 'Gmail', 409, 'Connect your business Gmail mailbox first.')
+  checkLive(s, i.email)
+
+  let attachment = null
+  if (attachOriginal) {
+    attachment = await one(
+      "SELECT id,name,bytes,mime FROM documents WHERE invoice_id=? AND business_id=? AND kind='Original' ORDER BY id LIMIT 1",
+      [i.id, b],
+    )
+    requireThat(attachment, 409, 'Original invoice attachment unavailable.')
+  }
+  let paymentLink = null
+  if (includePaymentLink && cents(i.outstanding) > 0n) {
+    const { getOrCreatePaymentLink } = await import('./razorpay.js')
+    const res = await getOrCreatePaymentLink(b, i.id)
+    paymentLink = res?.link || null
+  }
+  const cleanBody = String(body || '').trim()
+  const approvalInsert = await tx(async (db) => {
+    const r = await query(
+      "INSERT INTO approvals(business_id,invoice_id,kind,address,subject,body,reason,document_id,payment_link_id,balance,transport,delivery_mode,processing_source,policy_decision,policy_reason) VALUES(?,?,'Clarification',?,?,?,?,?,?,?,?, 'Manual','Owner','manual_compose','Direct manual email composed by owner.')",
+      [
+        b,
+        i.id,
+        i.email,
+        String(subject || '').trim(),
+        cleanBody,
+        'Manual email sent by owner from conversation composer.',
+        attachment?.id || null,
+        paymentLink?.id || null,
+        i.outstanding,
+        mode(s),
+      ],
+      db,
+    )
+    return { id: r.insertId, version: 1 }
+  })
+  return submitApprovalInternal(b, approvalInsert.id, approvalInsert.version, makeTransport, {
+    isAutomatic: false,
+  })
 }
 export function matchMessage(candidates, from, subject, body, refs, outgoing) {
   const allowed = candidates.filter((i) => i.email.toLowerCase() === from)
@@ -341,7 +462,7 @@ export async function persistIncoming(
   db,
   b,
   id,
-  { address, subject, body, messageId, transport, at, attachments = [] },
+  { address, subject, body, html = '', headers = {}, messageId, transport, at, attachments = [] },
 ) {
   const i = await invoice(b, id, db, true)
   requireThat(i.email === address, 409, 'Buyer contact changed.')
@@ -351,21 +472,69 @@ export async function persistIncoming(
     db,
   )
   if (exists) return null
+
+  const norm = normalizeEmailContent({ body, html })
+  const autoInfo = detectAutomatedEmail({ subject, body: norm.cleanText || body, address, headers })
+  const priorAck = await one(
+    "SELECT id FROM approvals WHERE business_id=? AND invoice_id=? AND kind='Acknowledgement' AND state='Accepted' LIMIT 1",
+    [b, id],
+    db,
+  )
+  const closingOnly =
+    isClosingAcknowledgementOnly(norm.cleanText) && (Boolean(priorAck) || i.financial === 'Paid')
+
+  const skipAnalysis =
+    i.financial === 'Paid' || i.archived || autoInfo.automated || closingOnly
+  const analysisVal = skipAnalysis ? 'Done' : 'Pending'
+  const procStatus = autoInfo.automated || closingOnly
+    ? 'Processed'
+    : skipAnalysis
+      ? 'Processed'
+      : 'Received'
+  const procSource = autoInfo.automated || closingOnly ? 'Policy' : null
+
   const r = await query(
-    "INSERT INTO emails(business_id,invoice_id,direction,transport,address,subject,body,message_id,created_at,analysis) VALUES(?,?,'Incoming',?,?,?,?,?,?,?)",
+    "INSERT INTO emails(business_id,invoice_id,direction,transport,address,subject,body,normalized_body,quoted_body,headers_json,message_id,created_at,analysis,processing_status,processing_source,is_read) VALUES(?,?,'Incoming',?,?,?,?,?,?,?,?,?,?,?,?,0)",
     [
       b,
       id,
       transport,
       address,
       subject.slice(0, 250),
-      body.slice(0, 12000),
+      String(body || '').slice(0, 12000),
+      norm.cleanText.slice(0, 4000) || null,
+      norm.quotedText.slice(0, 12000) || null,
+      Object.keys(headers || {}).length ? JSON.stringify(headers) : null,
       messageId,
       at || new Date(),
-      i.financial === 'Paid' || i.archived ? 'Done' : 'Pending',
+      analysisVal,
+      procStatus,
+      procSource,
     ],
     db,
   )
+  if (autoInfo.automated) {
+    await activity(db, b, id, 'auto_mail_ignored', `Ignored automated email: ${autoInfo.reason}`)
+    if (autoInfo.kind === 'delivery_failure') {
+      await task(
+        db,
+        b,
+        id,
+        'Clarification',
+        today(),
+        `Delivery failure notification received for ${address}. Verify buyer email address.`,
+        'bounce:' + createHash('sha256').update(messageId).digest('hex').slice(0, 40),
+      )
+    }
+  } else if (closingOnly) {
+    await activity(
+      db,
+      b,
+      id,
+      'loop_prevented',
+      'Closing acknowledgement reply ignored automatically to prevent reply loops.',
+    )
+  }
   for (const part of attachments.slice(0, 8)) {
     if (!part.content || part.content.length > 10 * 1024 * 1024) continue
     let f
@@ -385,21 +554,23 @@ export async function persistIncoming(
       db,
     )
   }
-  await cancelDrafts(db, b, id)
+  if (!autoInfo.automated && !closingOnly) {
+    await cancelDrafts(db, b, id)
+  }
   return r.insertId
 }
 export async function analyzePending(b) {
   const s = await settings(b)
   if (!s?.active) return
   const rows = await query(
-    "SELECT e.id,e.invoice_id FROM emails e JOIN live_invoice_balances i ON i.id=e.invoice_id WHERE e.business_id=? AND e.analysis='Pending' AND i.archived=0 AND i.outstanding>0 ORDER BY e.id LIMIT 10",
+    "SELECT e.id,e.invoice_id FROM emails e JOIN live_invoice_balances i ON i.id=e.invoice_id WHERE e.business_id=? AND e.analysis='Pending' AND e.processing_status IN ('Received','Queued') AND i.archived=0 AND i.outstanding>0 ORDER BY e.id LIMIT 10",
     [b],
   )
   for (const e of rows) {
     try {
       await runAgent(b, e.invoice_id, 'Reply', e.id)
     } catch {
-      /* Run and review state are persisted by the agent. */
+      /* Run and retry state are persisted cleanly. */
     }
   }
 }
@@ -460,6 +631,15 @@ export async function syncInbox(b, makeClient = imap) {
                 skipTextToHtml: true,
                 skipImageLinks: true,
               })
+              const rawHeaders = {}
+              if (msg.headers?.forEach) {
+                msg.headers.forEach((v, k) => {
+                  const key = String(k || '').toLowerCase()
+                  if (['auto-submitted', 'x-auto-response-suppress', 'x-autoreply', 'x-autorespond', 'precedence', 'list-id', 'return-path'].includes(key)) {
+                    rawHeaders[key] = typeof v === 'string' ? v : v?.value || String(v || '')
+                  }
+                })
+              }
               const refs = [msg.inReplyTo, ...[msg.references || []].flat()]
                 .filter(Boolean)
                 .slice(0, 30)
@@ -487,6 +667,8 @@ export async function syncInbox(b, makeClient = imap) {
                     subject: msg.subject || '',
                     body:
                       msg.text || 'Plain-text body unavailable. Please review the original email.',
+                    html: msg.html || '',
+                    headers: rawHeaders,
                     messageId,
                     transport: 'Gmail',
                     at: raw.internalDate,

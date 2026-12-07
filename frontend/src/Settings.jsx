@@ -1,6 +1,6 @@
 import React, { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Save, ShieldCheck, RefreshCw, LogOut, CreditCard, Copy, HelpCircle } from 'lucide-react'
+import { Save, ShieldCheck, RefreshCw, LogOut, CreditCard, Copy, HelpCircle, Bot, Zap, Pause, Play } from 'lucide-react'
 import { PageHead, useData, Load, api, Field, Button, Notice, Badge, useApp, Modal } from './common'
 export function Settings() {
   const { data: s, error, refresh } = useData('/settings', true),
@@ -10,6 +10,7 @@ export function Settings() {
     [diagnostic, setDiagnostic] = useState(null),
     [payGuide, setPayGuide] = useState(false),
     [payBusy, setPayBusy] = useState(false),
+    [aiBusy, setAiBusy] = useState(false),
     [err, setErr] = useState(''),
     [busy, wait] = useState(false)
   if (!s) return <Load error={error} refresh={refresh} />
@@ -170,13 +171,9 @@ export function Settings() {
             SMTP · {test.SMTP} &nbsp; IMAP · {test.IMAP}
           </Notice>
         )}
-        <p>
-          Gemini ·{' '}
-          {s.ai
-            ? 'Configured (' + s.model + ')'
-            : 'Disconnected. Configure the API key in backend/.env.'}
-        </p>
       </section>
+      <AutopilotSettingsCard s={s} busy={busy} wait={wait} setErr={setErr} refresh={refresh} notify={notify} />
+      <AiEngineCard ai={s.aiEngine} busy={aiBusy} setBusy={setAiBusy} setErr={setErr} refresh={refresh} notify={notify} />
       <RazorpaySettingsCard
         p={s.payment}
         busy={payBusy}
@@ -227,6 +224,183 @@ export function Settings() {
         </Button>
       </div>
     </>
+  )
+}
+
+function AutopilotSettingsCard({ s, busy, wait, setErr, refresh, notify }) {
+  const isAuto = s.recovery_mode === 'automatic'
+  async function updateMode(patch, msg) {
+    wait(true)
+    setErr('')
+    try {
+      await api('/settings/autopilot', 'POST', patch)
+      await refresh()
+      notify(msg)
+    } catch (ex) {
+      setErr(ex.message)
+    } finally {
+      wait(false)
+    }
+  }
+  return (
+    <section className="card">
+      <div className="split">
+        <h2>
+          <Zap size={18} /> Recovery Autopilot mode
+        </h2>
+        <div className="buttons">
+          <Badge>{isAuto ? 'Automatic mode' : 'Manual approval'}</Badge>
+          {s.autopilot_paused && <Badge>Autopilot paused</Badge>}
+        </div>
+      </div>
+      <p>
+        {isAuto
+          ? 'Automatic mode authorizes routine reminders, original PDF resends, Razorpay link shares, and verified payment acknowledgements to send automatically via Gmail SMTP. Sensitive financial requests, disputes, and ambiguous messages stay in owner review. Switching to Automatic never sends pre-existing pending drafts.'
+          : 'Manual mode holds every prepared email draft for owner review, editing, and approval before sending via Gmail SMTP.'}
+      </p>
+      <div className="autopilot-switch" role="group" aria-label="Workspace recovery mode">
+        <button
+          type="button"
+          className={!isAuto ? 'active' : ''}
+          disabled={busy}
+          onClick={() =>
+            updateMode(
+              { recovery_mode: 'manual', autopilot_paused: false },
+              'Switched workspace to Manual approval mode.',
+            )
+          }
+        >
+          Manual Approval
+        </button>
+        <button
+          type="button"
+          className={isAuto ? 'active' : ''}
+          disabled={busy}
+          onClick={() =>
+            updateMode(
+              { recovery_mode: 'automatic', autopilot_paused: false },
+              'Enabled Automatic recovery mode for new eligible operations.',
+            )
+          }
+        >
+          Automatic Recovery
+        </button>
+        {isAuto && (
+          <Button
+            type="button"
+            kind={s.autopilot_paused ? 'primary' : 'quiet danger'}
+            disabled={busy}
+            onClick={() =>
+              updateMode(
+                { autopilot_paused: !s.autopilot_paused },
+                s.autopilot_paused
+                  ? 'Autopilot resumed for Automatic mode.'
+                  : 'Autopilot paused immediately; new sends require manual approval.',
+              )
+            }
+          >
+            {s.autopilot_paused ? <Play size={14} /> : <Pause size={14} />}
+            {s.autopilot_paused ? 'Resume Autopilot' : 'Pause Autopilot'}
+          </Button>
+        )}
+      </div>
+    </section>
+  )
+}
+
+function AiEngineCard({ ai, busy, setBusy, setErr, refresh, notify }) {
+  if (!ai) return null
+  async function runAiAction(path, okMsg) {
+    setBusy(true)
+    setErr('')
+    try {
+      const r = await api(path, 'POST', {})
+      await refresh()
+      if (r.ok === false && r.error) setErr(r.error)
+      else notify(okMsg)
+    } catch (ex) {
+      setErr(ex.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <section className="card">
+      <div className="split">
+        <h2>
+          <Bot size={18} /> AI Engine & optimization
+        </h2>
+        <div className="buttons">
+          <Badge>{ai.activeModel}</Badge>
+          <Badge>{ai.connectionStatus}</Badge>
+        </div>
+      </div>
+      <div className="factgrid">
+        <div>
+          <small>Configured provider</small>
+          {ai.provider}
+        </div>
+        <div>
+          <small>Primary & fallback models</small>
+          {ai.activeModel}
+          {ai.fallbackModel ? ` · Fallback: ${ai.fallbackModel}` : ''}
+        </div>
+        <div>
+          <small>Model availability</small>
+          {ai.modelKnownAvailable === true
+            ? 'Verified in project list'
+            : ai.modelKnownAvailable === false
+              ? 'Not listed for this API key'
+              : ai.modelFormatValid
+                ? 'Valid format · Click Refresh'
+                : 'Invalid model ID format'}
+        </div>
+        <div>
+          <small>AI requests today</small>
+          {ai.requestsToday} ({ai.successfulRequests} ok · {ai.failedRequests} failed · {ai.rateLimitErrors} rate-limit)
+        </div>
+        <div>
+          <small>Tokens recorded</small>
+          {ai.inputTokens.toLocaleString('en-IN')} in · {ai.outputTokens.toLocaleString('en-IN')} out
+        </div>
+        <div>
+          <small>AI calls avoided (deterministic)</small>
+          {ai.deterministicOperations} operations
+        </div>
+        <div>
+          <small>Pending AI jobs</small>
+          {ai.pendingJobs} queued
+        </div>
+        <div>
+          <small>Last successful AI request (UTC)</small>
+          {ai.lastSuccessAt || 'None yet'}
+        </div>
+      </div>
+      <Notice bad>{ai.lastError}</Notice>
+      <div className="buttons">
+        <Button
+          type="button"
+          disabled={busy || !ai.configured}
+          onClick={() => runAiAction('/settings/ai/test', 'Gemini API connection verified.')}
+        >
+          <ShieldCheck size={15} /> Test AI Connection
+        </Button>
+        <Button
+          type="button"
+          disabled={busy || !ai.configured}
+          onClick={() => runAiAction('/settings/ai/refresh-models', 'Refreshed available Gemini models.')}
+        >
+          <RefreshCw size={15} /> Refresh Model Availability
+        </Button>
+        <Button
+          type="button"
+          disabled={busy || !ai.configured}
+          onClick={() => runAiAction('/settings/ai/retry-jobs', 'Retried pending AI queue.')}
+        >
+          <Play size={15} /> Retry Pending AI Jobs
+        </Button>
+      </div>
+    </section>
   )
 }
 

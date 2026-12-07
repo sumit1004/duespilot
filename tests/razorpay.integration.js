@@ -231,6 +231,7 @@ test('Razorpay end-to-end payment links, webhooks, refunds, disputes, mail, and 
       assert.equal(failedTest.body.error.includes('secret_qa_key_xyz987'), false)
 
       state.failList = false
+      await call(cAuth, 'patch', '/settings/payments', { autoAcknowledgePayment: false })
       const passedTest = await call(cAuth, 'post', '/settings/payments/test-connection', {})
       assert.equal(passedTest.status, 200)
       assert.equal(passedTest.body.ok, true)
@@ -909,6 +910,7 @@ test('Razorpay end-to-end payment links, webhooks, refunds, disputes, mail, and 
       state.maxLinkAmountPaise = 0
 
       // Test public unauthenticated receipt callback: pending (authorized) -> scoped poll -> captured partial -> final full settlement + non-duplicate acknowledgements
+      await call(cAuth, 'patch', '/settings/payments', { autoAcknowledgePayment: true })
       env.SESSION_SECRET = 'integration_test_session_secret_32_plus_chars'
       state.maxLinkAmountPaise = 5000000
       const invSeqRes = await call(cAuth, 'post', '/invoices', {

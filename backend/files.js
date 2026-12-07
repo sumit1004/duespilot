@@ -5,14 +5,15 @@ import { z } from 'zod'
 import { GoogleGenAI } from '@google/genai'
 import { env, requireThat, fail } from './db.js'
 import { details } from './ledger.js'
-export const model = () => env.GEMINI_MODEL || 'gemini-3.1-flash-lite'
+import {
+  DEFAULT_PRIMARY_MODEL,
+  normalizeModelId,
+  createGeminiClient,
+  callGeminiWithGuards,
+} from './ai.js'
+export const model = () => normalizeModelId(env.GEMINI_MODEL) || DEFAULT_PRIMARY_MODEL
 export function gemini() {
-  requireThat(
-    env.GEMINI_API_KEY,
-    503,
-    'Gemini is disconnected. Set GEMINI_API_KEY in backend/.env and restart.',
-  )
-  return new GoogleGenAI({ apiKey: env.GEMINI_API_KEY, httpOptions: { timeout: 45000 } })
+  return createGeminiClient()
 }
 export function upload(file, pdfOnly = false) {
   requireThat(file?.buffer?.length, 400, 'Select a file.')
@@ -79,8 +80,9 @@ export async function extractPDF(bytes) {
   if (text.trim().length >= 80) parts.push({ text: text.slice(0, 40000) })
   else parts.push({ inlineData: { mimeType: 'application/pdf', data: bytes.toString('base64') } })
   try {
-    const r = await gemini().models.generateContent({
-      model: model(),
+    const { response: r } = await callGeminiWithGuards({
+      businessId: null,
+      operation: 'pdf_extraction',
       contents: [{ role: 'user', parts }],
       config: {
         responseMimeType: 'application/json',
@@ -97,10 +99,13 @@ export async function extractPDF(bytes) {
         .parse(JSON.parse(r.text)),
       notice: 'Extracted with Gemini. Confirm the details and opening balance.',
     }
-  } catch {
+  } catch (err) {
     return {
-      values: {},
-      notice: 'Gemini could not extract this file. Enter and confirm its details manually.',
+      values: extractLabeledFields(text),
+      notice:
+        err?.message && err.status && err.status < 500
+          ? `Gemini could not extract this file (${err.message}). Confirm details manually.`
+          : 'Gemini could not extract this file. Enter and confirm its details manually.',
     }
   }
 }

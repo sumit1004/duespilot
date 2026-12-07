@@ -227,7 +227,14 @@ export function Overview() {
         </div>
         <div>
           <h2>
-            AI recovery assistant <Badge>{s.active ? 'Active' : 'Paused'}</Badge>
+            AI recovery assistant <Badge>{s.active ? 'Active' : 'Paused'}</Badge>{' '}
+            <Badge>
+              {s.autopilot_paused
+                ? 'Autopilot paused'
+                : s.recovery_mode === 'automatic'
+                  ? 'Automatic mode'
+                  : 'Manual approval'}
+            </Badge>
           </h2>
           <p>
             {d.latest?.summary ||
@@ -236,8 +243,11 @@ export function Overview() {
                 : 'Add an invoice to start planning follow-ups.')}
           </p>
           <small>
-            {s.ai ? 'Gemini configured' : 'Gemini disconnected'} · Last successful run{' '}
-            {d.last ? stamp(d.last.created_at) : '—'}
+            {s.ai ? `Gemini (${s.model})` : 'Gemini disconnected'} · Last successful run{' '}
+            {d.last ? stamp(d.last.created_at) : '—'} ·{' '}
+            <Link className="textlink" to="/app/settings">
+              Recovery & AI settings
+            </Link>
           </small>
         </div>
         <div className="buttons">
@@ -487,6 +497,12 @@ export function Invoices() {
                     <td>{i.financial === 'Paid' ? '—' : i.overdue}</td>
                     <td>
                       <Badge>{i.recovery}</Badge>
+                      {i.recovery_mode_override && i.recovery_mode_override !== 'inherit' && (
+                        <>
+                          {' '}
+                          <Badge>{i.recovery_mode_override === 'automatic' ? 'Auto' : 'Manual'}</Badge>
+                        </>
+                      )}
                     </td>
                     <td>
                       <div className="row-actions-cell">

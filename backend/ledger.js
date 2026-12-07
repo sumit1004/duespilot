@@ -1,5 +1,6 @@
 import { query, one, requireThat, activity } from './db.js'
 import { describe, today, shiftDate, cents, decimal, invoiceSchema } from './domain.js'
+import { getEffectiveRecoveryMode } from './policy.js'
 const select = `SELECT v.*,
  (SELECT COUNT(*) FROM approvals a WHERE a.invoice_id=v.id AND a.state IN ('Pending','Sending','Uncertain') AND NOT EXISTS(SELECT 1 FROM email_reconciliations r WHERE r.approval_id=a.id)) pending,
  (SELECT COUNT(*) FROM approvals a WHERE a.invoice_id=v.id AND a.kind='Reminder' AND (a.state='Accepted' OR EXISTS(SELECT 1 FROM email_reconciliations r WHERE r.approval_id=a.id AND r.outcome='Found in Sent'))) sent,
@@ -39,13 +40,15 @@ export async function details(b, id, db) {
     'followup_tasks',
     'approvals',
     'agent_actions',
+    'agent_runs',
+    'ai_jobs',
     'documents',
   ]) {
     const columns =
       table === 'documents'
         ? 'id,name,kind,mime,created_at'
         : table === 'agent_actions'
-          ? 'id,tool,summary,created_at'
+          ? 'id,run_id,tool,summary,created_at'
           : '*'
     i[table] = await query(
       'SELECT ' +
@@ -57,6 +60,8 @@ export async function details(b, id, db) {
       db,
     )
   }
+  const s = await settings(b, db)
+  i.effective_recovery_mode = getEffectiveRecoveryMode(s, i)
   const reconciled = await query(
     'SELECT r.approval_id,r.outcome FROM email_reconciliations r JOIN approvals a ON a.id=r.approval_id WHERE r.business_id=? AND a.invoice_id=?',
     [b, id],

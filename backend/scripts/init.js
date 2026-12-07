@@ -182,6 +182,66 @@ async function migrateExistingTables(dbName) {
       'ALTER TABLE payment_reconciliations ADD INDEX idx_reconcile_ai (business_id,event_kind,ai_status,ack_approval_id)',
     )
   }
+
+  async function ensureColumns(tableName, defs) {
+    const [tCols] = await pool.query(
+      'SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?',
+      [dbName, tableName],
+    )
+    const have = new Set(tCols.map((c) => c.COLUMN_NAME))
+    for (const [col, ddl] of defs) {
+      if (!have.has(col)) await pool.query(ddl)
+    }
+  }
+
+  await ensureColumns('business_settings', [
+    ['recovery_mode', "ALTER TABLE business_settings ADD COLUMN recovery_mode ENUM('manual','automatic') NOT NULL DEFAULT 'manual' AFTER language"],
+    ['autopilot_paused', 'ALTER TABLE business_settings ADD COLUMN autopilot_paused TINYINT(1) NOT NULL DEFAULT 0 AFTER recovery_mode'],
+    ['ai_provider', "ALTER TABLE business_settings ADD COLUMN ai_provider VARCHAR(32) NOT NULL DEFAULT 'gemini' AFTER autopilot_paused"],
+    ['ai_primary_model', "ALTER TABLE business_settings ADD COLUMN ai_primary_model VARCHAR(80) NOT NULL DEFAULT 'gemini-3.5-flash-lite' AFTER ai_provider"],
+    ['ai_fallback_model', "ALTER TABLE business_settings ADD COLUMN ai_fallback_model VARCHAR(80) NOT NULL DEFAULT 'gemini-3.6-flash' AFTER ai_primary_model"],
+    ['ai_needs_attention', 'ALTER TABLE business_settings ADD COLUMN ai_needs_attention TINYINT(1) NOT NULL DEFAULT 0 AFTER ai_fallback_model'],
+    ['ai_last_verified_at', 'ALTER TABLE business_settings ADD COLUMN ai_last_verified_at DATETIME NULL AFTER ai_needs_attention'],
+    ['ai_last_success_at', 'ALTER TABLE business_settings ADD COLUMN ai_last_success_at DATETIME NULL AFTER ai_last_verified_at'],
+    ['ai_last_error', "ALTER TABLE business_settings ADD COLUMN ai_last_error VARCHAR(300) NOT NULL DEFAULT '' AFTER ai_last_success_at"],
+    ['ai_circuit_open_until', 'ALTER TABLE business_settings ADD COLUMN ai_circuit_open_until DATETIME NULL AFTER ai_last_error'],
+    ['ai_consecutive_failures', 'ALTER TABLE business_settings ADD COLUMN ai_consecutive_failures INT UNSIGNED NOT NULL DEFAULT 0 AFTER ai_circuit_open_until'],
+    ['ai_available_models', 'ALTER TABLE business_settings ADD COLUMN ai_available_models JSON NULL AFTER ai_consecutive_failures'],
+  ])
+
+  await ensureColumns('invoices', [
+    ['recovery_mode_override', "ALTER TABLE invoices ADD COLUMN recovery_mode_override ENUM('inherit','manual','automatic') NOT NULL DEFAULT 'inherit' AFTER is_test"],
+  ])
+
+  await ensureColumns('emails', [
+    ['normalized_body', 'ALTER TABLE emails ADD COLUMN normalized_body TEXT NULL AFTER analysis'],
+    ['quoted_body', 'ALTER TABLE emails ADD COLUMN quoted_body MEDIUMTEXT NULL AFTER normalized_body'],
+    ['headers_json', 'ALTER TABLE emails ADD COLUMN headers_json JSON NULL AFTER quoted_body'],
+    ['processing_status', "ALTER TABLE emails ADD COLUMN processing_status ENUM('Received','Queued','Processing','Processed','Retry scheduled','Failed','Owner review required') NOT NULL DEFAULT 'Processed' AFTER headers_json"],
+    ['processing_source', 'ALTER TABLE emails ADD COLUMN processing_source VARCHAR(32) NULL AFTER processing_status'],
+    ['delivery_mode', 'ALTER TABLE emails ADD COLUMN delivery_mode VARCHAR(16) NULL AFTER processing_source'],
+    ['approval_id', 'ALTER TABLE emails ADD COLUMN approval_id INT UNSIGNED NULL AFTER delivery_mode'],
+    ['is_read', 'ALTER TABLE emails ADD COLUMN is_read TINYINT(1) NOT NULL DEFAULT 1 AFTER approval_id'],
+  ])
+
+  await ensureColumns('approvals', [
+    ['delivery_mode', "ALTER TABLE approvals ADD COLUMN delivery_mode ENUM('Manual','Automatic') NOT NULL DEFAULT 'Manual' AFTER smtp_result"],
+    ['processing_source', "ALTER TABLE approvals ADD COLUMN processing_source VARCHAR(32) NOT NULL DEFAULT 'AI' AFTER delivery_mode"],
+    ['policy_decision', "ALTER TABLE approvals ADD COLUMN policy_decision VARCHAR(32) NOT NULL DEFAULT 'require_approval' AFTER processing_source"],
+    ['policy_reason', "ALTER TABLE approvals ADD COLUMN policy_reason VARCHAR(300) NOT NULL DEFAULT '' AFTER policy_decision"],
+    ['in_reply_to_email_id', 'ALTER TABLE approvals ADD COLUMN in_reply_to_email_id INT UNSIGNED NULL AFTER policy_reason'],
+    ['ai_run_id', 'ALTER TABLE approvals ADD COLUMN ai_run_id INT UNSIGNED NULL AFTER in_reply_to_email_id'],
+  ])
+
+  await ensureColumns('agent_runs', [
+    ['processing_source', "ALTER TABLE agent_runs ADD COLUMN processing_source VARCHAR(32) NOT NULL DEFAULT 'AI' AFTER email_id"],
+    ['model', 'ALTER TABLE agent_runs ADD COLUMN model VARCHAR(80) NULL AFTER processing_source'],
+    ['input_tokens', 'ALTER TABLE agent_runs ADD COLUMN input_tokens INT UNSIGNED NOT NULL DEFAULT 0 AFTER model'],
+    ['output_tokens', 'ALTER TABLE agent_runs ADD COLUMN output_tokens INT UNSIGNED NOT NULL DEFAULT 0 AFTER input_tokens'],
+    ['cached_tokens', 'ALTER TABLE agent_runs ADD COLUMN cached_tokens INT UNSIGNED NOT NULL DEFAULT 0 AFTER output_tokens'],
+    ['http_status', 'ALTER TABLE agent_runs ADD COLUMN http_status SMALLINT UNSIGNED NULL AFTER cached_tokens'],
+    ['error_code', 'ALTER TABLE agent_runs ADD COLUMN error_code VARCHAR(64) NULL AFTER http_status'],
+  ])
   const [taskCols] = await pool.query(
     `SELECT COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'followup_tasks' AND COLUMN_NAME = 'kind'`,
     [dbName],

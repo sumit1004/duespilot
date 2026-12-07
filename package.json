@@ -14,7 +14,7 @@
     "db:bind-mailbox": "node backend/scripts/bind.js",
     "db:seed": "node backend/scripts/seed.js",
     "test": "node --test tests/*.test.js",
-    "test:integration": "node --test tests/integration.js tests/transport.integration.js tests/upload.integration.js tests/razorpay.integration.js",
+    "test:integration": "node --test tests/integration.js tests/transport.integration.js tests/upload.integration.js tests/razorpay.integration.js tests/autopilot.integration.js",
     "test:browser": "node tests/browser.js",
     "test:ai": "node tests/live-ai.js",
     "test:mail": "node backend/scripts/check-mail.js"

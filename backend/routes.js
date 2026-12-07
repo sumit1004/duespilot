@@ -31,9 +31,16 @@ import {
   summarizeBatch,
   validateSingleRecord,
 } from './ingest.js'
-import { runAgent } from './agent.js'
-import { approve, sendConnectionTest, syncInbox, testMailbox } from './mail.js'
+import { runAgent, processAiRetryQueue } from './agent.js'
+import { approve, sendConnectionTest, syncInbox, testMailbox, sendManualEmail } from './mail.js'
 import { mode } from './transport.js'
+import {
+  getAiSettingsView,
+  testAiConnection,
+  refreshModelAvailability,
+  resolveModelsForWorkspace,
+} from './ai.js'
+import { getEffectiveRecoveryMode } from './policy.js'
 import {
   assertWorkspaceAuthorized,
   cancelPaymentLink,
@@ -86,6 +93,7 @@ const activityList = (b) =>
   )
 async function settingsView(b) {
   const s = await settings(b)
+  const { primaryModel } = await resolveModelsForWorkspace(b)
   return {
     business_id: b,
     name: s.name,
@@ -93,10 +101,12 @@ async function settingsView(b) {
     active: !!s.active,
     language: s.language,
     tone: s.tone,
-    interval_days: s.interval_days,
-    max_reminders: s.max_reminders,
+    recovery_mode: s.recovery_mode === 'automatic' ? 'automatic' : 'manual',
+    autopilot_paused: Boolean(s.autopilot_paused),
     transport: mode(s),
     mailbox: mode(s) === 'Gmail' ? s.mailbox : null,
+    interval_days: s.interval_days,
+    max_reminders: s.max_reminders,
     last_submission: (
       await one(
         "SELECT MAX(created_at) at FROM emails WHERE business_id=? AND transport='Gmail' AND direction='Outgoing'",
@@ -104,7 +114,8 @@ async function settingsView(b) {
       )
     ).at,
     ai: !!env.GEMINI_API_KEY,
-    model: env.GEMINI_MODEL,
+    model: primaryModel,
+    aiEngine: await getAiSettingsView(b),
     sync:
       (await one('SELECT last_success,error FROM email_sync_state WHERE business_id=?', [b])) ||
       null,
@@ -174,17 +185,59 @@ api.patch('/settings', async (req, res) => {
       max_reminders: z.number().int().min(1).max(10),
       tone: z.enum(['Professional', 'Friendly', 'Firm']),
       language: z.enum(['English', 'Hindi']),
+      recovery_mode: z.enum(['manual', 'automatic']).optional(),
+      autopilot_paused: z.boolean().optional(),
     })
     .parse(req.body)
   await tx(async (db) => {
+    const prev = await settings(req.b, db)
+    const nextMode = v.recovery_mode ?? (prev?.recovery_mode === 'automatic' ? 'automatic' : 'manual')
+    const nextPaused = v.autopilot_paused === undefined ? Number(prev?.autopilot_paused || 0) : v.autopilot_paused ? 1 : 0
     await query('UPDATE businesses SET name=? WHERE id=?', [v.name, req.b], db)
     await query(
-      'UPDATE business_settings SET active=?,interval_days=?,max_reminders=?,tone=?,language=? WHERE business_id=?',
-      [v.active, v.interval_days, v.max_reminders, v.tone, v.language, req.b],
+      'UPDATE business_settings SET active=?,interval_days=?,max_reminders=?,tone=?,language=?,recovery_mode=?,autopilot_paused=? WHERE business_id=?',
+      [v.active, v.interval_days, v.max_reminders, v.tone, v.language, nextMode, nextPaused, req.b],
       db,
     )
   })
   res.json(await settingsView(req.b))
+})
+api.post('/settings/autopilot', async (req, res) => {
+  const v = z
+    .object({
+      recovery_mode: z.enum(['manual', 'automatic']).optional(),
+      autopilot_paused: z.boolean().optional(),
+    })
+    .parse(req.body || {})
+  await tx(async (db) => {
+    const prev = await settings(req.b, db)
+    const nextMode = v.recovery_mode ?? (prev?.recovery_mode === 'automatic' ? 'automatic' : 'manual')
+    const nextPaused = v.autopilot_paused === undefined ? Number(prev?.autopilot_paused || 0) : v.autopilot_paused ? 1 : 0
+    await query(
+      'UPDATE business_settings SET recovery_mode=?,autopilot_paused=? WHERE business_id=?',
+      [nextMode, nextPaused, req.b],
+      db,
+    )
+  })
+  res.json(await settingsView(req.b))
+})
+api.get('/settings/ai', async (req, res) => res.json(await getAiSettingsView(req.b)))
+api.post('/settings/ai/test', async (req, res) => res.json(await testAiConnection(req.b)))
+api.post('/settings/ai/refresh-models', async (req, res) => {
+  const models = await refreshModelAvailability(req.b)
+  res.json({ ok: true, models, aiEngine: await getAiSettingsView(req.b) })
+})
+api.post('/settings/ai/retry-jobs', async (req, res) => {
+  await query(
+    "UPDATE business_settings SET ai_needs_attention=0,ai_circuit_open_until=NULL WHERE business_id=?",
+    [req.b],
+  )
+  await query(
+    "UPDATE ai_jobs SET status='Queued',next_retry_at=UTC_TIMESTAMP() WHERE business_id=? AND status IN ('Retry scheduled','Failed','Owner review required')",
+    [req.b],
+  )
+  const resQueue = await processAiRetryQueue(req.b)
+  res.json({ ok: true, ...resQueue, aiEngine: await getAiSettingsView(req.b) })
 })
 api.post('/settings/send-test', async (req, res) => {
   const v = z
@@ -1001,6 +1054,45 @@ api.patch('/invoices/:id', async (req, res) => {
   })
   res.json({ ok: true })
 })
+api.patch('/invoices/:id/recovery-mode', async (req, res) => {
+  const v = z
+    .object({ mode: z.enum(['inherit', 'manual', 'automatic']) })
+    .parse(req.body || {})
+  await tx(async (db) => {
+    const i = await editable(db, req.b, req.params.id)
+    requireThat(!i.archived, 409, 'Invoice archived.')
+    await query(
+      'UPDATE invoices SET recovery_mode_override=? WHERE business_id=? AND id=?',
+      [v.mode, req.b, i.id],
+      db,
+    )
+    await activity(
+      db,
+      req.b,
+      i.id,
+      'recovery_mode_changed',
+      `Owner set invoice recovery mode to ${v.mode}.`,
+    )
+  })
+  res.json(await details(req.b, req.params.id))
+})
+api.post('/invoices/:id/retry-ai', async (req, res) => {
+  const id = req.params.id
+  await invoice(req.b, id)
+  await query(
+    "UPDATE business_settings SET ai_needs_attention=0,ai_circuit_open_until=NULL WHERE business_id=?",
+    [req.b],
+  )
+  await query(
+    "UPDATE ai_jobs SET status='Queued',next_retry_at=UTC_TIMESTAMP() WHERE business_id=? AND invoice_id=? AND status IN ('Retry scheduled','Failed','Owner review required')",
+    [req.b, id],
+  )
+  const pending = await one(
+    "SELECT e.id FROM emails e LEFT JOIN agent_runs r ON r.email_id=e.id WHERE e.business_id=? AND e.invoice_id=? AND e.direction='Incoming' AND (r.id IS NULL OR e.analysis='Review' OR r.state='Failed') ORDER BY e.id DESC LIMIT 1",
+    [req.b, id],
+  )
+  res.json(await runAgent(req.b, id, pending ? 'Reply' : 'Manual', pending?.id || null, true))
+})
 api.post(
   ['/invoices/:id/archive', '/invoices/:id/pause', '/invoices/:id/resume'],
   async (req, res) => {
@@ -1230,21 +1322,62 @@ api.post('/tasks/:id/resolve', async (req, res) => {
 })
 api.get('/inbox', async (req, res) => {
   const rows = await invoices(req.b)
+  const s = await settings(req.b)
   const messages = await query(
-    'SELECT e.invoice_id,e.body,e.created_at FROM emails e INNER JOIN (SELECT invoice_id,MAX(id) id FROM emails WHERE business_id=? GROUP BY invoice_id) latest ON e.id=latest.id',
+    `SELECT e.invoice_id,e.direction,e.body,e.normalized_body,e.created_at,e.processing_status,e.delivery_mode
+     FROM emails e
+     INNER JOIN (SELECT invoice_id,MAX(id) id FROM emails WHERE business_id=? GROUP BY invoice_id) latest ON e.id=latest.id`,
+    [req.b],
+  )
+  const counts = await query(
+    `SELECT invoice_id,
+      SUM(CASE WHEN direction='Incoming' AND is_read=0 THEN 1 ELSE 0 END) unread_count,
+      SUM(CASE WHEN direction='Outgoing' AND delivery_mode='Automatic' THEN 1 ELSE 0 END) auto_handled_count,
+      SUM(CASE WHEN direction='Incoming' AND processing_status IN ('Failed','Owner review required','Retry scheduled') THEN 1 ELSE 0 END) processing_error_count
+     FROM emails WHERE business_id=? GROUP BY invoice_id`,
     [req.b],
   )
   const byInvoice = new Map(messages.map((m) => [m.invoice_id, m]))
+  const countMap = new Map(counts.map((c) => [c.invoice_id, c]))
   res.json(
     rows
       .filter((i) => byInvoice.has(i.id) || i.pending || i.clarify || i.disputed || i.verifying)
-      .map((i) => ({ ...i, latest: byInvoice.get(i.id) }))
+      .map((i) => {
+        const cnt = countMap.get(i.id) || {}
+        const eff = getEffectiveRecoveryMode(s, i)
+        return {
+          ...i,
+          latest: byInvoice.get(i.id),
+          unread_count: Number(cnt.unread_count || 0),
+          auto_handled_count: Number(cnt.auto_handled_count || 0),
+          processing_error_count: Number(cnt.processing_error_count || 0),
+          effective_mode: eff.effectiveMode,
+        }
+      })
       .sort((a, b) =>
         String(b.latest?.created_at || b.created_at).localeCompare(
           String(a.latest?.created_at || a.created_at),
         ),
       ),
   )
+})
+api.post('/inbox/:id/send', async (req, res) => {
+  const v = z
+    .object({
+      subject: z.string().trim().min(1).max(250).regex(/^[^\r\n]+$/),
+      body: z.string().trim().min(1).max(6000),
+      attachOriginal: z.boolean().optional(),
+      includePaymentLink: z.boolean().optional(),
+    })
+    .parse(req.body || {})
+  const result = await sendManualEmail(req.b, req.params.id, v)
+  await query("UPDATE emails SET is_read=1 WHERE business_id=? AND invoice_id=?", [req.b, req.params.id])
+  res.status(201).json(result)
+})
+api.post('/inbox/:id/read', async (req, res) => {
+  await invoice(req.b, req.params.id)
+  await query("UPDATE emails SET is_read=1 WHERE business_id=? AND invoice_id=?", [req.b, req.params.id])
+  res.json({ ok: true })
 })
 async function clearInvoiceConversation(db, businessId, invoiceId) {
   await editable(db, businessId, invoiceId)

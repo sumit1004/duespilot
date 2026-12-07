@@ -3,7 +3,7 @@ import { env, query, one, tx, exclusive } from './db.js'
 import { today, shiftDate, reminderBlock } from './domain.js'
 import { invoice, settings, task } from './ledger.js'
 import { analyzePending, syncInbox } from './mail.js'
-import { runAgent } from './agent.js'
+import { runAgent, processAiRetryQueue } from './agent.js'
 export async function processDue(b) {
   await exclusive('duespilot:jobs:' + b, async () => {
     const s = await settings(b)
@@ -52,7 +52,7 @@ export async function processDue(b) {
           )
           return
         }
-        if (i.pending || reminderBlock(i, s) || !env.GEMINI_API_KEY) {
+        if (i.pending || reminderBlock(i, s)) {
           await query(
             'UPDATE followup_tasks SET due=? WHERE business_id=? AND id=?',
             [shiftDate(today(), 1), b, t.id],
@@ -101,9 +101,7 @@ export function startJobs() {
       )
       if (biz) {
         await reconcilePendingPayments(biz.id)
-        if (String(env.GEMINI_API_KEY || '').trim()) {
-          await processPendingPaymentAi(biz.id).catch(() => {})
-        }
+        await processPendingPaymentAi(biz.id).catch(() => {})
       }
       const nextIso = new Date(Date.now() + rzpCfg.reconcileIntervalSeconds * 1000)
         .toISOString()
@@ -172,6 +170,7 @@ export function startJobs() {
         )
           await syncInbox(b.id).catch(() => {})
         await analyzePending(b.id)
+        await processAiRetryQueue(b.id).catch(() => {})
         await processDue(b.id).catch(() => {})
       }
     } catch {

@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
   Download,
@@ -13,7 +13,6 @@ import {
   Upload,
   Archive,
   Send,
-  Inbox as InboxIcon,
   RefreshCw,
   ShieldCheck,
   Paperclip,
@@ -22,6 +21,14 @@ import {
   ExternalLink,
   CreditCard,
   XCircle,
+  MoreHorizontal,
+  ChevronDown,
+  ChevronUp,
+  Search,
+  Bot,
+  Zap,
+  CheckCircle2,
+  AlertCircle,
 } from 'lucide-react'
 import {
   useData,
@@ -42,6 +49,61 @@ import {
 } from './common'
 import { InvoiceForm, PaymentForm } from './Entry'
 import { ActivityList } from './Workspace'
+
+function splitClientQuote(emailRow) {
+  if (emailRow.normalized_body) {
+    return {
+      clean: emailRow.normalized_body,
+      quoted: emailRow.quoted_body || '',
+    }
+  }
+  const raw = String(emailRow.body || '').trim()
+  const patterns = [
+    /\r?\n\s*On\s+.{5,140}\bwrote:\s*(?:\r?\n|$)/i,
+    /\r?\n\s*-{2,}\s*Original Message\s*-{2,}\s*(?:\r?\n|$)/i,
+    /\r?\n\s*-{2,}\s*Forwarded message\s*-{2,}\s*(?:\r?\n|$)/i,
+    /\r?\n\s*From:\s+[^\r\n]+\r?\n(?:Sent|Date):\s+[^\r\n]+/i,
+  ]
+  let idx = -1
+  for (const p of patterns) {
+    const m = p.exec(raw)
+    if (m && (idx === -1 || m.index < idx)) idx = m.index
+  }
+  if (idx > 0) {
+    return { clean: raw.slice(0, idx).trim(), quoted: raw.slice(idx).trim() }
+  }
+  return { clean: raw, quoted: '' }
+}
+
+function dayHeading(ts) {
+  if (!ts) return ''
+  const d = new Date(String(ts).replace(' ', 'T') + (String(ts).includes('Z') ? '' : 'Z'))
+  if (Number.isNaN(d.getTime())) return ''
+  return d.toLocaleDateString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  })
+}
+
+function friendlySourceLabel(row) {
+  const parts = []
+  if (row.delivery_mode === 'Automatic') parts.push('Automatically sent')
+  else if (row.direction === 'Outgoing') parts.push('Manually approved')
+  if (row.processing_source === 'Deterministic' || row.processing_source === 'Template') {
+    parts.push('Template processed')
+  } else if (row.processing_source === 'AI') {
+    parts.push('AI analyzed')
+  } else if (row.processing_source === 'Owner') {
+    parts.push('Owner composed')
+  } else if (row.processing_source === 'Policy') {
+    parts.push('Policy filtered')
+  }
+  return parts
+}
+
 function Reconcile({ d, refresh }) {
   const [checked, set] = useState(false)
   return (
@@ -71,6 +133,7 @@ function Reconcile({ d, refresh }) {
     </div>
   )
 }
+
 function Draft({ d, refresh, id }) {
   const [edit, set] = useState(false),
     [error, err] = useState(''),
@@ -92,42 +155,59 @@ function Draft({ d, refresh, id }) {
     }
   }
   async function decide(action) {
-    const r = await api('/approvals/' + d.id + '/' + action, 'POST', { version: d.version })
-    await refresh()
-    notify(r.state === 'Accepted' ? 'Submission accepted by Gmail SMTP.' : 'Draft rejected.')
+    wait(true)
+    err('')
+    try {
+      const r = await api('/approvals/' + d.id + '/' + action, 'POST', { version: d.version })
+      await refresh()
+      notify(r.state === 'Accepted' ? 'Submission accepted by Gmail SMTP.' : 'Draft rejected.')
+    } catch (ex) {
+      err(ex.message)
+    } finally {
+      wait(false)
+    }
   }
   return (
-    <article className="draft">
+    <article className="draft compact-draft">
       <div className="split">
         <strong>
-          Email draft
+          Pending draft
           {d.kind === 'Acknowledgement'
             ? ' · Payment Acknowledgement'
             : d.kind === 'PaymentLink'
               ? ' · Payment Link Email'
               : d.payment_link_id
                 ? ' · Razorpay Link Attached'
-                : ''}
+                : ` · ${d.kind}`}
         </strong>
-        <Badge>{d.transport}</Badge>
+        <div className="buttons">
+          {d.processing_source && <Badge>{d.processing_source === 'Deterministic' ? 'Template processed' : 'AI drafted'}</Badge>}
+          <Badge>{d.transport}</Badge>
+        </div>
       </div>
-      <small>To {d.address}</small>
+      <small>
+        To {d.address}
+        {d.policy_reason ? ` · ${d.policy_reason}` : ''}
+      </small>
       <h3>{d.subject}</h3>
       <p className="pre">{d.body}</p>
       {d.document_id && (
         <a className="textlink" href={'/api/invoices/' + id + '/documents/' + d.document_id}>
           <Paperclip size={14} />
-          Original invoice
+          Original invoice attached
         </a>
       )}
       <p className="why">{d.reason}</p>
+      <Notice bad>{error}</Notice>
       <div className="buttons">
-        <Button kind="primary" onClick={() => decide('approve')}>
+        <Button kind="primary" disabled={busy} onClick={() => decide('approve')}>
           <Send size={15} />
           Approve & send
         </Button>
-        <Button onClick={() => set(true)}>Edit draft</Button>
-        <Button kind="quiet" onClick={() => decide('reject')}>
+        <Button disabled={busy} onClick={() => set(true)}>
+          Edit draft
+        </Button>
+        <Button kind="quiet" disabled={busy} onClick={() => decide('reject')}>
           Reject
         </Button>
       </div>
@@ -154,58 +234,376 @@ function Draft({ d, refresh, id }) {
     </article>
   )
 }
-export function Conversation({ i, refresh }) {
-  const [confirmMsg, setConfirmMsg] = useState(null),
-    { notify } = useApp()
+
+function InlineLinkCard({ link, invoice }) {
+  if (!link) return null
   return (
-    <>
-      <div className="messages">
-        {i.emails.length ? (
-          i.emails
-            .slice()
-            .reverse()
-            .map((e) => (
-              <article
-                className={'message ' + (e.direction === 'Outgoing' ? 'out' : '')}
-                key={e.id}
-              >
-                <div className="split">
-                  <strong>{e.direction === 'Incoming' ? i.buyer : 'Your business'}</strong>
-                  <div className="buttons">
-                    <small>{stamp(e.created_at)}</small>
-                    <button
-                      type="button"
-                      className="icon danger"
-                      aria-label={'Delete message ' + e.subject}
-                      onClick={() => setConfirmMsg(e)}
-                    >
-                      <Trash2 size={14} />
-                    </button>
-                  </div>
-                </div>
-                <small>
-                  {e.direction} · {e.transport}
-                  {e.analysis === 'Review' ? ' · Needs review' : ''}
-                </small>
-                <h4>{e.subject}</h4>
-                <p className="pre">{e.body}</p>
-                {e.document_id && (
-                  <a href={'/api/invoices/' + i.id + '/documents/' + e.document_id}>
-                    <Paperclip size={13} /> Invoice attachment
-                  </a>
-                )}
-                {e.attachments?.map((d) => (
-                  <a key={d.id} href={'/api/invoices/' + i.id + '/documents/' + d.id}>
-                    <Paperclip size={13} />
-                    {d.name}
-                  </a>
-                ))}
-              </article>
-            ))
-        ) : (
-          <Empty>No messages in this conversation.</Empty>
+    <div className="inline-pay-card">
+      <div className="split">
+        <span>
+          <CreditCard size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+          <strong>Razorpay Payment Link</strong> · {invoice.number}
+        </span>
+        <div className="buttons">
+          {(link.is_test || invoice.is_test) && <Badge>Test Mode</Badge>}
+          <Badge>{link.status}</Badge>
+        </div>
+      </div>
+      <div className="inline-pay-meta">
+        <span>
+          Requested: <strong>{inr(link.amount)}</strong>
+        </span>
+        <span>
+          Paid: <strong>{inr(Number(link.amount_paid_paise || 0) / 100)}</strong>
+        </span>
+        {link.short_url && (
+          <a href={link.short_url} target="_blank" rel="noopener noreferrer" className="textlink">
+            <ExternalLink size={13} /> Open link
+          </a>
         )}
       </div>
+    </div>
+  )
+}
+
+function MessageBubble({ email: e, invoice: i, onDelete }) {
+  const [showQuoted, setShowQuoted] = useState(false)
+  const [expandedLong, setExpandedLong] = useState(false)
+  const { clean, quoted } = splitClientQuote(e)
+  const isLong = clean.length > 520
+  const displayBody = isLong && !expandedLong ? clean.slice(0, 520) + '…' : clean
+  const matchedLink = (i.payment_links || []).find(
+    (l) => l.short_url && String(e.body || '').includes(l.short_url),
+  )
+  const tags = friendlySourceLabel(e)
+
+  return (
+    <article className={'conv-bubble ' + (e.direction === 'Outgoing' ? 'out' : 'in')}>
+      <div className="split">
+        <div className="bubble-who">
+          <strong>{e.direction === 'Incoming' ? i.buyer : 'Your business'}</strong>
+          <small>
+            {e.direction === 'Incoming' ? `Incoming ${e.transport}` : `Outgoing ${e.transport}`}
+            {e.processing_status && ['Failed', 'Owner review required', 'Retry scheduled'].includes(e.processing_status)
+              ? ` · ${e.processing_status}`
+              : ''}
+          </small>
+        </div>
+        <div className="buttons">
+          {tags.map((tag) => (
+            <Badge key={tag}>{tag}</Badge>
+          ))}
+          <small>{stamp(e.created_at)}</small>
+          <button
+            type="button"
+            className="icon danger"
+            aria-label={'Delete message ' + e.subject}
+            onClick={() => onDelete(e)}
+          >
+            <Trash2 size={14} />
+          </button>
+        </div>
+      </div>
+      <h4>{e.subject}</h4>
+      <p className="pre bubble-text">{displayBody}</p>
+      {isLong && (
+        <button
+          type="button"
+          className="quote-toggle"
+          onClick={() => setExpandedLong(!expandedLong)}
+        >
+          {expandedLong ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+          {expandedLong ? 'Collapse message' : 'Show full message'}
+        </button>
+      )}
+      {quoted && (
+        <div className="quote-wrap">
+          <button
+            type="button"
+            className="quote-toggle"
+            onClick={() => setShowQuoted(!showQuoted)}
+          >
+            {showQuoted ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+            {showQuoted ? 'Hide quoted history' : 'Show quoted history'}
+          </button>
+          {showQuoted && <pre className="quoted-history">{quoted}</pre>}
+        </div>
+      )}
+      <InlineLinkCard link={matchedLink} invoice={i} />
+      {(e.document_id || e.attachments?.length > 0) && (
+        <div className="chip-row">
+          {e.document_id && (
+            <a className="attach-chip" href={'/api/invoices/' + i.id + '/documents/' + e.document_id}>
+              <Paperclip size={12} /> Original invoice PDF
+            </a>
+          )}
+          {e.attachments?.map((d) => (
+            <a className="attach-chip" key={d.id} href={'/api/invoices/' + i.id + '/documents/' + d.id}>
+              <Paperclip size={12} /> {d.name}
+            </a>
+          ))}
+        </div>
+      )}
+    </article>
+  )
+}
+
+function EmailComposer({ i, s, closed, refresh }) {
+  const { notify } = useApp()
+  const [open, setOpen] = useState(false)
+  const [subject, setSubject] = useState(() => `Regarding Invoice ${i.number}`)
+  const [body, setBody] = useState('')
+  const [attachOriginal, setAttachOriginal] = useState(false)
+  const [includePaymentLink, setIncludePaymentLink] = useState(false)
+  const [preview, setPreview] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+
+  const hasOriginal = (i.documents || []).some((d) => d.kind === 'Original')
+  const mailboxReady = s?.transport === 'Gmail'
+
+  useEffect(() => {
+    setSubject(`Regarding Invoice ${i.number}`)
+  }, [i.id, i.number])
+
+  async function sendManual(e) {
+    e.preventDefault()
+    setBusy(true)
+    setErr('')
+    try {
+      await api(`/inbox/${i.id}/send`, 'POST', {
+        subject,
+        body,
+        attachOriginal,
+        includePaymentLink: !closed && includePaymentLink,
+      })
+      setBody('')
+      setPreview(false)
+      setOpen(false)
+      notify('Email sent via Gmail SMTP.')
+      await refresh()
+    } catch (ex) {
+      setErr(ex.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function triggerAssist() {
+    setBusy(true)
+    setErr('')
+    try {
+      const r = await api('/agent/run', 'POST', {
+        invoice_id: i.id,
+        intent: i.disputed || i.clarify ? 'Clarification' : 'Reminder',
+      })
+      notify(r.summary || 'Draft prepared.')
+      await refresh()
+    } catch (ex) {
+      setErr(ex.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="composer-shell">
+      <div className="split">
+        <div className="buttons">
+          <Button type="button" disabled={!!i.archived || !mailboxReady} onClick={() => setOpen(!open)}>
+            <Mail size={14} /> {open ? 'Close composer' : 'Write manual reply'}
+          </Button>
+          {!closed && (
+            <Button
+              type="button"
+              disabled={!!i.pending || !s?.active || busy}
+              onClick={triggerAssist}
+            >
+              <Bot size={14} /> {i.disputed || i.clarify ? 'Prepare clarification' : 'Prepare smart draft'}
+            </Button>
+          )}
+        </div>
+        {!mailboxReady && <small>Connect Gmail in Settings to send emails.</small>}
+      </div>
+      <Notice bad>{err}</Notice>
+      {open && (
+        <form className="composer-form" onSubmit={sendManual}>
+          <Field
+            label="Subject"
+            value={subject}
+            onChange={(e) => setSubject(e.target.value)}
+            maxLength={250}
+            required
+          />
+          {preview ? (
+            <div className="composer-preview">
+              <small>Preview to {i.email}</small>
+              <strong>{subject}</strong>
+              <p className="pre">{body}</p>
+            </div>
+          ) : (
+            <Field label="Message">
+              <textarea
+                rows={4}
+                value={body}
+                onChange={(e) => setBody(e.target.value)}
+                placeholder={`Write a message to ${i.buyer}...`}
+                maxLength={6000}
+                required
+              />
+            </Field>
+          )}
+          <div className="composer-checks">
+            {hasOriginal && (
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={attachOriginal}
+                  onChange={(e) => setAttachOriginal(e.target.checked)}
+                />
+                Attach original invoice PDF
+              </label>
+            )}
+            {!closed && s?.payment?.authorized && s?.payment?.enabled && (
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={includePaymentLink}
+                  onChange={(e) => setIncludePaymentLink(e.target.checked)}
+                />
+                Include Razorpay payment link
+              </label>
+            )}
+          </div>
+          <div className="buttons">
+            <Button type="button" onClick={() => setPreview(!preview)}>
+              {preview ? 'Edit' : 'Preview'}
+            </Button>
+            <Button type="submit" kind="primary" disabled={busy || !body.trim()}>
+              <Send size={14} /> Send via Gmail
+            </Button>
+          </div>
+        </form>
+      )}
+    </div>
+  )
+}
+
+export function Conversation({ i, s, closed, refresh }) {
+  const [confirmMsg, setConfirmMsg] = useState(null)
+  const [search, setSearch] = useState('')
+  const [visibleLimit, setVisibleLimit] = useState(14)
+  const scrollRef = useRef(null)
+  const didInitialScrollRef = useRef(null)
+
+  const timeline = useMemo(() => {
+    const emailEvents = (i.emails || []).map((e) => ({
+      kind: 'email',
+      key: 'e-' + e.id,
+      at: e.created_at,
+      email: e,
+    }))
+    const payEvents = (i.payments || []).map((p) => ({
+      kind: 'system_payment',
+      key: 'p-' + p.id,
+      at: p.verified_at || p.created_at,
+      payment: p,
+    }))
+    return [...emailEvents, ...payEvents].sort((a, b) =>
+      String(a.at || '').localeCompare(String(b.at || '')),
+    )
+  }, [i.emails, i.payments])
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    if (!q) return timeline
+    return timeline.filter((item) => {
+      if (item.kind === 'system_payment') {
+        return `${item.payment.provider_payment_id || ''} ${item.payment.amount} ${item.payment.method}`
+          .toLowerCase()
+          .includes(q)
+      }
+      return `${item.email.subject} ${item.email.normalized_body || item.email.body}`
+        .toLowerCase()
+        .includes(q)
+    })
+  }, [timeline, search])
+
+  const sliced = filtered.length > visibleLimit ? filtered.slice(-visibleLimit) : filtered
+  const hiddenCount = Math.max(0, filtered.length - sliced.length)
+
+  const jumpToLatest = () => {
+    const el = scrollRef.current
+    if (el) el.scrollTop = el.scrollHeight
+  }
+
+  useEffect(() => {
+    if (didInitialScrollRef.current !== i.id) {
+      didInitialScrollRef.current = i.id
+      setTimeout(jumpToLatest, 40)
+    }
+  }, [i.id, sliced.length])
+
+  let prevDay = ''
+  return (
+    <div className="conv-workspace">
+      <div className="conv-toolbar">
+        <label className="search conv-search">
+          <Search size={15} />
+          <input
+            aria-label="Search conversation"
+            placeholder="Search conversation…"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+        </label>
+        <div className="buttons">
+          {hiddenCount > 0 && (
+            <Button type="button" onClick={() => setVisibleLimit((n) => n + 15)}>
+              Load older ({hiddenCount})
+            </Button>
+          )}
+          <Button type="button" onClick={jumpToLatest}>
+            Jump to latest
+          </Button>
+        </div>
+      </div>
+
+      <div className="conv-scroll" ref={scrollRef}>
+        {sliced.length ? (
+          sliced.map((item) => {
+            const labelDay = dayHeading(item.at)
+            const showDate = labelDay && labelDay !== prevDay
+            if (showDate) prevDay = labelDay
+
+            return (
+              <React.Fragment key={item.key}>
+                {showDate && <div className="date-sep">{labelDay}</div>}
+                {item.kind === 'system_payment' ? (
+                  <div className="system-event">
+                    <CheckCircle2 size={15} className="ok-icon" />
+                    <span>
+                      <strong>
+                        {item.payment.is_test || item.payment.provider_mode === 'test'
+                          ? 'Razorpay test payment verified'
+                          : `${item.payment.payment_source || 'Verified'} payment recorded`}
+                      </strong>{' '}
+                      · {inr(item.payment.amount)} via {item.payment.method}
+                      {item.payment.provider_payment_id ? ` (${item.payment.provider_payment_id})` : ''}
+                    </span>
+                    <small>{stamp(item.at)}</small>
+                  </div>
+                ) : (
+                  <MessageBubble email={item.email} invoice={i} onDelete={setConfirmMsg} />
+                )}
+              </React.Fragment>
+            )
+          })
+        ) : (
+          <Empty>No messages in this conversation yet.</Empty>
+        )}
+      </div>
+
       {i.approvals
         .filter((d) => d.state === 'Pending')
         .map((d) => (
@@ -216,6 +614,8 @@ export function Conversation({ i, refresh }) {
         .map((d) => (
           <Reconcile key={d.id} d={d} refresh={refresh} />
         ))}
+
+      <EmailComposer i={i} s={s} closed={closed} refresh={refresh} />
 
       {confirmMsg && (
         <Modal title="Delete this message?" onClose={() => setConfirmMsg(null)}>
@@ -232,7 +632,6 @@ export function Conversation({ i, refresh }) {
               onClick={async () => {
                 await api('/inbox/' + i.id + '/messages/' + confirmMsg.id, 'DELETE')
                 setConfirmMsg(null)
-                notify('Message deleted.')
                 await refresh()
               }}
             >
@@ -241,9 +640,10 @@ export function Conversation({ i, refresh }) {
           </div>
         </Modal>
       )}
-    </>
+    </div>
   )
 }
+
 function Reviews({ i, refresh }) {
   const rows = i.followup_tasks.filter(
     (t) => t.state === 'Pending' && !['Reminder', 'Commitment'].includes(t.kind),
@@ -267,17 +667,159 @@ function Reviews({ i, refresh }) {
     <Empty>No open reviews.</Empty>
   )
 }
+
+function RecoveryContextPanel({ i, s, closed, mutate, refresh }) {
+  const { notify } = useApp()
+  const [busyMode, setBusyMode] = useState(false)
+  const eff = i.effective_recovery_mode || { effectiveMode: 'manual', override: 'inherit' }
+  const latestRun = (i.agent_runs || [])[0]
+  const latestPay = (i.payments || [])[0]
+  const nextFollowup = i.followup_tasks
+    .filter((t) => t.state === 'Pending' && ['Reminder', 'Commitment'].includes(t.kind))
+    .sort((a, b) => a.due.localeCompare(b.due))[0]
+  const hasAiErr =
+    latestRun?.state === 'Failed' ||
+    (i.emails || []).some((e) => ['Failed', 'Owner review required', 'Retry scheduled'].includes(e.processing_status))
+
+  async function changeOverride(nextVal) {
+    setBusyMode(true)
+    try {
+      await api(`/invoices/${i.id}/recovery-mode`, 'PATCH', { mode: nextVal })
+      notify(`Invoice recovery mode updated (${nextVal}).`)
+      await refresh()
+    } finally {
+      setBusyMode(false)
+    }
+  }
+
+  return (
+    <aside className="recovery-rail">
+      <section className="card rail-card">
+        <div className="split">
+          <h2>
+            <Zap size={16} /> Recovery context
+          </h2>
+          <Badge>{eff.effectiveMode === 'automatic' ? 'Automatic' : 'Manual'}</Badge>
+        </div>
+        <div className="rail-facts">
+          <div>
+            <small>Recovery state</small>
+            <strong>{closed && Number(i.outstanding) === 0 ? 'Recovery completed' : i.recovery}</strong>
+          </div>
+          <div>
+            <small>Invoice recovery mode</small>
+            <select
+              aria-label="Invoice recovery mode"
+              value={i.recovery_mode_override || 'inherit'}
+              disabled={busyMode || !!i.archived}
+              onChange={(e) => changeOverride(e.target.value)}
+            >
+              <option value="inherit">Inherit workspace ({s?.recovery_mode === 'automatic' ? 'Automatic' : 'Manual'})</option>
+              <option value="manual">Manual approval</option>
+              <option value="automatic">Automatic recovery</option>
+            </select>
+          </div>
+          <div>
+            <small>Latest recommendation</small>
+            <p className="rail-note">
+              {latestRun?.summary ||
+                i.agent_actions.find((a) => a.tool === 'agent_completed' || a.tool === 'agent_error')?.summary ||
+                (closed ? 'Invoice settled cleanly.' : 'Ready for next recovery action.')}
+            </p>
+          </div>
+          <div>
+            <small>Next scheduled follow-up</small>
+            <strong>{closed ? 'Closed' : nextFollowup ? `${nextFollowup.kind} · ${day(nextFollowup.due)}` : 'None scheduled'}</strong>
+          </div>
+          <div>
+            <small>Recent verified payment</small>
+            <strong>
+              {latestPay ? `${inr(latestPay.amount)} · ${day(latestPay.paid_on)}` : 'None yet'}
+            </strong>
+          </div>
+          <div>
+            <small>Payment gateway</small>
+            <strong>
+              {!s?.payment?.authorized
+                ? 'Payment gateway not connected for this workspace.'
+                : s.payment.status}
+            </strong>
+          </div>
+        </div>
+        <div className="rail-actions">
+          <Button
+            kind="primary"
+            disabled={closed || !s?.active}
+            onClick={() => mutate('/agent/run', { invoice_id: i.id })}
+          >
+            <Route size={14} /> Run AI analysis
+          </Button>
+          <Button
+            disabled={closed}
+            onClick={() => mutate('/invoices/' + i.id + '/' + (i.paused ? 'resume' : 'pause'))}
+          >
+            {i.paused ? <Play size={14} /> : <Pause size={14} />}{' '}
+            {i.paused ? 'Resume reminders' : 'Pause reminders'}
+          </Button>
+          {hasAiErr && (
+            <Button onClick={() => mutate(`/invoices/${i.id}/retry-ai`, {})}>
+              <RefreshCw size={14} /> Retry failed processing
+            </Button>
+          )}
+          <a className="btn" href={'/api/invoices/' + i.id + '/evidence'}>
+            <Download size={14} /> Export evidence
+          </a>
+        </div>
+      </section>
+
+      <section className="card rail-card">
+        <h2>Owner reviews</h2>
+        <Reviews i={i} refresh={refresh} />
+      </section>
+
+      <section className="card rail-card">
+        <h2>Payment commitments</h2>
+        {i.payment_commitments.length ? (
+          i.payment_commitments.map((c) => (
+            <div className="listrow" key={c.id}>
+              <div>
+                <strong>{inr(c.amount)}</strong>
+                <small>{day(c.promised_on)}</small>
+              </div>
+              <Badge>{c.state}</Badge>
+            </div>
+          ))
+        ) : (
+          <Empty>No promises recorded.</Empty>
+        )}
+      </section>
+    </aside>
+  )
+}
+
 export function Detail() {
   const { id } = useParams(),
     nav = useNavigate(),
     { data: i, error, refresh } = useData('/invoices/' + id, true),
     { data: s, refresh: refreshSettings } = useData('/settings', true),
     { notify } = useApp(),
+    [tab, setTab] = useState('conversation'),
+    [menuOpen, setMenuOpen] = useState(false),
     [form, setForm] = useState(''),
     [confirmDoc, setConfirmDoc] = useState(null),
     [file, pick] = useState(null)
+
+  useEffect(() => {
+    setMenuOpen(false)
+  }, [id])
+
   if (!i) return <Load error={error} refresh={refresh} />
   const closed = i.financial === 'Paid' || !!i.archived
+  const eff = i.effective_recovery_mode || { effectiveMode: 'manual' }
+  const totalNum = Number(i.total || 0)
+  const settledNum = Math.max(0, totalNum - Number(i.outstanding || 0))
+  const pct = totalNum > 0 ? Math.min(100, Math.round((settledNum / totalNum) * 100)) : 0
+
   const refreshAll = async () => {
     await Promise.all([refresh(), refreshSettings()])
   }
@@ -289,31 +831,118 @@ export function Detail() {
       await refreshAll()
     }
   }
+
   return (
     <>
-      <Link className="back" to="/app/invoices">
-        <ArrowLeft size={15} />
-        Invoices
-      </Link>
-      <PageHead
-        eyebrow={i.buyer}
-        title={i.number}
-        action={
+      <header className="workspace-header card">
+        <div className="split header-top">
+          <div>
+            <div className="breadcrumb">
+              <Link to="/app/invoices">
+                <ArrowLeft size={14} /> Invoices
+              </Link>
+              <span>/</span>
+              <span>{i.number}</span>
+            </div>
+            <h1>{i.number}</h1>
+            <p className="header-sub">
+              <strong>{i.buyer}</strong> · {i.email} · Issued {day(i.issued)} · Due {day(i.due)}
+            </p>
+          </div>
           <div className="buttons">
             <Button disabled={!!i.archived} onClick={() => setForm('edit')}>
-              <Pencil size={15} />
-              Edit invoice
+              <Pencil size={15} /> Edit invoice
             </Button>
-            <Button kind="primary" disabled={closed} onClick={() => setForm('payment')}>
-              <Plus size={16} />
-              Record payment
-            </Button>
+            {!closed && (
+              <Button kind="primary" onClick={() => setForm('payment')}>
+                <Plus size={15} /> Record payment
+              </Button>
+            )}
+            {!closed && s?.payment?.authorized && s?.payment?.enabled && (
+              <Button onClick={() => setTab('payments')}>
+                <CreditCard size={15} /> Payment link
+              </Button>
+            )}
+            <div className="overflow-wrap">
+              <Button
+                type="button"
+                aria-expanded={menuOpen}
+                aria-label="More actions"
+                onClick={() => setMenuOpen(!menuOpen)}
+              >
+                <MoreHorizontal size={16} />
+              </Button>
+              {menuOpen && (
+                <div className="overflow-menu" role="menu">
+                  {!closed && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false)
+                        mutate('/invoices/' + id + '/' + (i.paused ? 'resume' : 'pause'))
+                      }}
+                    >
+                      {i.paused ? <Play size={14} /> : <Pause size={14} />}{' '}
+                      {i.paused ? 'Resume reminders' : 'Pause reminders'}
+                    </button>
+                  )}
+                  {(i.emails.length > 0 || i.approvals.some((d) => d.state === 'Pending')) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false)
+                        setForm('clear-chat')
+                      }}
+                    >
+                      <Trash2 size={14} /> Delete chat
+                    </button>
+                  )}
+                  {!i.archived && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false)
+                        setForm('archive')
+                      }}
+                    >
+                      <Archive size={14} /> Archive invoice
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="err-text"
+                    onClick={() => {
+                      setMenuOpen(false)
+                      setForm('delete')
+                    }}
+                  >
+                    <Trash2 size={14} /> Delete invoice
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
-        }
-      >
-        {i.email}
-      </PageHead>
-      <div className="metrics">
+        </div>
+        <div className="badge-strip">
+          {i.is_test && <Badge>Razorpay Test Mode</Badge>}
+          <Badge>{i.test_settled ? 'Paid (Test Mode)' : i.financial}</Badge>
+          <Badge>{closed && Number(i.outstanding) === 0 ? 'Recovery completed' : i.recovery}</Badge>
+          <Badge>
+            {eff.effectiveMode === 'automatic'
+              ? 'Automatic mode'
+              : eff.reason === 'autopilot_paused'
+                ? 'Autopilot paused'
+                : eff.reason === 'invoice_override'
+                  ? 'Manual override'
+                  : 'Manual mode'}
+          </Badge>
+          {!closed && Number(i.outstanding) > 0 && i.overdue > 0 && (
+            <Badge>{i.overdue} days overdue</Badge>
+          )}
+        </div>
+      </header>
+
+      <div className="metrics compact-metrics">
         {(i.is_test
           ? [
               ['Invoice total', i.total],
@@ -334,256 +963,216 @@ export function Detail() {
           </div>
         ))}
       </div>
-      {i.is_test && (
-        <div className="metrics-sub">
-          <span>
-            <strong>Razorpay Test Mode:</strong> test receipts reduce only test outstanding balance and remain excluded from live recovered revenue.
-          </span>
+      <div className="progress-strip">
+        <div className="pay-progress">
+          <div style={{ width: pct + '%' }} />
         </div>
-      )}
-      <section className="card">
-        <div className="split">
-          <h2>Invoice details</h2>
-          <div className="buttons">
-            {i.is_test && <Badge>Test Invoice</Badge>}
-            <Badge>{i.test_settled ? 'Paid (Test Mode)' : i.financial}</Badge>
-            <Badge>{i.archived ? 'Archived' : i.recovery}</Badge>
-          </div>
-        </div>
-        <div className="factgrid">
-          <div>
-            <small>Invoice date</small>
-            {day(i.issued)}
-          </div>
-          <div>
-            <small>Due date</small>
-            {day(i.due)}
-          </div>
-          <div>
-            <small>Days overdue</small>
-            {closed ? '—' : i.overdue}
-          </div>
-          <div>
-            <small>Next scheduled review</small>
-            {day(
-              i.followup_tasks
-                .filter((t) => t.state === 'Pending' && ['Reminder', 'Commitment'].includes(t.kind))
-                .sort((a, b) => a.due.localeCompare(b.due))[0]?.due,
-            )}
-          </div>
-        </div>
-        {i.notes && <p>{i.notes}</p>}
-      </section>
-      <PaymentCollectionCard
-        i={i}
-        paymentSettings={s?.payment}
-        closed={closed}
-        mutate={mutate}
-        notify={notify}
-        refresh={refreshAll}
-      />
-      <section className="assistant-card">
-        <div className="agent-icon">
-          <Route />
-        </div>
-        <div>
-          <h2>Recovery assistant</h2>
-          <p>
-            {i.agent_actions.find((a) => a.tool === 'agent_completed' || a.tool === 'agent_error')
-              ?.summary || 'Run an analysis to review the next action.'}
-          </p>
-          <small>
-            Priority {i.priority} · {i.overdue} days overdue · {i.sent} prior reminders
-            {i.missed ? ' · Missed commitment' : ''}
-          </small>
-        </div>
-        <div className="buttons">
-          <Button
-            kind="primary"
-            disabled={closed || !s?.active}
-            onClick={() => mutate('/agent/run', { invoice_id: i.id })}
-          >
-            Run AI analysis
-          </Button>
-          <Button
-            disabled={closed}
-            onClick={() => mutate('/invoices/' + id + '/' + (i.paused ? 'resume' : 'pause'))}
-          >
-            {i.paused ? <Play size={14} /> : <Pause size={14} />} {i.paused ? 'Resume' : 'Pause'}{' '}
-            reminders
-          </Button>
-        </div>
-      </section>
-      <section className="card">
-        <div className="split">
-          <h2>Communication timeline</h2>
-          <div className="buttons">
-            {(i.emails.length > 0 || i.approvals.some((d) => d.state === 'Pending')) && (
-              <Button kind="quiet danger" onClick={() => setForm('clear-chat')}>
-                <Trash2 size={14} />
-                Delete chat
-              </Button>
-            )}
-            <Button
-              disabled={closed || !!i.pending || !s?.active}
-              onClick={() =>
-                mutate('/agent/run', {
-                  invoice_id: i.id,
-                  intent: i.disputed || i.clarify ? 'Clarification' : 'Reminder',
-                })
-              }
-            >
-              <Mail size={14} />
-              {i.disputed || i.clarify ? 'Prepare clarification' : 'Prepare reminder'}
-            </Button>
-          </div>
-        </div>
-        <Conversation i={i} refresh={refresh} />
-      </section>
-      <div className="overview-grid">
-        <section className="card">
-          <h2>Owner reviews</h2>
-          <Reviews i={i} refresh={refresh} />
-        </section>
-        <section className="card">
-          <h2>Payment commitments</h2>
-          {i.payment_commitments.length ? (
-            i.payment_commitments.map((c) => (
-              <div className="listrow" key={c.id}>
-                <div>
-                  <strong>{inr(c.amount)}</strong>
-                  <small>{day(c.promised_on)}</small>
-                </div>
-                <Badge>{c.state}</Badge>
-              </div>
-            ))
-          ) : (
-            <Empty>No promises recorded.</Empty>
-          )}
-        </section>
+        <small>
+          {pct}% recovered
+          {i.is_test ? ' (Test Mode ledger isolated from live business revenue)' : ''}
+        </small>
       </div>
-      <section className="card">
-        <h2>Verified payment history</h2>
-        {i.payments.length ? (
-          i.payments.map((p) => (
-            <div className="listrow" key={p.id}>
-              <span>
-                <strong>{inr(p.amount)}</strong> · {p.method}{' '}
-                <Badge>{p.payment_source || 'Manual'}</Badge>{' '}
-                {(p.is_test || p.provider_mode === 'test') && <Badge>Test Mode</Badge>}{' '}
-                {p.status && p.status !== 'Verified' && <Badge>{p.status}</Badge>}
-                <small>
-                  {p.provider_payment_id ? `${p.provider_payment_id} · ` : ''}
-                  {p.reference && p.reference !== p.provider_payment_id ? `${p.reference} · ` : ''}
-                  {p.verification_source || 'Manual'} · {day(p.paid_on)}
-                </small>
-              </span>
-              {p.document_id && (
-                <a href={'/api/invoices/' + id + '/documents/' + p.document_id}>Receipt</a>
-              )}
-            </div>
-          ))
-        ) : (
-          <Empty>No payments recorded in DuesPilot.</Empty>
-        )}
-        {i.payment_reconciliations?.length > 0 && (
-          <div className="reconcile-block">
-            <h3>Reconciliation & gateway events</h3>
-            {i.payment_reconciliations.map((r) => (
-              <div className="listrow" key={r.id}>
-                <span>
-                  <strong>{r.event_kind}</strong> · {inr(r.amount)} <Badge>{r.status}</Badge>
-                  <small>{r.summary}</small>
-                </span>
-                <small>{stamp(r.created_at)}</small>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-      <section className="card">
-        <div className="split">
-          <h2>Documents & evidence</h2>
-          <a className="btn" href={'/api/invoices/' + id + '/evidence'}>
-            <Download size={15} />
-            Export evidence
-          </a>
-        </div>
-        {i.documents.map((d) => (
-          <div className="docrow" key={d.id}>
-            <FileText size={17} />
-            <span>
-              {d.name}
-              <small>{d.kind}</small>
-            </span>
-            {d.mime === 'application/pdf' && (
-              <a
-                href={'/api/invoices/' + id + '/documents/' + d.id + '?preview=1'}
-                target="_blank"
-                rel="noreferrer"
+
+      <div className="detail-workspace">
+        <div className="workspace-main">
+          <nav className="tabbar" role="tablist" aria-label="Invoice sections">
+            {[
+              ['conversation', `Conversation (${i.emails.length})`],
+              ['payments', `Payments (${i.payments.length})`],
+              ['recovery', `Recovery (${i.agent_actions.length})`],
+              ['documents', `Documents (${i.documents.length})`],
+            ].map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={tab === key}
+                className={tab === key ? 'active' : ''}
+                onClick={() => setTab(key)}
               >
-                Preview
-              </a>
-            )}
-            <a
-              aria-label={'Download ' + d.name}
-              href={'/api/invoices/' + id + '/documents/' + d.id}
-            >
-              <Download size={15} />
-            </a>
-            <button
-              type="button"
-              className="icon danger"
-              aria-label={'Delete ' + d.name}
-              onClick={() => setConfirmDoc(d)}
-            >
-              <Trash2 size={15} />
-            </button>
-          </div>
-        ))}
-        <div className="fileform">
-          <Field label="Supporting document">
-            <input
-              type="file"
-              accept=".pdf,.png,.jpg,.jpeg"
-              onChange={(e) => pick(e.target.files[0])}
-            />
-          </Field>
-          <Button
-            disabled={!file}
-            onClick={async () => {
-              const fd = new FormData()
-              fd.set('file', file)
-              await mutate('/invoices/' + id + '/documents', fd)
-              pick(null)
-            }}
-          >
-            <Upload size={15} />
-            Upload evidence
-          </Button>
+                {label}
+              </button>
+            ))}
+          </nav>
+
+          {tab === 'conversation' && (
+            <section className="card tab-panel">
+              <Conversation i={i} s={s} closed={closed} refresh={refreshAll} />
+            </section>
+          )}
+
+          {tab === 'payments' && (
+            <div className="tab-stack">
+              <PaymentCollectionCard
+                i={i}
+                paymentSettings={s?.payment}
+                closed={closed}
+                mutate={mutate}
+                notify={notify}
+                refresh={refreshAll}
+              />
+              <section className="card">
+                <div className="split">
+                  <h2>Verified payment history</h2>
+                  {!closed && (
+                    <Button onClick={() => setForm('payment')}>
+                      <Plus size={14} /> Record payment
+                    </Button>
+                  )}
+                </div>
+                {i.payments.length ? (
+                  i.payments.map((p) => (
+                    <div className="listrow" key={p.id}>
+                      <span>
+                        <strong>{inr(p.amount)}</strong> · {p.method}{' '}
+                        <Badge>{p.payment_source || 'Manual'}</Badge>{' '}
+                        {(p.is_test || p.provider_mode === 'test') && <Badge>Test Mode</Badge>}{' '}
+                        {p.status && p.status !== 'Verified' && <Badge>{p.status}</Badge>}
+                        <small>
+                          {p.provider_payment_id ? `${p.provider_payment_id} · ` : ''}
+                          {p.reference && p.reference !== p.provider_payment_id ? `${p.reference} · ` : ''}
+                          {p.verification_source || 'Manual'} · {day(p.paid_on)}
+                        </small>
+                      </span>
+                      {p.document_id && (
+                        <a href={'/api/invoices/' + id + '/documents/' + p.document_id}>Receipt</a>
+                      )}
+                    </div>
+                  ))
+                ) : (
+                  <Empty>No payments recorded in DuesPilot.</Empty>
+                )}
+                {i.payment_reconciliations?.length > 0 && (
+                  <div className="reconcile-block">
+                    <h3>Reconciliation & gateway events</h3>
+                    {i.payment_reconciliations.map((r) => (
+                      <div className="listrow" key={r.id}>
+                        <span>
+                          <strong>{r.event_kind}</strong> · {inr(r.amount)} <Badge>{r.status}</Badge>
+                          <small>{r.summary}</small>
+                        </span>
+                        <small>{stamp(r.created_at)}</small>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </div>
+          )}
+
+          {tab === 'recovery' && (
+            <section className="card tab-panel">
+              <h2>Recovery audit & AI activity</h2>
+              {i.agent_runs?.length > 0 && (
+                <div className="run-list">
+                  <h3>Processing runs</h3>
+                  {i.agent_runs.map((r) => (
+                    <div className="listrow" key={r.id}>
+                      <span>
+                        <strong>{r.trigger_name}</strong>{' '}
+                        <Badge>
+                          {r.processing_source === 'Deterministic'
+                            ? 'Template processed'
+                            : r.processing_source === 'Policy'
+                              ? 'Policy filtered'
+                              : 'AI analyzed'}
+                        </Badge>{' '}
+                        <Badge>{r.state}</Badge>
+                        {r.model && <small> · {r.model}</small>}
+                        <small>{r.summary || 'Run recorded'}</small>
+                      </span>
+                      <details className="tech-details">
+                        <summary>Technical details</summary>
+                        <small>
+                          In: {r.input_tokens || 0} tokens · Out: {r.output_tokens || 0} tokens ·
+                          Cached: {r.cached_tokens || 0}
+                          {r.http_status ? ` · HTTP ${r.http_status} (${r.error_code})` : ''}
+                        </small>
+                      </details>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <ActivityList rows={i.agent_actions} />
+            </section>
+          )}
+
+          {tab === 'documents' && (
+            <section className="card tab-panel">
+              <div className="split">
+                <h2>Documents & evidence</h2>
+                <a className="btn" href={'/api/invoices/' + id + '/evidence'}>
+                  <Download size={15} /> Export evidence
+                </a>
+              </div>
+              {i.documents.length ? (
+                i.documents.map((d) => (
+                  <div className="docrow" key={d.id}>
+                    <FileText size={17} />
+                    <span>
+                      {d.name}
+                      <small>{d.kind}</small>
+                    </span>
+                    {d.mime === 'application/pdf' && (
+                      <a
+                        href={'/api/invoices/' + id + '/documents/' + d.id + '?preview=1'}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        Preview
+                      </a>
+                    )}
+                    <a
+                      aria-label={'Download ' + d.name}
+                      href={'/api/invoices/' + id + '/documents/' + d.id}
+                    >
+                      <Download size={15} />
+                    </a>
+                    <button
+                      type="button"
+                      className="icon danger"
+                      aria-label={'Delete ' + d.name}
+                      onClick={() => setConfirmDoc(d)}
+                    >
+                      <Trash2 size={15} />
+                    </button>
+                  </div>
+                ))
+              ) : (
+                <Empty>No documents uploaded yet.</Empty>
+              )}
+              <div className="fileform">
+                <Field label="Supporting document">
+                  <input
+                    type="file"
+                    accept=".pdf,.png,.jpg,.jpeg"
+                    onChange={(e) => pick(e.target.files[0])}
+                  />
+                </Field>
+                <Button
+                  disabled={!file}
+                  onClick={async () => {
+                    const fd = new FormData()
+                    fd.set('file', file)
+                    await mutate('/invoices/' + id + '/documents', fd)
+                    pick(null)
+                  }}
+                >
+                  <Upload size={15} /> Upload evidence
+                </Button>
+              </div>
+            </section>
+          )}
         </div>
-      </section>
-      <details className="card">
-        <summary>Recovery activity</summary>
-        <ActivityList rows={i.agent_actions} />
-      </details>
-      <div className="buttons">
-        {!i.archived && (
-          <Button kind="quiet" onClick={() => setForm('archive')}>
-            <Archive size={15} />
-            Archive invoice
-          </Button>
-        )}
-        <Button kind="quiet danger" onClick={() => setForm('delete')}>
-          <Trash2 size={15} />
-          Delete invoice
-        </Button>
+
+        <RecoveryContextPanel i={i} s={s} closed={closed} mutate={mutate} refresh={refreshAll} />
       </div>
+
       {form === 'edit' && (
-        <InvoiceForm existing={i} onSaved={refresh} onClose={() => setForm('')} />
+        <InvoiceForm existing={i} onSaved={refreshAll} onClose={() => setForm('')} />
       )}
       {form === 'payment' && (
-        <PaymentForm invoice={i} onSaved={refresh} onClose={() => setForm('')} />
+        <PaymentForm invoice={i} onSaved={refreshAll} onClose={() => setForm('')} />
       )}
       {form === 'archive' && (
         <Modal title="Archive invoice?" onClose={() => setForm('')}>
@@ -641,7 +1230,7 @@ export function Detail() {
                 await api('/inbox/' + id, 'DELETE')
                 setForm('')
                 notify('Conversation deleted.')
-                await refresh()
+                await refreshAll()
               }}
             >
               <Trash2 size={15} /> Delete chat
@@ -664,7 +1253,7 @@ export function Detail() {
                 await api('/invoices/' + id + '/documents/' + confirmDoc.id, 'DELETE')
                 setConfirmDoc(null)
                 notify('Document deleted.')
-                await refresh()
+                await refreshAll()
               }}
             >
               <Trash2 size={15} /> Delete document
@@ -675,28 +1264,38 @@ export function Detail() {
     </>
   )
 }
-function Thread({ id, onDeleted }) {
+
+function Thread({ id, s, onDeleted }) {
   const { data: i, error, refresh } = useData('/inbox/' + id, true),
     [confirmClear, setConfirmClear] = useState(false),
     { notify } = useApp()
+
+  useEffect(() => {
+    if (i?.id) {
+      api('/inbox/' + i.id + '/read', 'POST', {}).catch(() => {})
+    }
+  }, [i?.id])
+
   if (!i) return <Load error={error} refresh={refresh} />
+  const closed = i.financial === 'Paid' || !!i.archived
   return (
     <div className="thread">
       <div className="split">
         <div>
           <h2>{i.buyer}</h2>
-          <InvoiceLink id={i.id}>{i.number}</InvoiceLink>
+          <InvoiceLink id={i.id}>{i.number}</InvoiceLink> · <small>{inr(i.outstanding)} due</small>
         </div>
         <div className="buttons">
           <Badge>{i.recovery}</Badge>
+          <Badge>{i.effective_recovery_mode?.effectiveMode === 'automatic' ? 'Auto' : 'Manual'}</Badge>
           <Button kind="quiet danger" onClick={() => setConfirmClear(true)}>
             <Trash2 size={14} /> Delete chat
           </Button>
         </div>
       </div>
-      <Conversation i={i} refresh={refresh} />
+      <Conversation i={i} s={s} closed={closed} refresh={refresh} />
       <details>
-        <summary>Analysis & next actions</summary>
+        <summary>Reviews & recent actions</summary>
         <Reviews i={i} refresh={refresh} />
         <ActivityList rows={i.agent_actions.slice(0, 4)} />
       </details>
@@ -727,6 +1326,7 @@ function Thread({ id, onDeleted }) {
     </div>
   )
 }
+
 export function InboxPage() {
   const { data: rows, error, refresh } = useData('/inbox', true),
     { data: s } = useData('/settings', true),
@@ -736,11 +1336,16 @@ export function InboxPage() {
     { notify } = useApp()
   if (!rows) return <Load error={error} refresh={refresh} />
   const filtered = rows.filter(
-      (i) =>
-        filter === 'All conversations' ||
-        (filter === 'Needs approval' ? i.pending : i.disputed || i.verifying || i.clarify),
-    ),
-    selected = filtered.find((i) => String(i.id) === params.get('invoice')) || filtered[0]
+    (i) =>
+      filter === 'All conversations' ||
+      (filter === 'Unread' && i.unread_count > 0) ||
+      (filter === 'Awaiting approval' && i.pending > 0) ||
+      (filter === 'Automatically handled' && i.auto_handled_count > 0) ||
+      (filter === 'Owner review required' && (i.disputed || i.clarify || i.verifying || i.payment_review)) ||
+      (filter === 'Processing error' && i.processing_error_count > 0),
+  )
+  const selected = filtered.find((i) => String(i.id) === params.get('invoice')) || filtered[0]
+
   return (
     <>
       <PageHead
@@ -748,13 +1353,14 @@ export function InboxPage() {
         title="Inbox"
         action={
           <div className="buttons">
+            <Badge>{s?.recovery_mode === 'automatic' ? 'Automatic mode' : 'Manual approval'}</Badge>
             {rows.length > 0 && (
               <Button kind="quiet danger" onClick={() => setConfirmClearAll(true)}>
-                <Trash2 size={15} />
-                Clear all chats
+                <Trash2 size={15} /> Clear all chats
               </Button>
             )}
             <Button
+              disabled={s?.transport !== 'Gmail'}
               onClick={async () => {
                 const r = await api('/inbox/sync', 'POST', {})
                 await refresh()
@@ -781,7 +1387,14 @@ export function InboxPage() {
           <label className="field">
             <span>Conversations</span>
             <select aria-label="Conversations" value={filter} onChange={(e) => set(e.target.value)}>
-              {['All conversations', 'Needs approval', 'Needs review'].map((x) => (
+              {[
+                'All conversations',
+                'Unread',
+                'Awaiting approval',
+                'Automatically handled',
+                'Owner review required',
+                'Processing error',
+              ].map((x) => (
                 <option key={x}>{x}</option>
               ))}
             </select>
@@ -793,11 +1406,18 @@ export function InboxPage() {
                 className={selected?.id === i.id ? 'selected' : ''}
                 onClick={() => setParams({ invoice: String(i.id) })}
               >
-                <strong>{i.buyer}</strong>
+                <div className="split">
+                  <strong>
+                    {i.buyer}
+                    {i.unread_count > 0 && <span className="unread-dot">{i.unread_count}</span>}
+                  </strong>
+                  <small>{inr(i.outstanding)}</small>
+                </div>
                 <small>
-                  {i.number} · {stamp(i.latest?.created_at || i.created_at)}
+                  {i.number} · {i.recovery} · {i.effective_mode === 'automatic' ? 'Auto' : 'Manual'} ·{' '}
+                  {stamp(i.latest?.created_at || i.created_at)}
                 </small>
-                <span>{i.latest?.body || 'Email awaiting approval'}</span>
+                <span>{i.latest?.normalized_body || i.latest?.body || 'Email awaiting approval'}</span>
               </button>
             ))
           ) : (
@@ -808,7 +1428,7 @@ export function InboxPage() {
           <Thread
             key={selected.id}
             id={selected.id}
-
+            s={s}
             onDeleted={async () => {
               setParams({})
               await refresh()
