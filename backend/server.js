@@ -8,7 +8,7 @@ import { env, query, pool, describeDatabaseError } from './db.js'
 import { auth } from './auth.js'
 import routes from './routes.js'
 import { startJobs } from './jobs.js'
-import { ingestWebhookEvent, verifyAndRecordCallback } from './razorpay.js'
+import { ingestWebhookEvent, verifyAndRecordCallback, getReceiptStatusByToken } from './razorpay.js'
 export function createApp() {
   const app = express()
   app.disable('x-powered-by')
@@ -50,8 +50,18 @@ export function createApp() {
     },
   )
   app.get('/api/payment-status', async (req, res, next) => {
+    res.set('Cache-Control', 'no-store')
     try {
       const result = await verifyAndRecordCallback(req.query)
+      res.json(result)
+    } catch (err) {
+      next(err)
+    }
+  })
+  app.get('/api/payment-status/receipt', async (req, res, next) => {
+    res.set('Cache-Control', 'no-store')
+    try {
+      const result = await getReceiptStatusByToken(req.query?.token || req.query?.receipt || '')
       res.json(result)
     } catch (err) {
       next(err)

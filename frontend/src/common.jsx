@@ -75,7 +75,7 @@ export function useData(path, poll = false) {
     const id = poll
       ? setInterval(() => {
           if (!document.hidden) refresh()
-        }, 20000)
+        }, 15000)
       : null
     return () => {
       nonce.current++

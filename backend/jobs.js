@@ -83,6 +83,7 @@ export function startJobs() {
     const {
       readRazorpayConfig,
       reconcilePendingPayments,
+      processPendingPaymentAi,
       updatePollingWorkerState,
     } = await import('./razorpay.js')
     const rzpCfg = readRazorpayConfig()
@@ -100,6 +101,9 @@ export function startJobs() {
       )
       if (biz) {
         await reconcilePendingPayments(biz.id)
+        if (String(env.GEMINI_API_KEY || '').trim()) {
+          await processPendingPaymentAi(biz.id).catch(() => {})
+        }
       }
       const nextIso = new Date(Date.now() + rzpCfg.reconcileIntervalSeconds * 1000)
         .toISOString()

@@ -156,6 +156,32 @@ async function migrateExistingTables(dbName) {
   if (!existingPsCols.has('polling_status')) {
     await pool.query("ALTER TABLE payment_settings ADD COLUMN polling_status VARCHAR(40) NOT NULL DEFAULT 'Idle' AFTER next_poll_at")
   }
+  const [recCols] = await pool.query(
+    `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'payment_reconciliations'`,
+    [dbName],
+  )
+  const existingRecCols = new Set(recCols.map((c) => c.COLUMN_NAME))
+  if (!existingRecCols.has('ai_status')) {
+    await pool.query("ALTER TABLE payment_reconciliations ADD COLUMN ai_status VARCHAR(24) NOT NULL DEFAULT 'None' AFTER details")
+  }
+  if (!existingRecCols.has('ai_attempts')) {
+    await pool.query('ALTER TABLE payment_reconciliations ADD COLUMN ai_attempts INT UNSIGNED NOT NULL DEFAULT 0 AFTER ai_status')
+  }
+  if (!existingRecCols.has('ack_approval_id')) {
+    await pool.query('ALTER TABLE payment_reconciliations ADD COLUMN ack_approval_id INT UNSIGNED NULL AFTER ai_attempts')
+  }
+  if (!existingRecCols.has('ai_error')) {
+    await pool.query("ALTER TABLE payment_reconciliations ADD COLUMN ai_error VARCHAR(255) NOT NULL DEFAULT '' AFTER ack_approval_id")
+  }
+  const [recIdxs] = await pool.query(
+    `SELECT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'payment_reconciliations' AND INDEX_NAME = 'idx_reconcile_ai'`,
+    [dbName],
+  )
+  if (!recIdxs.length) {
+    await pool.query(
+      'ALTER TABLE payment_reconciliations ADD INDEX idx_reconcile_ai (business_id,event_kind,ai_status,ack_approval_id)',
+    )
+  }
   const [taskCols] = await pool.query(
     `SELECT COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'followup_tasks' AND COLUMN_NAME = 'kind'`,
     [dbName],

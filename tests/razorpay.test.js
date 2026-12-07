@@ -12,6 +12,8 @@ import {
   sanitizeError,
   isWorkspaceAuthorized,
   maskKeyId,
+  issueReceiptToken,
+  verifyReceiptToken,
 } from '../backend/razorpay.js'
 
 test('toPaise and paiseToDecimal handle exact INR paise without float drift', () => {
@@ -104,6 +106,26 @@ test('readRazorpayConfig enforces mode/key consistency and supports webhook-free
     )
     assert.equal(scrubbed.includes('top_secret_value_abc'), false)
     assert.equal(scrubbed.includes('Basic [redacted]'), true)
+
+    const prevSec = env.SESSION_SECRET
+    try {
+      env.SESSION_SECRET = 'test_session_secret_at_least_32_characters_long_xyz'
+      const tok = issueReceiptToken(
+        { b: 1, invId: 12, linkId: 'plink_abc', payId: 'pay_xyz', mode: 'test', exp: Date.now() + 60000 },
+        testCfg,
+      )
+      const parsed = verifyReceiptToken(tok, testCfg)
+      assert.equal(parsed?.invId, 12)
+      assert.equal(parsed?.payId, 'pay_xyz')
+      assert.equal(verifyReceiptToken(tok + 'tamper', testCfg), null)
+      const expired = issueReceiptToken(
+        { b: 1, invId: 12, linkId: 'plink_abc', payId: 'pay_xyz', mode: 'test', exp: Date.now() - 1000 },
+        testCfg,
+      )
+      assert.equal(verifyReceiptToken(expired, testCfg), null)
+    } finally {
+      env.SESSION_SECRET = prevSec
+    }
   } finally {
     Object.assign(env, snapshot)
   }

@@ -365,11 +365,16 @@ CREATE TABLE IF NOT EXISTS payment_reconciliations (
   status VARCHAR(24) NOT NULL DEFAULT 'Reconciled',
   summary VARCHAR(255) NOT NULL,
   details JSON NULL,
+  ai_status VARCHAR(24) NOT NULL DEFAULT 'None',
+  ai_attempts INT UNSIGNED NOT NULL DEFAULT 0,
+  ack_approval_id INT UNSIGNED NULL,
+  ai_error VARCHAR(255) NOT NULL DEFAULT '',
   resolved_at DATETIME NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   UNIQUE KEY uq_reconcile_ext (provider,provider_account_id,provider_mode,event_kind,external_ref),
   INDEX idx_reconcile_inv (business_id,invoice_id,status),
+  INDEX idx_reconcile_ai (business_id,event_kind,ai_status,ack_approval_id),
   FOREIGN KEY (invoice_id,business_id) REFERENCES invoices(id,business_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

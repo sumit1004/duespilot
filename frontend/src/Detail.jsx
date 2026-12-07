@@ -271,19 +271,22 @@ export function Detail() {
   const { id } = useParams(),
     nav = useNavigate(),
     { data: i, error, refresh } = useData('/invoices/' + id, true),
-    { data: s } = useData('/settings'),
+    { data: s, refresh: refreshSettings } = useData('/settings', true),
     { notify } = useApp(),
     [form, setForm] = useState(''),
     [confirmDoc, setConfirmDoc] = useState(null),
     [file, pick] = useState(null)
   if (!i) return <Load error={error} refresh={refresh} />
   const closed = i.financial === 'Paid' || !!i.archived
+  const refreshAll = async () => {
+    await Promise.all([refresh(), refreshSettings()])
+  }
   const mutate = async (path, data = {}) => {
     try {
       const r = await api(path, 'POST', data)
       notify(r.summary || 'Invoice updated.')
     } finally {
-      await refresh()
+      await refreshAll()
     }
   }
   return (
@@ -311,18 +314,33 @@ export function Detail() {
         {i.email}
       </PageHead>
       <div className="metrics">
-        {[
-          ['Invoice total', i.total],
-          ['Opening paid', i.opening_paid],
-          ['Verified payments', i.verified],
-          ['Outstanding', i.outstanding],
-        ].map(([t, v]) => (
+        {(i.is_test
+          ? [
+              ['Invoice total', i.total],
+              ['Opening paid', i.opening_paid],
+              ['Test verified', i.test_recovered],
+              ['Test outstanding', i.outstanding],
+            ]
+          : [
+              ['Invoice total', i.total],
+              ['Opening paid', i.opening_paid],
+              ['Verified payments', i.verified],
+              ['Outstanding', i.outstanding],
+            ]
+        ).map(([t, v]) => (
           <div key={t}>
             <span>{t}</span>
             <strong>{inr(v)}</strong>
           </div>
         ))}
       </div>
+      {i.is_test && (
+        <div className="metrics-sub">
+          <span>
+            <strong>Razorpay Test Mode:</strong> test receipts reduce only test outstanding balance and remain excluded from live recovered revenue.
+          </span>
+        </div>
+      )}
       <section className="card">
         <div className="split">
           <h2>Invoice details</h2>
@@ -362,7 +380,7 @@ export function Detail() {
         closed={closed}
         mutate={mutate}
         notify={notify}
-        refresh={refresh}
+        refresh={refreshAll}
       />
       <section className="assistant-card">
         <div className="agent-icon">
@@ -834,19 +852,25 @@ export function InboxPage() {
 
 function PaymentCollectionCard({ i, paymentSettings, closed, mutate, notify, refresh }) {
   const [busy, setBusy] = useState(false)
+  const [payErr, setPayErr] = useState('')
   const totalNum = Number(i.total || 0)
   const settledNum = Math.max(0, totalNum - Number(i.outstanding || 0))
   const pct = totalNum > 0 ? Math.min(100, Math.round((settledNum / totalNum) * 100)) : 0
   const activeLink = (i.payment_links || []).find((l) =>
     ['created', 'partially_paid'].includes(l.status),
   )
+  const latestRzpPay = (i.payments || []).find((p) => p.payment_source === 'Razorpay')
 
   async function runAction(path, data = {}, msg) {
     setBusy(true)
+    setPayErr('')
     try {
       const r = await api(path, 'POST', data)
       await refresh()
       notify(msg || (r.reused ? 'Active Razorpay payment link loaded.' : 'Payment link ready.'))
+    } catch (e) {
+      setPayErr(e.message || 'Payment action failed.')
+      notify(e.message || 'Payment action failed.')
     } finally {
       setBusy(false)
     }
@@ -896,7 +920,11 @@ function PaymentCollectionCard({ i, paymentSettings, closed, mutate, notify, ref
           </div>
           <div>
             <small>Verification method</small>
-            {paymentSettings.verificationMethod || 'API Polling'}
+            {latestRzpPay?.verification_source || paymentSettings.verificationMethod || 'API Polling'}
+          </div>
+          <div>
+            <small>Latest payment ID</small>
+            {latestRzpPay?.provider_payment_id || 'Awaiting payment'}
           </div>
           <div>
             <small>Webhook status</small>
@@ -912,6 +940,7 @@ function PaymentCollectionCard({ i, paymentSettings, closed, mutate, notify, ref
           </div>
         </div>
       )}
+      <Notice bad>{payErr || paymentSettings?.lastError}</Notice>
 
       {paymentSettings?.authorized &&
         paymentSettings.pollingEnabled &&

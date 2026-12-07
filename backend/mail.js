@@ -115,14 +115,15 @@ async function validateDraft(db, b, d) {
   const i = await invoice(b, d.invoice_id, db, true),
     s = await settings(b, db)
   if (d.kind === 'Acknowledgement') {
+    const hasVerifiedCredit = cents(i.verified || 0) > 0n || cents(i.test_verified || 0) > 0n
     requireThat(
       !i.archived &&
         s.active &&
         !i.disputed &&
-        cents(i.outstanding) === 0n &&
-        cents(d.balance) === 0n,
+        cents(i.outstanding) === cents(d.balance) &&
+        (cents(i.outstanding) === 0n || hasVerifiedCredit),
       409,
-      'Invoice is not settled cleanly or has an open dispute.',
+      'Invoice balance changed or has an open dispute.',
     )
   } else {
     requireThat(

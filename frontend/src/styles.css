@@ -2659,6 +2659,15 @@ dialog.upload-dialog.wide {
   padding: 28px;
 }
 
+.status-head {
+  align-items: center;
+  margin-bottom: 18px;
+}
+
+.status-head .status-brand {
+  margin-bottom: 0;
+}
+
 .status-brand {
   display: flex;
   align-items: center;
@@ -2847,6 +2856,15 @@ dialog.upload-dialog.wide {
 .status-card {
   width: min(560px, 100%);
   padding: 28px;
+}
+
+.status-head {
+  align-items: center;
+  margin-bottom: 18px;
+}
+
+.status-head .status-brand {
+  margin-bottom: 0;
 }
 
 .status-brand {

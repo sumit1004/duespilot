@@ -981,6 +981,14 @@ async function applyVerifiedCapturedPayment({
     const excessPaise = Math.max(0, paidPaise - outstandingPaise)
     const creditDecimal = paiseToDecimal(creditPaise)
 
+    const ps = await ensurePaymentSettingsRow(b, db)
+    const openDispute = await one(
+      "SELECT id FROM payment_reconciliations WHERE business_id=? AND invoice_id=? AND event_kind='Dispute' AND status='NeedsReview' LIMIT 1",
+      [b, invoiceId],
+      db,
+    )
+    const shouldQueueAi = Boolean(ps?.auto_acknowledge_payment) && !openDispute && excessPaise === 0
+
     const recorded = await recordVerifiedProviderPayment(db, b, invoiceId, {
       amount: creditDecimal,
       paid_on: paidOn,
@@ -999,11 +1007,11 @@ async function applyVerifiedCapturedPayment({
       currency: 'INR',
     })
 
-    await query(
+    const recInsert = await query(
       `INSERT INTO payment_reconciliations(
         business_id,invoice_id,payment_id,event_kind,provider,provider_account_id,provider_mode,
-        provider_payment_id,external_ref,amount,excess_amount,status,summary,details,resolved_at
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP())`,
+        provider_payment_id,external_ref,amount,excess_amount,status,summary,details,ai_status,resolved_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP())`,
       [
         b,
         invoiceId,
@@ -1024,7 +1032,10 @@ async function applyVerifiedCapturedPayment({
           orderId: payment.order_id || null,
           mode: cfg.mode,
           isTest: Boolean(cfg.mode === 'test' || inv.is_test),
+          partial: !recorded.full,
+          remainingAfterPayment: recorded.invoice?.outstanding || '0.00',
         }),
+        shouldQueueAi ? 'Pending' : 'Skipped',
       ],
       db,
     )
@@ -1056,13 +1067,16 @@ async function applyVerifiedCapturedPayment({
       fullyPaid: recorded.full,
       partial: !recorded.full,
       paymentId: recorded.paymentId,
+      reconciliationId: recInsert.insertId,
+      providerPaymentId: payId,
       amount: creditDecimal,
+      remainingBalance: recorded.invoice?.outstanding || '0.00',
       method: methodLabel,
       paidOn,
     }
   })
 
-  if (outcome.applied && outcome.fullyPaid) {
+  if (outcome.applied) {
     await triggerAcknowledgementIfEnabled(b, invoiceId, outcome)
   }
   return outcome
@@ -1070,29 +1084,98 @@ async function applyVerifiedCapturedPayment({
 
 async function triggerAcknowledgementIfEnabled(b, invoiceId, paymentOutcome) {
   const settings = await ensurePaymentSettingsRow(b)
-  if (!settings?.auto_acknowledge_payment) return
+  if (!settings?.auto_acknowledge_payment) return false
   const openDispute = await one(
     "SELECT id FROM payment_reconciliations WHERE business_id=? AND invoice_id=? AND event_kind='Dispute' AND status='NeedsReview' LIMIT 1",
     [b, invoiceId],
   )
-  if (openDispute) return
-  if (settlementListener) {
-    try {
-      await settlementListener({
-        businessId: b,
-        invoiceId,
-        ...paymentOutcome,
-      })
-    } catch (err) {
-      await activity(
-        undefined,
-        b,
-        invoiceId,
-        'payment_acknowledgement',
-        `Payment settled (${paymentOutcome.amount} INR); could not auto-prepare acknowledgement: ${sanitizeError(err)}`,
+  if (openDispute) return false
+  if (!settlementListener) return false
+
+  const recId = paymentOutcome.reconciliationId
+  const claim = recId
+    ? await query(
+        "UPDATE payment_reconciliations SET ai_status='Processing',ai_attempts=ai_attempts+1 WHERE id=? AND business_id=? AND invoice_id=? AND ai_status IN ('Pending','Failed') AND ack_approval_id IS NULL",
+        [recId, b, invoiceId],
       )
-    }
+    : await query(
+        "UPDATE payment_reconciliations SET ai_status='Processing',ai_attempts=ai_attempts+1 WHERE business_id=? AND invoice_id=? AND provider_payment_id=? AND event_kind='Payment' AND ai_status IN ('Pending','Failed') AND ack_approval_id IS NULL",
+        [b, invoiceId, paymentOutcome.providerPaymentId || ''],
+      )
+  if (!claim?.affectedRows) return false
+
+  try {
+    await settlementListener({
+      businessId: b,
+      invoiceId,
+      reconciliationId: recId || null,
+      ...paymentOutcome,
+    })
+    return true
+  } catch (err) {
+    const safe = sanitizeError(err)
+    await query(
+      "UPDATE payment_reconciliations SET ai_status='Failed',ai_error=? WHERE id=? AND ack_approval_id IS NULL",
+      [safe.slice(0, 240), recId],
+    ).catch(() => {})
+    await activity(
+      undefined,
+      b,
+      invoiceId,
+      'payment_acknowledgement',
+      `Payment verified (${paymentOutcome.amount} INR); acknowledgement queued for retry: ${safe}`,
+    )
+    return false
   }
+}
+
+export async function processPendingPaymentAi(b) {
+  const cfg = readRazorpayConfig()
+  if (Number(b) !== cfg.workspaceId || !settlementListener) return 0
+  const s = await ensurePaymentSettingsRow(b)
+  if (!s?.auto_acknowledge_payment) return 0
+
+  const rows = await query(
+    `SELECT pr.id reconciliation_id, pr.business_id, pr.invoice_id, pr.payment_id, pr.provider_payment_id, pr.amount, pr.details
+     FROM payment_reconciliations pr
+     JOIN invoice_balances i ON i.id = pr.invoice_id AND i.business_id = pr.business_id
+     WHERE pr.business_id = ?
+       AND pr.event_kind = 'Payment'
+       AND pr.ack_approval_id IS NULL
+       AND pr.ai_attempts < 5
+       AND pr.created_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 7 DAY)
+       AND i.archived = 0
+       AND (
+         pr.ai_status = 'Pending'
+         OR (pr.ai_status = 'Failed' AND pr.updated_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 30 SECOND))
+         OR (pr.ai_status = 'Processing' AND pr.updated_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 2 MINUTE))
+       )
+     ORDER BY pr.id ASC
+     LIMIT 5`,
+    [b],
+  )
+  let dispatched = 0
+  for (const row of rows) {
+    let parsedDetails = {}
+    try {
+      parsedDetails = typeof row.details === 'string' ? JSON.parse(row.details) : row.details || {}
+    } catch {
+      parsedDetails = {}
+    }
+    const ok = await triggerAcknowledgementIfEnabled(b, row.invoice_id, {
+      applied: true,
+      reconciliationId: row.reconciliation_id,
+      paymentId: row.payment_id,
+      providerPaymentId: row.provider_payment_id,
+      amount: String(row.amount || '0.00'),
+      method: parsedDetails.method || 'Razorpay',
+      paidOn: parsedDetails.paidOn || today(),
+      partial: Boolean(parsedDetails.partial),
+      fullyPaid: !parsedDetails.partial,
+    })
+    if (ok) dispatched++
+  }
+  return dispatched
 }
 
 async function syncPaymentRefunds(b, invoiceId, cfg, client, payment, verificationSource) {
@@ -1509,13 +1592,260 @@ export async function ingestWebhookEvent(rawBody, headers = {}) {
   return { accepted: true, duplicate: false, eventId: eventRowId, processed: result.ok }
 }
 
-export async function verifyAndRecordCallback(params = {}) {
+function receiptSigningKey(cfg = readRazorpayConfig()) {
+  const secret = String(env.SESSION_SECRET || cfg.keySecret || '').trim()
+  if (!secret) throw fail(500, 'Receipt verification secret unavailable.')
+  return createHash('sha256').update(`duespilot-receipt:${secret}`).digest()
+}
+
+export function issueReceiptToken(payload, cfg = readRazorpayConfig()) {
+  const body = {
+    b: Number(payload.b),
+    invId: Number(payload.invId),
+    linkId: String(payload.linkId || ''),
+    payId: String(payload.payId || ''),
+    mode: String(payload.mode || cfg.mode),
+    exp: Number(payload.exp || Date.now() + 24 * 60 * 60 * 1000),
+  }
+  const encoded = Buffer.from(JSON.stringify(body), 'utf8').toString('base64url')
+  const sig = createHmac('sha256', receiptSigningKey(cfg)).update(encoded).digest('base64url')
+  return `${encoded}.${sig}`
+}
+
+export function verifyReceiptToken(token, cfg = readRazorpayConfig()) {
+  const raw = String(token || '').trim()
+  const dot = raw.indexOf('.')
+  if (dot <= 0) return null
+  const encoded = raw.slice(0, dot)
+  const sig = raw.slice(dot + 1)
+  if (!encoded || !sig) return null
+  let expectedSig
+  try {
+    expectedSig = createHmac('sha256', receiptSigningKey(cfg)).update(encoded).digest('base64url')
+  } catch {
+    return null
+  }
+  const a = Buffer.from(expectedSig, 'utf8')
+  const b = Buffer.from(sig, 'utf8')
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return null
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'))
+    if (!parsed || !parsed.invId || !parsed.linkId || !parsed.payId || Number(parsed.exp) <= Date.now()) {
+      return null
+    }
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+function buildPublicReceiptPayload(cfg, linkRow, inv, remotePay, verificationMethod, receiptToken) {
+  const isTest = Boolean(cfg.mode === 'test' || inv.is_test || linkRow.is_test)
+  const rawStatus = String(remotePay?.status || '').toLowerCase()
+  const isSettled = Number(inv.outstanding || 0) <= 0
+  const base = {
+    businessName: linkRow.business_name,
+    invoiceNumber: linkRow.invoice_number,
+    invoiceTotal: inv.total,
+    paymentId: remotePay?.id || linkRow.provider_payment_id || '',
+    paymentLinkId: linkRow.provider_payment_link_id,
+    amountPaid: remotePay?.amount != null ? paiseToDecimal(remotePay.amount) : linkRow.amount,
+    remainingBalance: inv.outstanding,
+    currency: 'INR',
+    method: `Razorpay (${String(remotePay?.method || 'online').toUpperCase()})`,
+    paidOn: formatIsoDateInTz(remotePay?.created_at),
+    verificationMethod,
+    isTest,
+    isTranche: Boolean(linkRow.is_tranche),
+    webhookEnabled: cfg.webhookEnabled,
+    pollingEnabled: cfg.pollingEnabled,
+    pollingIntervalSeconds: cfg.reconcileIntervalSeconds,
+    receiptToken,
+  }
+
+  if (rawStatus === 'captured') {
+    return {
+      ...base,
+      verified: true,
+      status: isSettled ? 'paid' : 'partially_paid',
+      message: isTest
+        ? 'Your Razorpay test payment has been successfully verified.'
+        : 'Your Razorpay payment has been successfully verified.',
+    }
+  }
+  if (rawStatus === 'refunded') {
+    return {
+      ...base,
+      verified: true,
+      status: 'refunded',
+      message: 'This Razorpay payment has been refunded.',
+    }
+  }
+  if (rawStatus === 'failed') {
+    return {
+      ...base,
+      verified: false,
+      status: 'failed',
+      failureReason: sanitizeError(
+        {
+          description:
+            remotePay.error_description || remotePay.error_reason || remotePay.error_code || 'Payment failed.',
+        },
+        cfg,
+      ),
+      message: 'Razorpay confirmed this payment attempt did not succeed.',
+    }
+  }
+  return {
+    ...base,
+    verified: false,
+    pending: true,
+    status: 'pending',
+    message: 'We are verifying your payment with Razorpay. Please do not pay again.',
+  }
+}
+
+export async function getReceiptStatusByToken(token) {
   const cfg = readRazorpayConfig()
-  if (!cfg.enabled || !cfg.keySecret || !verifyCallbackSignature(params, cfg.keySecret)) {
+  if (!cfg.enabled || !cfg.keyId || !cfg.keySecret || cfg.modeMismatch) {
     return {
       verified: false,
       status: 'unverified',
-      message: 'Payment callback could not be verified.',
+      webhookEnabled: cfg.webhookEnabled,
+      pollingEnabled: cfg.pollingEnabled,
+      pollingIntervalSeconds: cfg.reconcileIntervalSeconds,
+      message: 'Payment verification service is not enabled right now.',
+    }
+  }
+  const parsed = verifyReceiptToken(token, cfg)
+  if (!parsed || Number(parsed.b) !== cfg.workspaceId || parsed.mode !== cfg.mode) {
+    return {
+      verified: false,
+      status: 'unverified',
+      webhookEnabled: cfg.webhookEnabled,
+      pollingEnabled: cfg.pollingEnabled,
+      pollingIntervalSeconds: cfg.reconcileIntervalSeconds,
+      message: 'Payment receipt link is invalid or expired.',
+    }
+  }
+  const linkRow = await one(
+    'SELECT l.*, b.name business_name, i.number invoice_number FROM payment_links l JOIN businesses b ON b.id=l.business_id JOIN invoices i ON i.id=l.invoice_id WHERE l.business_id=? AND l.invoice_id=? AND l.provider_payment_link_id=?',
+    [cfg.workspaceId, parsed.invId, parsed.linkId],
+  )
+  if (!linkRow) {
+    return {
+      verified: false,
+      status: 'not_found',
+      webhookEnabled: cfg.webhookEnabled,
+      pollingEnabled: cfg.pollingEnabled,
+      pollingIntervalSeconds: cfg.reconcileIntervalSeconds,
+      message: 'Payment reference was not recognized.',
+    }
+  }
+
+  const existingPay = await one(
+    "SELECT id, amount, method, paid_on, verification_source, provider_payment_id FROM payments WHERE business_id=? AND invoice_id=? AND provider_account_id=? AND provider_mode=? AND provider_payment_id=? AND status='Verified'",
+    [cfg.workspaceId, linkRow.invoice_id, cfg.providerAccountId, cfg.mode, parsed.payId],
+  )
+  if (existingPay) {
+    const inv = await loadInvoice(cfg.workspaceId, linkRow.invoice_id)
+    const isSettled = Number(inv.outstanding || 0) <= 0
+    const isTest = Boolean(cfg.mode === 'test' || inv.is_test || linkRow.is_test)
+    return {
+      verified: true,
+      status: isSettled ? 'paid' : 'partially_paid',
+      businessName: linkRow.business_name,
+      invoiceNumber: linkRow.invoice_number,
+      invoiceTotal: inv.total,
+      paymentId: existingPay.provider_payment_id,
+      paymentLinkId: linkRow.provider_payment_link_id,
+      amountPaid: String(existingPay.amount),
+      remainingBalance: inv.outstanding,
+      currency: 'INR',
+      method: existingPay.method,
+      paidOn: String(existingPay.paid_on || today()).slice(0, 10),
+      verificationMethod: existingPay.verification_source || 'Razorpay API Polling',
+      isTest,
+      isTranche: Boolean(linkRow.is_tranche),
+      webhookEnabled: cfg.webhookEnabled,
+      pollingEnabled: cfg.pollingEnabled,
+      pollingIntervalSeconds: cfg.reconcileIntervalSeconds,
+      receiptToken: token,
+      message: isTest
+        ? 'Your Razorpay test payment has been successfully verified.'
+        : 'Your Razorpay payment has been successfully verified.',
+    }
+  }
+
+  let remoteLink, remotePay
+  try {
+    const client = getClient(cfg)
+    remoteLink = await client.paymentLink.fetch(parsed.linkId)
+    remotePay = await client.payments.fetch(parsed.payId)
+  } catch {
+    const inv = await loadInvoice(cfg.workspaceId, linkRow.invoice_id)
+    return buildPublicReceiptPayload(
+      cfg,
+      linkRow,
+      inv,
+      { id: parsed.payId, status: 'authorized', amount: null, method: 'online', created_at: null },
+      'Razorpay API Status Check',
+      token,
+    )
+  }
+  await upsertPaymentLinkRecord(undefined, cfg.workspaceId, linkRow.invoice_id, cfg, remoteLink)
+
+  if (remotePay.status === 'captured') {
+    await applyVerifiedCapturedPayment({
+      b: cfg.workspaceId,
+      invoiceId: linkRow.invoice_id,
+      cfg,
+      payment: remotePay,
+      plinkId: parsed.linkId,
+      verificationSource: 'Razorpay API Poll',
+    })
+  } else if (remotePay.status === 'failed') {
+    await tx((db) =>
+      recordPaymentFailedAttempt(db, cfg.workspaceId, linkRow.invoice_id, {
+        providerAccountId: cfg.providerAccountId,
+        providerMode: cfg.mode,
+        providerPaymentId: remotePay.id,
+        amount: paiseToDecimal(remotePay.amount || 0),
+        reason: remotePay.error_description || remotePay.error_code || 'Payment failed',
+        verificationSource: 'Razorpay API Poll',
+      }),
+    )
+  }
+
+  const inv = await loadInvoice(cfg.workspaceId, linkRow.invoice_id)
+  return buildPublicReceiptPayload(
+    cfg,
+    linkRow,
+    inv,
+    remotePay,
+    remotePay.status === 'captured' ? 'Razorpay API Poll' : 'Razorpay API Status Check',
+    token,
+  )
+}
+
+export async function verifyAndRecordCallback(params = {}) {
+  const scopedToken = String(params.receipt || params.token || '').trim()
+  if (scopedToken && !params.razorpay_signature) {
+    return getReceiptStatusByToken(scopedToken)
+  }
+
+  const cfg = readRazorpayConfig()
+  const baseFlags = {
+    webhookEnabled: cfg.webhookEnabled,
+    pollingEnabled: cfg.pollingEnabled,
+    pollingIntervalSeconds: cfg.reconcileIntervalSeconds,
+  }
+  if (!cfg.enabled || !cfg.keyId || !cfg.keySecret || !verifyCallbackSignature(params, cfg.keySecret)) {
+    return {
+      verified: false,
+      status: 'unverified',
+      ...baseFlags,
+      message: 'Payment callback parameters could not be verified.',
     }
   }
 
@@ -1524,21 +1854,45 @@ export async function verifyAndRecordCallback(params = {}) {
   const paymentId = String(params.razorpay_payment_id || '')
 
   const linkRow = await one(
-    'SELECT l.*, b.name business_name, i.number invoice_number FROM payment_links l JOIN businesses b ON b.id=l.business_id JOIN invoices i ON i.id=l.invoice_id WHERE l.business_id=? AND l.provider_payment_link_id=? AND l.reference_id=?',
-    [cfg.workspaceId, plinkId, refId],
+    'SELECT l.*, b.name business_name, i.number invoice_number FROM payment_links l JOIN businesses b ON b.id=l.business_id JOIN invoices i ON i.id=l.invoice_id WHERE l.business_id=? AND l.provider_payment_link_id=? AND (? = "" OR l.reference_id=?)',
+    [cfg.workspaceId, plinkId, refId, refId],
   )
   if (!linkRow) {
     return {
       verified: false,
       status: 'not_found',
+      ...baseFlags,
       message: 'Payment reference was not recognized.',
     }
   }
 
-  const client = getClient(cfg)
-  const remoteLink = await client.paymentLink.fetch(plinkId)
+  const receiptToken = issueReceiptToken(
+    {
+      b: cfg.workspaceId,
+      invId: linkRow.invoice_id,
+      linkId: plinkId,
+      payId: paymentId,
+      mode: cfg.mode,
+    },
+    cfg,
+  )
+  let remoteLink, remotePay
+  try {
+    const client = getClient(cfg)
+    remoteLink = await client.paymentLink.fetch(plinkId)
+    remotePay = await client.payments.fetch(paymentId)
+  } catch {
+    const inv = await loadInvoice(cfg.workspaceId, linkRow.invoice_id)
+    return buildPublicReceiptPayload(
+      cfg,
+      linkRow,
+      inv,
+      { id: paymentId, status: 'authorized', amount: null, method: 'online', created_at: null },
+      'Razorpay Callback',
+      receiptToken,
+    )
+  }
   await upsertPaymentLinkRecord(undefined, cfg.workspaceId, linkRow.invoice_id, cfg, remoteLink)
-  const remotePay = await client.payments.fetch(paymentId)
 
   if (remotePay.status === 'captured') {
     await applyVerifiedCapturedPayment({
@@ -1549,21 +1903,28 @@ export async function verifyAndRecordCallback(params = {}) {
       plinkId,
       verificationSource: 'Razorpay Callback+API',
     })
+  } else if (remotePay.status === 'failed') {
+    await tx((db) =>
+      recordPaymentFailedAttempt(db, cfg.workspaceId, linkRow.invoice_id, {
+        providerAccountId: cfg.providerAccountId,
+        providerMode: cfg.mode,
+        providerPaymentId: remotePay.id,
+        amount: paiseToDecimal(remotePay.amount || 0),
+        reason: remotePay.error_description || remotePay.error_code || 'Payment failed',
+        verificationSource: 'Razorpay Callback+API',
+      }),
+    )
   }
 
   const inv = await loadInvoice(cfg.workspaceId, linkRow.invoice_id)
-  return {
-    verified: true,
-    status: remotePay.status === 'captured' ? (inv.financial === 'Paid' ? 'paid' : 'partially_paid') : remotePay.status,
-    businessName: linkRow.business_name,
-    invoiceNumber: linkRow.invoice_number,
-    paymentId: remotePay.id,
-    amountPaid: paiseToDecimal(remotePay.amount || 0),
-    remainingBalance: inv.outstanding,
-    currency: 'INR',
-    method: `Razorpay (${String(remotePay.method || 'online').toUpperCase()})`,
-    paidOn: formatIsoDateInTz(remotePay.created_at),
-  }
+  return buildPublicReceiptPayload(
+    cfg,
+    linkRow,
+    inv,
+    remotePay,
+    remotePay.status === 'captured' ? 'Razorpay Callback+API' : 'Razorpay API Status Check',
+    receiptToken,
+  )
 }
 
 export async function reconcilePendingPayments(b) {
@@ -1602,12 +1963,40 @@ export async function reconcilePendingPayments(b) {
         await processWebhookEvent(evt.id)
       }
 
+      const envTestFilter = cfg.mode === 'test' ? '1' : '0'
       const activeLinks = await query(
-        "SELECT l.invoice_id FROM payment_links l JOIN live_invoice_balances v ON v.id=l.invoice_id WHERE l.business_id=? AND l.provider_account_id=? AND l.provider_mode=? AND l.status IN ('created','partially_paid') AND v.archived=0 GROUP BY l.invoice_id ORDER BY MAX(l.id) DESC LIMIT 20",
+        `SELECT l.invoice_id
+         FROM payment_links l
+         JOIN invoice_balances v ON v.id=l.invoice_id AND v.business_id=l.business_id
+         JOIN businesses biz ON biz.id=v.business_id
+         WHERE l.business_id=? AND l.provider_account_id=? AND l.provider_mode=? AND biz.demo=0 AND v.archived=0
+           AND (${cfg.mode === 'test' ? '(v.is_test=1 OR l.is_test=1)' : `v.is_test=${envTestFilter}`})
+           AND (
+             l.status IN ('created','partially_paid')
+             OR (l.status='paid' AND NOT EXISTS (
+               SELECT 1 FROM payments p
+               WHERE p.business_id=l.business_id AND p.invoice_id=l.invoice_id
+                 AND p.provider_payment_link_id=l.provider_payment_link_id AND p.provider_mode=l.provider_mode
+             ))
+           )
+         GROUP BY l.invoice_id
+         ORDER BY MAX(l.id) DESC
+         LIMIT 20`,
         [b, cfg.providerAccountId, cfg.mode],
       )
       const periodicSettledLinks = await query(
-        "SELECT l.invoice_id FROM payment_links l JOIN live_invoice_balances v ON v.id=l.invoice_id WHERE l.business_id=? AND l.provider_account_id=? AND l.provider_mode=? AND l.status='paid' AND l.updated_at>DATE_SUB(UTC_TIMESTAMP(),INTERVAL 30 DAY) AND (l.last_synced_at IS NULL OR l.last_synced_at<DATE_SUB(UTC_TIMESTAMP(),INTERVAL 10 MINUTE)) AND v.archived=0 GROUP BY l.invoice_id ORDER BY MAX(l.id) DESC LIMIT 5",
+        `SELECT l.invoice_id
+         FROM payment_links l
+         JOIN invoice_balances v ON v.id=l.invoice_id AND v.business_id=l.business_id
+         JOIN businesses biz ON biz.id=v.business_id
+         WHERE l.business_id=? AND l.provider_account_id=? AND l.provider_mode=? AND biz.demo=0 AND v.archived=0
+           AND (${cfg.mode === 'test' ? '(v.is_test=1 OR l.is_test=1)' : `v.is_test=${envTestFilter}`})
+           AND l.status='paid'
+           AND l.updated_at>DATE_SUB(UTC_TIMESTAMP(),INTERVAL 30 DAY)
+           AND (l.last_synced_at IS NULL OR l.last_synced_at<DATE_SUB(UTC_TIMESTAMP(),INTERVAL 10 MINUTE))
+         GROUP BY l.invoice_id
+         ORDER BY MAX(l.id) DESC
+         LIMIT 5`,
         [b, cfg.providerAccountId, cfg.mode],
       )
 

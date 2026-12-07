@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { Save, ShieldCheck, RefreshCw, LogOut, CreditCard, Copy, HelpCircle } from 'lucide-react'
 import { PageHead, useData, Load, api, Field, Button, Notice, Badge, useApp, Modal } from './common'
 export function Settings() {
-  const { data: s, error, refresh } = useData('/settings'),
+  const { data: s, error, refresh } = useData('/settings', true),
     { setUser, notify } = useApp(),
     nav = useNavigate(),
     [test, setTest] = useState(null),
@@ -413,7 +413,7 @@ function RazorpaySettingsCard({ p, busy, setBusy, setErr, refresh, notify, onOpe
                 name="autoAcknowledgePayment"
                 defaultChecked={p.autoAcknowledgePayment}
               />
-              Prepare owner-approved acknowledgement email when invoice settles
+              Prepare owner-approved acknowledgement email on verified payment
             </label>
             <button className="btn primary" disabled={busy}>
               <Save size={15} /> Save payment preferences

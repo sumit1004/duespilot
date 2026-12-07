@@ -213,7 +213,7 @@ export async function recordPayment(db, b, id, v) {
     )
   else {
     const s = await settings(b, db)
-    await reminder(db, b, id, shiftDate(today(), s.interval_days))
+    await reminder(db, b, id, shiftDate(today(), Number(s?.interval_days || 7)))
   }
   await activity(
     db,
@@ -272,7 +272,7 @@ async function applyPostPaymentReconciliation(db, b, id, amount, outstanding, re
     )
   } else {
     const s = await settings(b, db)
-    await reminder(db, b, id, shiftDate(today(), s.interval_days))
+    await reminder(db, b, id, shiftDate(today(), Number(s?.interval_days || 7)))
   }
   await activity(
     db,

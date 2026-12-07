@@ -2,10 +2,11 @@ import { chromium } from '@playwright/test'
 import assert from 'node:assert/strict'
 import { mkdir } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHmac } from 'node:crypto'
 import * as XLSX from 'xlsx'
 import { env, query, pool } from '../backend/db.js'
 import { createApp } from '../backend/server.js'
+import { setRazorpayClientFactory } from '../backend/razorpay.js'
 import { samplePDF, sampleRow } from './fixtures.js'
 if (!/_(qa|test)$/.test(process.env.DB_NAME || ''))
   throw Error('Set DB_NAME to a dedicated schema ending in _qa or _test before running this suite.')
@@ -189,6 +190,118 @@ try {
       '/payment/status?razorpay_payment_id=pay_invalid&razorpay_payment_link_id=plink_invalid&razorpay_payment_link_status=paid&razorpay_signature=bad',
   )
   await page.getByRole('heading', { name: 'Payment verification incomplete' }).waitFor()
+  await page.getByText(/Automatic Razorpay API verification is active/).waitFor()
+  assert.equal(await page.getByText('Please sign in.').count(), 0)
+
+  // Public receipt flow without login: pending -> automatic API poll -> verified Test Mode receipt!
+  const prevRzpEnv = {
+    RAZORPAY_ENABLED: env.RAZORPAY_ENABLED,
+    RAZORPAY_MODE: env.RAZORPAY_MODE,
+    RAZORPAY_KEY_ID: env.RAZORPAY_KEY_ID,
+    RAZORPAY_KEY_SECRET: env.RAZORPAY_KEY_SECRET,
+    RAZORPAY_WEBHOOK_ENABLED: env.RAZORPAY_WEBHOOK_ENABLED,
+    RAZORPAY_POLLING_ENABLED: env.RAZORPAY_POLLING_ENABLED,
+    RAZORPAY_WORKSPACE_ID: env.RAZORPAY_WORKSPACE_ID,
+  }
+  const publicUserEmail = randomUUID() + '@example.invalid'
+  let publicPayState = 'authorized'
+  try {
+    const uRes = await query(
+      "INSERT INTO users(name,email,password_hash) VALUES('Receipt QA',?,'$2a$10$12345678901234567890123456789012345678901234567890123')",
+      [publicUserEmail],
+    )
+    const bRes = await query("INSERT INTO businesses(user_id,name,demo) VALUES(?,'Receipt Biz QA',0)", [
+      uRes.insertId,
+    ])
+    const pubB = bRes.insertId
+    await query('INSERT INTO business_settings(business_id) VALUES(?)', [pubB])
+    await query('INSERT INTO payment_settings(business_id) VALUES(?)', [pubB])
+    const buyRes = await query(
+      "INSERT INTO buyers(business_id,name,email) VALUES(?,'Cedar Homeware (Demo)','buyer@example.invalid')",
+      [pubB],
+    )
+    const invRes = await query(
+      "INSERT INTO invoices(business_id,buyer_id,number,issued,due,total,opening_paid,notes,is_test) VALUES(?,?,'DP-BROWSER-2003','2026-11-01','2026-11-30','65000.00','0.00','Browser QA receipt test',1)",
+      [pubB, buyRes.insertId],
+    )
+    const pubInv = invRes.insertId
+
+    env.RAZORPAY_ENABLED = 'true'
+    env.RAZORPAY_MODE = 'test'
+    env.RAZORPAY_KEY_ID = 'rzp_test_browserkey1234'
+    env.RAZORPAY_KEY_SECRET = 'browser_secret_key_xyz'
+    env.RAZORPAY_WEBHOOK_ENABLED = 'false'
+    env.RAZORPAY_POLLING_ENABLED = 'true'
+    env.RAZORPAY_WORKSPACE_ID = String(pubB)
+
+    const plinkId = 'plink_browser_pub_1'
+    const refId = `DP_${pubB}_${pubInv}_brw`
+    const payId = 'pay_browser_pub_1'
+    await query(
+      "INSERT INTO payment_links(business_id,invoice_id,provider,provider_account_id,provider_mode,is_test,provider_payment_link_id,reference_id,short_url,amount,amount_paise,amount_paid_paise,currency,accept_partial,is_tranche,status) VALUES(?,?,'razorpay',?,'test',1,?,?,'https://rzp.io/rzp/browsertest','50000.00',5000000,0,'INR',1,1,'created')",
+      [pubB, pubInv, env.RAZORPAY_KEY_ID, plinkId, refId],
+    )
+
+    setRazorpayClientFactory(() => ({
+      paymentLink: {
+        async fetch() {
+          return {
+            id: plinkId,
+            reference_id: refId,
+            short_url: 'https://rzp.io/rzp/browsertest',
+            amount: 5000000,
+            amount_paid: publicPayState === 'captured' ? 5000000 : 0,
+            currency: 'INR',
+            status: publicPayState === 'captured' ? 'paid' : 'created',
+            payments:
+              publicPayState === 'captured'
+                ? [{ payment_id: payId, status: 'captured', amount: 5000000, method: 'upi' }]
+                : [],
+          }
+        },
+      },
+      payments: {
+        async fetch() {
+          return {
+            id: payId,
+            status: publicPayState,
+            amount: 5000000,
+            currency: 'INR',
+            method: 'upi',
+            order_id: 'order_browser_1',
+            created_at: Math.floor(Date.now() / 1000),
+          }
+        },
+      },
+    }))
+
+    const sig = createHmac('sha256', env.RAZORPAY_KEY_SECRET)
+      .update(`${plinkId}|${refId}|paid|${payId}`)
+      .digest('hex')
+
+    const pubPage = await browser.newPage({ viewport: { width: 1280, height: 800 } })
+    pubPage.on('pageerror', (e) => errors.push(e.message))
+    pubPage.on('console', (m) => {
+      if (m.type() === 'error') errors.push(m.text())
+    })
+    await pubPage.goto(
+      `${origin}/payment/status?razorpay_payment_id=${payId}&razorpay_payment_link_id=${plinkId}&razorpay_payment_link_reference_id=${refId}&razorpay_payment_link_status=paid&razorpay_signature=${sig}`,
+    )
+    await pubPage.getByRole('heading', { name: 'Verification pending' }).waitFor()
+    await pubPage.getByText(/Please do not pay again/).waitFor()
+
+    // Flip remote payment to captured and let the UI auto-poll to verified without reloading
+    publicPayState = 'captured'
+    await pubPage.getByRole('heading', { name: 'Razorpay test payment verified' }).waitFor({ timeout: 10000 })
+    await pubPage.getByText(/Razorpay Test Mode transaction — no real money was debited or collected/).waitFor()
+    await pubPage.getByText(payId).waitFor()
+    await pubPage.getByText('₹15,000').waitFor()
+    await pubPage.close()
+  } finally {
+    setRazorpayClientFactory(null)
+    Object.assign(env, prevRzpEnv)
+    await query('DELETE FROM users WHERE email=?', [publicUserEmail]).catch(() => {})
+  }
 
   assert.deepEqual(errors, [])
   console.log(

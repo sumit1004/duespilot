@@ -11,6 +11,8 @@ import { approve } from '../backend/mail.js'
 import {
   setRazorpayClientFactory,
   reconcilePendingPayments,
+  registerSettlementListener,
+  processPendingPaymentAi,
 } from '../backend/razorpay.js'
 import { today, shiftDate } from '../backend/domain.js'
 
@@ -905,6 +907,198 @@ test('Razorpay end-to-end payment links, webhooks, refunds, disputes, mail, and 
       }))
       assert.equal(capApproved.state, 'Accepted')
       state.maxLinkAmountPaise = 0
+
+      // Test public unauthenticated receipt callback: pending (authorized) -> scoped poll -> captured partial -> final full settlement + non-duplicate acknowledgements
+      env.SESSION_SECRET = 'integration_test_session_secret_32_plus_chars'
+      state.maxLinkAmountPaise = 5000000
+      const invSeqRes = await call(cAuth, 'post', '/invoices', {
+        ...sampleRow(6),
+        buyer: 'Cedar Homeware (Demo)',
+        number: 'RZP-SEQ-650',
+        total: '65000.00',
+        opening_paid: '0.00',
+        issued: shiftDate(today(), -14),
+        due: shiftDate(today(), -4),
+        is_test: true,
+      })
+      const invSeqId = invSeqRes.body.id
+      const seqLinkRes = await call(cAuth, 'post', `/invoices/${invSeqId}/payment-link`, {})
+      assert.ok([200, 201].includes(seqLinkRes.status))
+      const seqLink = seqLinkRes.body.link
+      assert.equal(seqLink.amount, '50000.00')
+      assert.equal(seqLink.is_tranche, 1)
+
+      const payPartialId = 'pay_qa_seq_partial_1'
+      const tSec = Math.floor(Date.now() / 1000)
+      state.payments.set(payPartialId, {
+        id: payPartialId,
+        status: 'authorized',
+        amount: 5000000,
+        currency: 'INR',
+        method: 'upi',
+        order_id: 'order_qa_seq_1',
+        created_at: tSec,
+        notes: { workspace_id: String(bAuth), invoice_id: String(invSeqId) },
+      })
+
+      const signCb = (fields) =>
+        createHmac('sha256', env.RAZORPAY_KEY_SECRET)
+          .update(
+            `${fields.razorpay_payment_link_id}|${fields.razorpay_payment_link_reference_id}|${fields.razorpay_payment_link_status}|${fields.razorpay_payment_id}`,
+          )
+          .digest('hex')
+
+      const pendingCbParams = {
+        razorpay_payment_link_id: seqLink.provider_payment_link_id,
+        razorpay_payment_link_reference_id: seqLink.reference_id,
+        razorpay_payment_link_status: 'paid',
+        razorpay_payment_id: payPartialId,
+      }
+      pendingCbParams.razorpay_signature = signCb(pendingCbParams)
+
+      // No cookies/auth header at all — must succeed without "Please sign in."
+      const publicPendingRes = await request(app).get('/api/payment-status').query(pendingCbParams)
+      assert.equal(publicPendingRes.status, 200)
+      assert.equal(publicPendingRes.body.status, 'pending')
+      assert.equal(publicPendingRes.body.verified, false)
+      assert.equal(publicPendingRes.body.webhookEnabled, false)
+      assert.equal(publicPendingRes.body.pollingEnabled, true)
+      assert.ok(publicPendingRes.body.receiptToken)
+
+      // Tampered scoped token is rejected cleanly without auth error or invoice leak
+      const badTokenRes = await request(app)
+        .get('/api/payment-status/receipt')
+        .query({ token: publicPendingRes.body.receiptToken + 'x' })
+      assert.equal(badTokenRes.status, 200)
+      assert.equal(badTokenRes.body.status, 'unverified')
+
+      // Transition payment to captured & run listener-backed receipt polling + duplicate poll concurrently
+      state.payments.get(payPartialId).status = 'captured'
+      const remoteSeqLink = state.links.get(seqLink.provider_payment_link_id)
+      remoteSeqLink.status = 'paid'
+      remoteSeqLink.amount_paid = 5000000
+      remoteSeqLink.payments = [
+        { payment_id: payPartialId, status: 'captured', amount: 5000000, method: 'upi', created_at: tSec },
+      ]
+
+      let ackRuns = 0
+      registerSettlementListener(async ({ businessId, invoiceId, reconciliationId, amount, remainingBalance }) => {
+        ackRuns++
+        await tx((db) =>
+          executeTool(
+            db,
+            businessId,
+            invoiceId,
+            null,
+            'prepare_payment_acknowledgement',
+            {
+              subject: `Acknowledgement: ${amount} received (${remainingBalance} remaining)`,
+              body: `Thank you for your verified Test Mode payment of INR ${amount}. Remaining balance is INR ${remainingBalance}.`,
+              reason: 'Automated post-payment verification test.',
+            },
+            'PaymentReceived',
+            { paymentContext: { reconciliationId, amount, remainingBalance } },
+          ),
+        )
+      })
+
+      try {
+        const publicCapturedRes = await request(app)
+          .get('/api/payment-status/receipt')
+          .query({ token: publicPendingRes.body.receiptToken })
+        assert.equal(publicCapturedRes.status, 200)
+        assert.equal(publicCapturedRes.body.verified, true)
+        assert.equal(publicCapturedRes.body.status, 'partially_paid')
+        assert.equal(publicCapturedRes.body.amountPaid, '50000.00')
+        assert.equal(publicCapturedRes.body.remainingBalance, '15000.00')
+        assert.equal(publicCapturedRes.body.isTest, true)
+
+        // Repeated polling / callback replay / processPendingPaymentAi produces zero duplicate drafts
+        await reconcilePendingPayments(bAuth)
+        await processPendingPaymentAi(bAuth)
+        await request(app).get('/api/payment-status').query(pendingCbParams)
+        assert.equal(ackRuns, 1)
+
+        const partialAckDraft = await one(
+          "SELECT * FROM approvals WHERE business_id=? AND invoice_id=? AND kind='Acknowledgement' ORDER BY id DESC LIMIT 1",
+          [bAuth, invSeqId],
+        )
+        assert.equal(partialAckDraft.state, 'Pending')
+        assert.equal(partialAckDraft.balance, '15000.00')
+        assert.match(partialAckDraft.body, /15000\.00/)
+
+        // Approve and send partial acknowledgement (verifies mail.js allows partial ACK cleanly)
+        const approvedPartialAck = await approve(bAuth, partialAckDraft.id, partialAckDraft.version, () => ({
+          async sendMail(msg) {
+            return { accepted: [msg.to], response: '250 2.0.0 OK' }
+          },
+        }))
+        assert.equal(approvedPartialAck.state, 'Accepted')
+
+        // Now generate final INR 15,000 link, settle completely, and verify second final acknowledgement draft succeeds!
+        const finalLinkRes = await call(cAuth, 'post', `/invoices/${invSeqId}/payment-link`, {})
+        assert.ok([200, 201].includes(finalLinkRes.status))
+        const finalLink = finalLinkRes.body.link
+        assert.equal(finalLink.amount, '15000.00')
+
+        const payFinalId = 'pay_qa_seq_final_2'
+        state.payments.set(payFinalId, {
+          id: payFinalId,
+          status: 'captured',
+          amount: 1500000,
+          currency: 'INR',
+          method: 'upi',
+          order_id: 'order_qa_seq_2',
+          created_at: tSec + 30,
+          notes: { workspace_id: String(bAuth), invoice_id: String(invSeqId) },
+        })
+        const remoteFinal = state.links.get(finalLink.provider_payment_link_id)
+        remoteFinal.status = 'paid'
+        remoteFinal.amount_paid = 1500000
+        remoteFinal.payments = [
+          { payment_id: payFinalId, status: 'captured', amount: 1500000, method: 'upi', created_at: tSec + 30 },
+        ]
+        await reconcilePendingPayments(bAuth)
+        assert.equal(ackRuns, 2)
+
+        const settledInv = (await call(cAuth, 'get', `/invoices/${invSeqId}`)).body
+        assert.equal(settledInv.financial, 'Paid')
+        assert.equal(settledInv.test_settled, true)
+        assert.equal(settledInv.outstanding, '0.00')
+        const finalAckDraft = await one(
+          "SELECT * FROM approvals WHERE business_id=? AND invoice_id=? AND kind='Acknowledgement' ORDER BY id DESC LIMIT 1",
+          [bAuth, invSeqId],
+        )
+        assert.equal(finalAckDraft.balance, '0.00')
+        assert.notEqual(finalAckDraft.id, partialAckDraft.id)
+
+        // Provider-confirmed failed attempt never marks invoice paid and returns status=failed publicly
+        const payFailId = 'pay_qa_failed_attempt_1'
+        state.payments.set(payFailId, {
+          id: payFailId,
+          status: 'failed',
+          amount: 1500000,
+          currency: 'INR',
+          method: 'upi',
+          error_description: 'UPI collect request declined by bank.',
+          created_at: tSec + 40,
+        })
+        const failCb = {
+          razorpay_payment_link_id: finalLink.provider_payment_link_id,
+          razorpay_payment_link_reference_id: finalLink.reference_id,
+          razorpay_payment_link_status: 'created',
+          razorpay_payment_id: payFailId,
+        }
+        failCb.razorpay_signature = signCb(failCb)
+        const failRes = await request(app).get('/api/payment-status').query(failCb)
+        assert.equal(failRes.status, 200)
+        assert.equal(failRes.body.status, 'failed')
+        assert.equal(failRes.body.verified, false)
+        assert.match(failRes.body.failureReason, /declined by bank/i)
+      } finally {
+        state.maxLinkAmountPaise = 0
+        registerSettlementListener(null)
+      }
     })
   } finally {
     setRazorpayClientFactory(null)
