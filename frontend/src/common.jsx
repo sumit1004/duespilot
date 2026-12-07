@@ -147,7 +147,7 @@ export function Button({ children, onClick, kind = '', ...props }) {
     </button>
   )
 }
-export function Modal({ title, onClose, children }) {
+export function Modal({ title, onClose, className = '', children }) {
   const ref = useRef(null),
     close = useRef(onClose)
   close.current = onClose
@@ -165,6 +165,7 @@ export function Modal({ title, onClose, children }) {
   return (
     <dialog
       ref={ref}
+      className={className}
       aria-label={title}
       onCancel={(e) => {
         e.preventDefault()

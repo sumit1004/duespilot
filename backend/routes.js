@@ -1,6 +1,6 @@
 import { Router } from 'express'
 import multer from 'multer'
-import { parse } from 'csv-parse/sync'
+import { extname } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { env, tx, query, one, requireThat, activity, fail } from './db.js'
@@ -17,14 +17,35 @@ import {
   reminder,
 } from './ledger.js'
 import { extractPDF, upload, report } from './files.js'
+import {
+  MAX_BATCH_BYTES,
+  MAX_FILES_PER_BATCH,
+  MAX_FILE_BYTES,
+  MAX_RECORDS_PER_BATCH,
+  detectFileFormat,
+  evaluateBatchRecords,
+  extractCsvRecords,
+  extractExcelRecords,
+  extractPdfRecords,
+  sanitizeFilename,
+  summarizeBatch,
+  validateSingleRecord,
+} from './ingest.js'
 import { runAgent } from './agent.js'
 import { approve, persistIncoming, syncInbox, testMailbox } from './mail.js'
 import { mode } from './transport.js'
 import { seedDemo } from './demo.js'
 const file = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 16 },
+  limits: { fileSize: MAX_FILE_BYTES, files: 1, fields: 16 },
 }).single('file')
+const batchFiles = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_FILE_BYTES, files: MAX_FILES_PER_BATCH, fields: 8 },
+}).fields([
+  { name: 'files', maxCount: MAX_FILES_PER_BATCH },
+  { name: 'file', maxCount: MAX_FILES_PER_BATCH },
+])
 const api = Router()
 const payment = z.object({
   amount: money,
@@ -169,33 +190,598 @@ api.post('/invoices/extract', file, async (req, res) => {
   )
   res.json({ ...result, document_id: doc.insertId })
 })
+async function processSingleUploadedFile(businessId, fileObj, batchId) {
+  const fileId = fileObj.id || randomUUID()
+  const safeName = sanitizeFilename(fileObj.originalname || fileObj.name)
+  const fallbackExt = extname(safeName).replace(/^\./, '').toUpperCase() || 'FILE'
+
+  let format = fallbackExt
+  try {
+    format = detectFileFormat(fileObj.buffer, safeName)
+  } catch (e) {
+    return {
+      file: {
+        id: fileId,
+        name: safeName,
+        format: ['PDF', 'CSV', 'XLSX', 'XLS'].includes(fallbackExt) ? fallbackExt : 'UNKNOWN',
+        size_bytes: fileObj.size ?? fileObj.buffer?.length ?? 0,
+        status: 'Failed',
+        extracted_count: 0,
+        warnings: [],
+        skipped_sheets: [],
+        error: e.message,
+        retryable: false,
+      },
+      records: [],
+    }
+  }
+
+  let docId = fileObj.document_id || null
+  try {
+    let extracted
+    if (format === 'PDF') {
+      if (!docId) {
+        const doc = await query(
+          "INSERT INTO documents(business_id,name,kind,mime,bytes) VALUES(?,?,'Original','application/pdf',?)",
+          [businessId, safeName, fileObj.buffer],
+        )
+        docId = doc.insertId
+      }
+      extracted = await extractPdfRecords(fileObj.buffer, safeName, fileId, docId)
+    } else if (format === 'CSV') {
+      extracted = await extractCsvRecords(fileObj.buffer, safeName, fileId)
+    } else {
+      extracted = await extractExcelRecords(fileObj.buffer, safeName, fileId, format)
+    }
+
+    if (docId) {
+      await query(
+        'INSERT INTO upload_batch_files(id,batch_id,business_id,name,format,size_bytes,status,document_id,raw_bytes,error) VALUES(?,?,?,?,?,?,?,?,NULL,NULL) ON DUPLICATE KEY UPDATE status=VALUES(status),raw_bytes=NULL,error=NULL',
+        [
+          fileId,
+          batchId,
+          businessId,
+          safeName,
+          format,
+          fileObj.size ?? fileObj.buffer.length,
+          'Extracted',
+          docId,
+        ],
+      )
+    }
+
+    return {
+      file: {
+        id: fileId,
+        name: safeName,
+        format,
+        size_bytes: fileObj.size ?? fileObj.buffer.length,
+        status: 'Extracted',
+        extracted_count: extracted.records.length,
+        warnings: extracted.warnings || [],
+        skipped_sheets: extracted.skippedSheets || [],
+        mapping: extracted.mapping || null,
+        document_id: docId,
+        error: '',
+        retryable: false,
+      },
+      records: extracted.records,
+    }
+  } catch (e) {
+    const retryable = Boolean(e?.retryable)
+    if (retryable || docId) {
+      await query(
+        'INSERT INTO upload_batch_files(id,batch_id,business_id,name,format,size_bytes,status,document_id,raw_bytes,error) VALUES(?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE status=VALUES(status),raw_bytes=VALUES(raw_bytes),error=VALUES(error)',
+        [
+          fileId,
+          batchId,
+          businessId,
+          safeName,
+          format,
+          fileObj.size ?? fileObj.buffer.length,
+          'Failed',
+          docId,
+          retryable ? fileObj.buffer : null,
+          String(e.message || 'Extraction failed.').slice(0, 500),
+        ],
+      )
+    }
+    return {
+      file: {
+        id: fileId,
+        name: safeName,
+        format,
+        size_bytes: fileObj.size ?? fileObj.buffer.length,
+        status: 'Failed',
+        extracted_count: 0,
+        warnings: [],
+        skipped_sheets: [],
+        document_id: docId,
+        error: e.message || 'Could not process this file.',
+        retryable,
+      },
+      records: [],
+    }
+  }
+}
+
+async function runWithConcurrency(items, limit, worker) {
+  const results = new Array(items.length)
+  let next = 0
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (next < items.length) {
+        const idx = next++
+        results[idx] = await worker(items[idx], idx)
+      }
+    }),
+  )
+  return results
+}
+
+function finalizeBatchView(batchId, files, rawRecords, workspaceInvoices, importedRecordIds = []) {
+  const importedSet = new Set(importedRecordIds)
+  const records = evaluateBatchRecords(rawRecords, workspaceInvoices).map((r) => ({
+    ...r,
+    imported: importedSet.has(r.record_id),
+  }))
+
+  const finalizedFiles = files.map((f) => {
+    if (f.status === 'Failed') return f
+    const fileRecords = records.filter((r) => r.file_id === f.id)
+    const needsReview = fileRecords.some((r) => r.status !== 'Ready')
+    return {
+      ...f,
+      extracted_count: fileRecords.length,
+      status: needsReview ? 'Needs review' : 'Extracted',
+    }
+  })
+
+  const summary = summarizeBatch(finalizedFiles, records)
+  return {
+    batch_id: batchId,
+    files: finalizedFiles,
+    records,
+    summary,
+    existing_numbers: workspaceInvoices.map((i) => String(i.number || '').toLowerCase()),
+    can_import: records.some((r) => r.status === 'Ready' && !r.imported),
+  }
+}
+
+api.post('/invoices/upload/preview', batchFiles, async (req, res) => {
+  await query('DELETE FROM upload_batches WHERE expires_at < UTC_TIMESTAMP()')
+  const incoming = [...(req.files?.files || []), ...(req.files?.file || [])]
+  requireThat(incoming.length > 0, 400, 'Select at least one invoice file to upload.')
+
+  const batchIdInput = typeof req.body?.batch_id === 'string' ? req.body.batch_id.trim() : ''
+  let batchId = randomUUID()
+  let existingFiles = []
+  let existingRecords = []
+  let importedRecordIds = []
+  let confirmKeys = []
+
+  if (batchIdInput) {
+    const existingBatch = await one(
+      'SELECT * FROM upload_batches WHERE id=? AND business_id=? AND expires_at > UTC_TIMESTAMP()',
+      [batchIdInput, req.b],
+    )
+    requireThat(existingBatch, 404, 'Upload batch not found or expired.')
+    batchId = existingBatch.id
+    const parsed = JSON.parse(existingBatch.payload)
+    existingFiles = parsed.files || []
+    existingRecords = parsed.records || []
+    importedRecordIds = parsed.importedRecordIds || []
+    confirmKeys = parsed.confirmKeys || []
+  } else {
+    await query(
+      "INSERT INTO upload_batches(id,business_id,payload,expires_at) VALUES(?,?,?,DATE_ADD(UTC_TIMESTAMP(),INTERVAL 2 HOUR))",
+      [batchId, req.b, JSON.stringify({ files: [], records: [], importedRecordIds: [], confirmKeys: [] })],
+    )
+  }
+
+  requireThat(
+    existingFiles.length + incoming.length <= MAX_FILES_PER_BATCH,
+    413,
+    `Select at most ${MAX_FILES_PER_BATCH} files per batch.`,
+  )
+  const totalBytes =
+    existingFiles.reduce((sum, f) => sum + (f.size_bytes || 0), 0) +
+    incoming.reduce((sum, f) => sum + (f.size || f.buffer?.length || 0), 0)
+  requireThat(totalBytes <= MAX_BATCH_BYTES, 413, 'Total batch size exceeds the 50 MB limit.')
+
+  const processed = await runWithConcurrency(incoming, 2, (fileObj) =>
+    processSingleUploadedFile(req.b, fileObj, batchId),
+  )
+
+  const combinedFiles = [...existingFiles, ...processed.map((p) => p.file)]
+  const combinedRawRecords = [...existingRecords, ...processed.flatMap((p) => p.records)]
+  requireThat(
+    combinedRawRecords.length <= MAX_RECORDS_PER_BATCH,
+    422,
+    `Extracted batch exceeds the limit of ${MAX_RECORDS_PER_BATCH} invoice records.`,
+  )
+
+  const workspaceInvoices = await query(
+    'SELECT id,number,buyer,email,total FROM invoice_balances WHERE business_id=?',
+    [req.b],
+  )
+  const view = finalizeBatchView(
+    batchId,
+    combinedFiles,
+    combinedRawRecords,
+    workspaceInvoices,
+    importedRecordIds,
+  )
+
+  await query(
+    'UPDATE upload_batches SET payload=?,expires_at=DATE_ADD(UTC_TIMESTAMP(),INTERVAL 2 HOUR) WHERE id=? AND business_id=?',
+    [
+      JSON.stringify({
+        files: view.files,
+        records: view.records,
+        importedRecordIds,
+        confirmKeys,
+      }),
+      batchId,
+      req.b,
+    ],
+  )
+
+  res.json(view)
+})
+
+api.get('/invoices/upload/batches/:batchId', async (req, res) => {
+  const batch = await one(
+    'SELECT * FROM upload_batches WHERE id=? AND business_id=? AND expires_at > UTC_TIMESTAMP()',
+    [req.params.batchId, req.b],
+  )
+  requireThat(batch, 404, 'Upload batch not found.')
+  const parsed = JSON.parse(batch.payload)
+  const workspaceInvoices = await query(
+    'SELECT id,number,buyer,email,total FROM invoice_balances WHERE business_id=?',
+    [req.b],
+  )
+  res.json(
+    finalizeBatchView(
+      batch.id,
+      parsed.files || [],
+      parsed.records || [],
+      workspaceInvoices,
+      parsed.importedRecordIds || [],
+    ),
+  )
+})
+
+api.post('/invoices/upload/batches/:batchId/files/:fileId/retry', async (req, res) => {
+  const batch = await one(
+    'SELECT * FROM upload_batches WHERE id=? AND business_id=? AND expires_at > UTC_TIMESTAMP()',
+    [req.params.batchId, req.b],
+  )
+  requireThat(batch, 404, 'Upload batch not found.')
+  const storedFile = await one(
+    'SELECT * FROM upload_batch_files WHERE id=? AND batch_id=? AND business_id=?',
+    [req.params.fileId, batch.id, req.b],
+  )
+  requireThat(storedFile && storedFile.raw_bytes, 409, 'This file cannot be retried.')
+
+  const parsed = JSON.parse(batch.payload)
+  const retried = await processSingleUploadedFile(
+    req.b,
+    {
+      id: storedFile.id,
+      originalname: storedFile.name,
+      size: storedFile.size_bytes,
+      buffer: storedFile.raw_bytes,
+      document_id: storedFile.document_id,
+    },
+    batch.id,
+  )
+
+  const nextFiles = (parsed.files || []).map((f) => (f.id === storedFile.id ? retried.file : f))
+  const nextRecords = [
+    ...(parsed.records || []).filter((r) => r.file_id !== storedFile.id),
+    ...retried.records,
+  ]
+  const workspaceInvoices = await query(
+    'SELECT id,number,buyer,email,total FROM invoice_balances WHERE business_id=?',
+    [req.b],
+  )
+  const view = finalizeBatchView(
+    batch.id,
+    nextFiles,
+    nextRecords,
+    workspaceInvoices,
+    parsed.importedRecordIds || [],
+  )
+  await query('UPDATE upload_batches SET payload=? WHERE id=? AND business_id=?', [
+    JSON.stringify({
+      files: view.files,
+      records: view.records,
+      importedRecordIds: parsed.importedRecordIds || [],
+      confirmKeys: parsed.confirmKeys || [],
+    }),
+    batch.id,
+    req.b,
+  ])
+  res.json(view)
+})
+
+api.delete('/invoices/upload/batches/:batchId/files/:fileId', async (req, res) => {
+  const batch = await one(
+    'SELECT * FROM upload_batches WHERE id=? AND business_id=? AND expires_at > UTC_TIMESTAMP()',
+    [req.params.batchId, req.b],
+  )
+  requireThat(batch, 404, 'Upload batch not found.')
+  const parsed = JSON.parse(batch.payload)
+  const targetFile = (parsed.files || []).find((f) => f.id === req.params.fileId)
+  requireThat(targetFile, 404, 'File not found in batch.')
+
+  await query('DELETE FROM upload_batch_files WHERE id=? AND batch_id=? AND business_id=?', [
+    targetFile.id,
+    batch.id,
+    req.b,
+  ])
+  if (targetFile.document_id) {
+    await query('DELETE FROM documents WHERE id=? AND business_id=? AND invoice_id IS NULL', [
+      targetFile.document_id,
+      req.b,
+    ])
+  }
+
+  const nextFiles = (parsed.files || []).filter((f) => f.id !== targetFile.id)
+  const nextRecords = (parsed.records || []).filter((r) => r.file_id !== targetFile.id)
+  const workspaceInvoices = await query(
+    'SELECT id,number,buyer,email,total FROM invoice_balances WHERE business_id=?',
+    [req.b],
+  )
+  const view = finalizeBatchView(
+    batch.id,
+    nextFiles,
+    nextRecords,
+    workspaceInvoices,
+    parsed.importedRecordIds || [],
+  )
+  await query('UPDATE upload_batches SET payload=? WHERE id=? AND business_id=?', [
+    JSON.stringify({
+      files: view.files,
+      records: view.records,
+      importedRecordIds: parsed.importedRecordIds || [],
+      confirmKeys: parsed.confirmKeys || [],
+    }),
+    batch.id,
+    req.b,
+  ])
+  res.json(view)
+})
+
+api.post('/invoices/upload/confirm', async (req, res) => {
+  const confirmSchema = z.object({
+    batch_id: z.uuid(),
+    request_key: z.string().trim().min(1).max(80).optional(),
+    confirmed: z.literal(true),
+    rows: z
+      .array(
+        z.object({
+          record_id: z.string().trim().min(1).max(80),
+          number: z.string(),
+          buyer: z.string(),
+          email: z.string(),
+          issued: z.string(),
+          due: z.string(),
+          total: z.union([z.string(), z.number()]),
+          opening_paid: z.union([z.string(), z.number()]),
+          currency: z.string().optional(),
+          notes: z.string().optional(),
+          confirmed: z.literal(true),
+        }),
+      )
+      .min(1)
+      .max(MAX_RECORDS_PER_BATCH),
+  })
+  const v = confirmSchema.parse(req.body)
+
+  const outcome = await tx(async (db) => {
+    const batch = await one(
+      'SELECT * FROM upload_batches WHERE id=? AND business_id=? AND expires_at > UTC_TIMESTAMP() FOR UPDATE',
+      [v.batch_id, req.b],
+      db,
+    )
+    requireThat(batch, 404, 'Upload batch not found or expired.')
+    const parsed = JSON.parse(batch.payload)
+    const batchRecords = parsed.records || []
+    const batchRecordMap = new Map(batchRecords.map((r) => [r.record_id, r]))
+    const importedRecordIds = new Set(parsed.importedRecordIds || [])
+    const confirmKeys = parsed.confirmKeys || []
+
+    if (v.request_key) {
+      const prior = confirmKeys.find((k) => k.key === v.request_key)
+      if (prior) {
+        return {
+          ...prior.result,
+          imported_count: 0,
+          imported_ids: [],
+          skipped_duplicates:
+            (prior.result.imported_count || 0) + (prior.result.skipped_duplicates || 0),
+          already_imported: true,
+        }
+      }
+    }
+
+    const existingRows = await query(
+      'SELECT LOWER(number) AS num FROM invoices WHERE business_id=? FOR UPDATE',
+      [req.b],
+      db,
+    )
+    const workspaceNumbers = new Set(existingRows.map((r) => r.num))
+    const seenSubmitted = new Set()
+
+    const toImport = []
+    const skipped = []
+    const invalid = []
+
+    for (const row of v.rows) {
+      const sourceRec = batchRecordMap.get(row.record_id)
+      requireThat(sourceRec, 404, 'One or more invoice records do not belong to this upload batch.')
+      if (importedRecordIds.has(row.record_id)) {
+        skipped.push({ record_id: row.record_id, number: row.number, reason: 'Already imported from this batch.' })
+        continue
+      }
+
+      const checked = validateSingleRecord({
+        ...row,
+        opening_paid_confirmed: true,
+      })
+      const errs = Object.values(checked.errors)
+      if (errs.length) {
+        invalid.push({
+          record_id: row.record_id,
+          number: checked.number,
+          error: errs[0],
+        })
+        continue
+      }
+
+      const key = checked.number.trim().toLowerCase()
+      if (workspaceNumbers.has(key)) {
+        skipped.push({
+          record_id: row.record_id,
+          number: checked.number,
+          reason: 'Duplicate invoice: an invoice with this number already exists in your workspace.',
+        })
+        continue
+      }
+      if (seenSubmitted.has(key)) {
+        skipped.push({
+          record_id: row.record_id,
+          number: checked.number,
+          reason: 'Duplicate invoice number within selected records.',
+        })
+        continue
+      }
+      seenSubmitted.add(key)
+      toImport.push({ row: checked, sourceRec })
+    }
+
+    if (invalid.length) {
+      throw fail(
+        422,
+        `Cannot import ${invalid.length} invalid record(s): ${invalid[0].error}`,
+      )
+    }
+
+    const importedIds = []
+    const claimedDocIds = new Set()
+    for (const { row, sourceRec } of toImport) {
+      let docIdToAttach = sourceRec.document_id || undefined
+      if (docIdToAttach) {
+        const docRow = await one(
+          'SELECT id, invoice_id, name, mime, bytes FROM documents WHERE id=? AND business_id=?',
+          [docIdToAttach, req.b],
+          db,
+        )
+        if (!docRow) {
+          docIdToAttach = undefined
+        } else if (docRow.invoice_id !== null || claimedDocIds.has(docIdToAttach)) {
+          const clone = await query(
+            "INSERT INTO documents(business_id,name,kind,mime,bytes) VALUES(?,?,'Original',?,?)",
+            [req.b, docRow.name, docRow.mime, docRow.bytes],
+            db,
+          )
+          docIdToAttach = clone.insertId
+        }
+        if (docIdToAttach) claimedDocIds.add(docIdToAttach)
+      }
+
+      const createdId = await createInvoice(db, req.b, {
+        number: row.number,
+        buyer: row.buyer,
+        email: row.email,
+        issued: row.issued,
+        due: row.due,
+        total: row.total,
+        opening_paid: row.opening_paid,
+        notes: row.notes,
+        currency: 'INR',
+        confirmed: true,
+        ...(docIdToAttach ? { document_id: docIdToAttach } : {}),
+      })
+      importedIds.push(createdId)
+      importedRecordIds.add(row.record_id)
+      workspaceNumbers.add(row.number.trim().toLowerCase())
+    }
+
+    const nextImportedIds = [...importedRecordIds]
+    const remainingAttention = batchRecords.filter((r) => !importedRecordIds.has(r.record_id)).length
+    const allAlreadyImported = importedIds.length === 0 && skipped.length === v.rows.length
+    const result = {
+      imported_count: importedIds.length,
+      imported_ids: importedIds,
+      skipped_duplicates: skipped.length,
+      skipped,
+      invalid_count: 0,
+      remaining_attention_count: remainingAttention,
+      already_imported: allAlreadyImported,
+    }
+    if (v.request_key) {
+      confirmKeys.push({ key: v.request_key, result })
+    }
+
+    await query(
+      "UPDATE upload_batches SET state=?,payload=? WHERE id=? AND business_id=?",
+      [
+        remainingAttention === 0 ? 'Imported' : 'Ready',
+        JSON.stringify({
+          files: parsed.files || [],
+          records: batchRecords,
+          importedRecordIds: nextImportedIds,
+          confirmKeys: confirmKeys.slice(-20),
+        }),
+        batch.id,
+        req.b,
+      ],
+      db,
+    )
+    return result
+  })
+
+  res.status(outcome.already_imported ? 200 : 201).json(outcome)
+})
+
 api.post('/invoices/import', file, async (req, res) => {
   if (req.file) {
-    requireThat(req.file.size <= 1024 * 1024, 413, 'CSV limit is 1 MB.')
-    let rows
-    try {
-      rows = parse(req.file.buffer, {
-        columns: true,
-        bom: true,
-        skip_empty_lines: true,
-        trim: true,
-        max_record_size: 16000,
-      })
-    } catch {
-      throw fail(422, 'Invalid CSV. Use the example column headers.')
-    }
-    requireThat(rows.length > 0 && rows.length <= 500, 422, 'Include 1 to 500 rows.')
-    const existing = new Set((await invoices(req.b)).map((i) => i.number.toLowerCase()))
-    const preview = rows.map((row, index) => {
-      const valid = invoiceSchema.safeParse({ ...row, confirmed: true })
-      let error = valid.success
-        ? ''
-        : valid.error.issues.map((i) => i.path.join('.') + ' ' + i.message).join(', ')
-      const key = (row.number || '').toLowerCase()
-      if (existing.has(key)) error = 'Duplicate invoice number.'
-      existing.add(key)
-      return { row, index: index + 2, error }
-    })
+    requireThat(req.file.size <= MAX_FILE_BYTES, 413, 'File exceeds the 10 MB limit.')
+    const format = detectFileFormat(req.file.buffer, req.file.originalname)
+    const fileId = randomUUID()
+    const extracted =
+      format === 'CSV'
+        ? await extractCsvRecords(req.file.buffer, req.file.originalname, fileId, { allowAI: false })
+        : format === 'XLSX' || format === 'XLS'
+          ? await extractExcelRecords(req.file.buffer, req.file.originalname, fileId, format, {
+              allowAI: false,
+            })
+          : await extractPdfRecords(req.file.buffer, req.file.originalname, fileId, null)
+    const workspaceInvoices = await query(
+      'SELECT id,number,buyer,email,total FROM invoice_balances WHERE business_id=?',
+      [req.b],
+    )
+    const evaluated = evaluateBatchRecords(extracted.records, workspaceInvoices)
+    const preview = evaluated.map((r) => ({
+      row: {
+        number: r.number,
+        buyer: r.buyer,
+        email: r.email,
+        issued: r.issued,
+        due: r.due,
+        total: r.total,
+        opening_paid: r.opening_paid,
+        currency: r.currency,
+        notes: r.notes,
+      },
+      index: r.source_row || 2,
+      error: r.issues.join(' '),
+      status: r.status,
+      duplicate: r.duplicate,
+    }))
     return res.json({ preview })
   }
   const v = z
@@ -208,7 +794,77 @@ api.post('/invoices/import', file, async (req, res) => {
   })
   res.status(201).json({ ids })
 })
+api.delete('/invoices', async (req, res) => {
+  const result = await tx(async (db) => {
+    const rows = await query(
+      'SELECT id, buyer_id FROM invoices WHERE business_id=? FOR UPDATE',
+      [req.b],
+      db,
+    )
+    if (!rows.length) return { deleted: 0 }
+    const blocked = await one(
+      "SELECT id FROM approvals a WHERE business_id=? AND state IN ('Sending','Uncertain') AND NOT EXISTS(SELECT 1 FROM email_reconciliations r WHERE r.approval_id=a.id) LIMIT 1",
+      [req.b],
+      db,
+    )
+    requireThat(!blocked, 409, 'Resolve uncertain email submissions before deleting invoices.')
+    await query('DELETE FROM invoices WHERE business_id=?', [req.b], db)
+    await query(
+      'DELETE FROM buyers WHERE business_id=? AND NOT EXISTS (SELECT 1 FROM invoices WHERE business_id=? AND buyer_id=buyers.id)',
+      [req.b, req.b],
+      db,
+    )
+    return { deleted: rows.length }
+  })
+  res.json(result)
+})
+
+api.post('/invoices/bulk-delete', async (req, res) => {
+  const v = z
+    .object({ ids: z.array(z.coerce.number().int().positive()).min(1).max(500) })
+    .parse(req.body)
+  const uniqueIds = [...new Set(v.ids)]
+  const result = await tx(async (db) => {
+    let deleted = 0
+    const buyerIds = new Set()
+    for (const id of uniqueIds) {
+      const inv = await one(
+        'SELECT id, buyer_id FROM invoices WHERE business_id=? AND id=? FOR UPDATE',
+        [req.b, id],
+        db,
+      )
+      if (!inv) continue
+      await editable(db, req.b, id)
+      buyerIds.add(inv.buyer_id)
+      const r = await query('DELETE FROM invoices WHERE business_id=? AND id=?', [req.b, id], db)
+      deleted += r.affectedRows || 0
+    }
+    for (const buyerId of buyerIds) {
+      await query(
+        'DELETE FROM buyers WHERE business_id=? AND id=? AND NOT EXISTS (SELECT 1 FROM invoices WHERE business_id=? AND buyer_id=?)',
+        [req.b, buyerId, req.b, buyerId],
+        db,
+      )
+    }
+    return { deleted }
+  })
+  res.json(result)
+})
+
 api.get('/invoices/:id', async (req, res) => res.json(await details(req.b, req.params.id)))
+
+api.delete('/invoices/:id', async (req, res) => {
+  await tx(async (db) => {
+    const i = await editable(db, req.b, req.params.id)
+    await query('DELETE FROM invoices WHERE business_id=? AND id=?', [req.b, i.id], db)
+    await query(
+      'DELETE FROM buyers WHERE business_id=? AND id=? AND NOT EXISTS (SELECT 1 FROM invoices WHERE business_id=? AND buyer_id=?)',
+      [req.b, i.buyer_id, req.b, i.buyer_id],
+      db,
+    )
+  })
+  res.json({ ok: true })
+})
 api.patch('/invoices/:id', async (req, res) => {
   const v = invoiceSchema.parse(req.body),
     id = req.params.id
@@ -301,6 +957,39 @@ api.get('/invoices/:id/documents/:doc', async (req, res) => {
     res.set('Content-Security-Policy',"sandbox; default-src 'none'").set('Content-Disposition','inline').type('pdf').send(d.bytes)
   }else res.attachment(d.name).type(d.mime).send(d.bytes)
 })
+api.delete('/invoices/:id/documents/:doc', async (req, res) => {
+  await tx(async (db) => {
+    const i = await editable(db, req.b, req.params.id)
+    const d = await one(
+      'SELECT id, name FROM documents WHERE business_id=? AND invoice_id=? AND id=?',
+      [req.b, i.id, req.params.doc],
+      db,
+    )
+    requireThat(d, 404, 'Document not found.')
+    await query(
+      "UPDATE approvals SET state=IF(state='Pending' AND kind='Document','Cancelled',state),document_id=NULL WHERE business_id=? AND invoice_id=? AND document_id=?",
+      [req.b, i.id, d.id],
+      db,
+    )
+    await query(
+      'UPDATE payments SET document_id=NULL WHERE business_id=? AND invoice_id=? AND document_id=?',
+      [req.b, i.id, d.id],
+      db,
+    )
+    await query(
+      'UPDATE emails SET document_id=NULL WHERE business_id=? AND invoice_id=? AND document_id=?',
+      [req.b, i.id, d.id],
+      db,
+    )
+    await query(
+      'DELETE FROM documents WHERE business_id=? AND invoice_id=? AND id=?',
+      [req.b, i.id, d.id],
+      db,
+    )
+    await activity(db, req.b, i.id, 'document_deleted', 'Owner deleted document: ' + d.name)
+  })
+  res.json({ ok: true })
+})
 api.get('/invoices/:id/evidence', async (req, res) =>
   res
     .attachment('Evidence-' + Number(req.params.id) + '.pdf')
@@ -366,7 +1055,94 @@ api.get('/inbox', async (req, res) => {
       ),
   )
 })
+async function clearInvoiceConversation(db, businessId, invoiceId) {
+  await editable(db, businessId, invoiceId)
+  const evidenceDocs = await query(
+    "SELECT DISTINCT ed.document_id FROM email_documents ed JOIN emails e ON e.id=ed.email_id WHERE e.business_id=? AND e.invoice_id=?",
+    [businessId, invoiceId],
+    db,
+  )
+  await query('DELETE FROM agent_runs WHERE business_id=? AND invoice_id=? AND email_id IS NOT NULL', [
+    businessId,
+    invoiceId,
+  ], db)
+  await query('DELETE FROM emails WHERE business_id=? AND invoice_id=?', [businessId, invoiceId], db)
+  await query('DELETE FROM approvals WHERE business_id=? AND invoice_id=?', [businessId, invoiceId], db)
+  await query(
+    "UPDATE followup_tasks SET state='Cancelled' WHERE business_id=? AND invoice_id=? AND state='Pending' AND kind IN ('Dispute','Verification','Clarification')",
+    [businessId, invoiceId],
+    db,
+  )
+  for (const row of evidenceDocs) {
+    await query(
+      "DELETE FROM documents WHERE business_id=? AND invoice_id=? AND id=? AND kind='Evidence'",
+      [businessId, invoiceId, row.document_id],
+      db,
+    )
+  }
+  await activity(db, businessId, invoiceId, 'inbox_cleared', 'Owner deleted the inbox conversation.')
+}
+
 api.get('/inbox/:id', async (req, res) => res.json(await details(req.b, req.params.id)))
+
+api.delete('/inbox', async (req, res) => {
+  const result = await tx(async (db) => {
+    const rows = await query(
+      `SELECT DISTINCT i.id FROM invoices i
+       WHERE i.business_id=? AND (
+         EXISTS(SELECT 1 FROM emails e WHERE e.business_id=i.business_id AND e.invoice_id=i.id)
+         OR EXISTS(SELECT 1 FROM approvals a WHERE a.business_id=i.business_id AND a.invoice_id=i.id)
+         OR EXISTS(SELECT 1 FROM followup_tasks t WHERE t.business_id=i.business_id AND t.invoice_id=i.id AND t.state='Pending' AND t.kind IN ('Dispute','Verification','Clarification'))
+       )`,
+      [req.b],
+      db,
+    )
+    for (const r of rows) {
+      await clearInvoiceConversation(db, req.b, r.id)
+    }
+    return { cleared: rows.length }
+  })
+  res.json(result)
+})
+
+api.delete('/inbox/:id', async (req, res) => {
+  await tx((db) => clearInvoiceConversation(db, req.b, req.params.id))
+  res.json({ ok: true })
+})
+api.delete('/inbox/:id/messages/:emailId', async (req, res) => {
+  await tx(async (db) => {
+    const i = await editable(db, req.b, req.params.id)
+    const msg = await one(
+      'SELECT id FROM emails WHERE business_id=? AND invoice_id=? AND id=?',
+      [req.b, i.id, req.params.emailId],
+      db,
+    )
+    requireThat(msg, 404, 'Message not found.')
+    const evidenceDocs = await query(
+      'SELECT document_id FROM email_documents WHERE email_id=?',
+      [msg.id],
+      db,
+    )
+    await query('DELETE FROM agent_runs WHERE business_id=? AND invoice_id=? AND email_id=?', [
+      req.b,
+      i.id,
+      msg.id,
+    ], db)
+    await query('DELETE FROM emails WHERE business_id=? AND invoice_id=? AND id=?', [
+      req.b,
+      i.id,
+      msg.id,
+    ], db)
+    for (const row of evidenceDocs) {
+      await query(
+        "DELETE FROM documents WHERE business_id=? AND invoice_id=? AND id=? AND kind='Evidence' AND NOT EXISTS (SELECT 1 FROM email_documents ed WHERE ed.document_id=documents.id)",
+        [req.b, i.id, row.document_id],
+        db,
+      )
+    }
+  })
+  res.json({ ok: true })
+})
 api.post('/inbox/sync', async (req, res) => {
   const s = await settings(req.b)
   if (mode(s) === 'Simulated')

@@ -3,8 +3,10 @@ import assert from 'node:assert/strict'
 import { mkdir } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
+import * as XLSX from 'xlsx'
 import { env, query, pool } from '../backend/db.js'
 import { createApp } from '../backend/server.js'
+import { samplePDF, sampleRow } from '../backend/demo.js'
 // Use a separate local HTTP server, real MySQL, and deterministic offline integration configuration.
 env.GEMINI_API_KEY = ''
 env.LIVE_EMAIL_ENABLED = 'false'
@@ -36,7 +38,9 @@ try {
   owner = (await (await page.request.get(origin + '/api/auth/me')).json()).user.id
   await page.screenshot({ path: 'test-results/overview.png' })
   await page.getByRole('link', { name: 'Invoices', exact: true }).click()
-  await page.getByRole('button', { name: 'Add invoice' }).click()
+  await page.getByRole('button', { name: 'Add Invoice' }).click()
+  await page.getByRole('heading', { name: 'Upload invoices' }).waitFor()
+  await page.getByRole('button', { name: 'Enter invoice manually' }).click()
   await page.getByLabel('Invoice number', { exact: true }).fill('BROWSER-101')
   await page.getByLabel('Buyer company').fill('Browser Fixture')
   await page.getByLabel('Buyer email').fill('fixture@example.invalid')
@@ -93,9 +97,77 @@ try {
   await page.getByLabel('Confirm password').fill('DemoPass32095')
   await page.getByRole('button', { name: 'Create workspace' }).click()
   await page.getByRole('heading', { name: 'Welcome, Browser' }).waitFor()
+
+  // Test T: complete universal multi-file upload workflow (CSV + XLSX + PDF) -> review -> edit -> import -> verify dashboard & MySQL
+  await page.setViewportSize({ width: 1440, height: 1000 })
+  await page.getByRole('button', { name: 'Add Invoice' }).click()
+  await page.getByRole('heading', { name: 'Upload invoices' }).waitFor()
+  const wb = XLSX.utils.book_new()
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.aoa_to_sheet([
+      ['Invoice No', 'Customer Name', 'Email Address', 'Invoice Date', 'Due Date', 'Invoice Total', 'Amount Paid'],
+      ['E2E-XLSX-1', 'Excel Client', 'excelclient@example.invalid', '2026-01-05', '2026-01-20', 6000, 1000],
+    ]),
+    'Invoices',
+  )
+  const xlsxBuffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' })
+  const pdfBuffer = await samplePDF({ ...sampleRow(0), number: 'E2E-PDF-1', total: '4000' })
+  const csvBuffer = Buffer.from(
+    'invoice_number,buyer_name,buyer_email,invoice_date,due_date,total_amount,paid_amount\n' +
+      'E2E-CSV-1,Fixed Buyer,,2026-01-04,2026-01-18,3000,0\n' +
+      ',Missing Number Co,miss@example.invalid,2026-01-04,2026-01-18,1200,0\n',
+  )
+  await page.locator('input[type="file"]').setInputFiles([
+    { name: 'batch.csv', mimeType: 'text/csv', buffer: csvBuffer },
+    { name: 'work.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: xlsxBuffer },
+    { name: 'doc.pdf', mimeType: 'application/pdf', buffer: pdfBuffer },
+  ])
+  await page.getByText('Selected files (3)').waitFor()
+  await page.getByText('Invoice number is missing. Please enter the invoice number.').waitFor()
+  // Fix missing email on E2E-CSV-1 (row 1) and confirm ₹0 paid on E2E-PDF-1 (row 4)
+  await page.getByLabel('Buyer email row 1').fill('fixedbuyer@example.invalid')
+  await page.getByLabel('Opening paid row 4').fill('0')
+  await page.screenshot({ path: 'test-results/upload-preview.png' })
+  await page.getByLabel('I verified the opening payment information for all selected invoices.').check()
+  await page.getByRole('button', { name: 'Import 3 invoices' }).click()
+  await page.getByText('Imported 3 invoices.', { exact: true }).waitFor()
+  await page.getByRole('button', { name: 'Done' }).click()
+  await page.getByRole('link', { name: 'Invoices', exact: true }).click()
+  await page.getByText('E2E-XLSX-1').waitFor()
+  await page.getByText('E2E-CSV-1').waitFor()
+  await page.getByText('E2E-PDF-1').waitFor()
+  await page.getByRole('link', { name: 'Overview', exact: true }).click()
+  await page.getByText('₹12,000').first().waitFor()
+  await page.setViewportSize({ width: 390, height: 844 })
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+
+  // Verify delete chat, clear all chats, and delete uploaded invoices workflows in browser
+  await page.setViewportSize({ width: 1440, height: 1000 })
+  await page.getByRole('link', { name: 'Invoices', exact: true }).click()
+  await page.getByRole('link', { name: 'E2E-PDF-1' }).click()
+  await page.getByPlaceholder('Write the buyer’s response…').fill('Testing chat delete flow.')
+  await page.getByRole('button', { name: 'Add simulated reply' }).click()
+  await page.getByText('Testing chat delete flow.').waitFor()
+  await page.getByRole('link', { name: 'Inbox', exact: true }).click()
+  await page.getByRole('button', { name: 'Delete chat' }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Delete chat' }).click()
+  await page.getByText('Your invoice conversations appear here.').waitFor()
+
+  // Delete one invoice row, then delete all remaining invoices
+  await page.getByRole('link', { name: 'Invoices', exact: true }).click()
+  await page.getByRole('button', { name: 'Delete E2E-CSV-1' }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Delete invoice' }).click()
+  await page.getByText('Deleted invoice E2E-CSV-1.').waitFor()
+  await page.getByRole('button', { name: 'Delete all' }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Delete all' }).click()
+  await page.getByText('Your workspace is empty. Add your first invoice to get started.').waitFor()
+  await page.getByRole('link', { name: 'Overview', exact: true }).click()
+  await page.getByText('₹0').first().waitFor()
+
   assert.deepEqual(errors, [])
   console.log(
-    'Browser PASS: landing, isolated demo, manual invoice, partial payment, evidence download, draft editing and approval, settings, mobile layout and signup. Zero console errors.',
+    'Browser PASS: landing, isolated demo, manual invoice, partial payment, evidence download, draft editing and approval, settings, mobile layout, signup, and universal multi-file upload.',
   )
 } finally {
   await browser?.close()

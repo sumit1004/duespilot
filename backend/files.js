@@ -35,7 +35,7 @@ export function upload(file, pdfOnly = false) {
   }
 }
 const fields = ['number', 'buyer', 'email', 'issued', 'due', 'total', 'currency', 'notes']
-export async function extractPDF(bytes) {
+export async function readPdfText(bytes) {
   let text = ''
   const parser = new PDFParse({ data: new Uint8Array(bytes) })
   try {
@@ -44,21 +44,29 @@ export async function extractPDF(bytes) {
   } finally {
     await parser.destroy().catch(() => {})
   }
+  return text
+}
+export function extractLabeledFields(text) {
+  const labels = {
+    number: 'Invoice number',
+    buyer: 'Buyer',
+    email: 'Email',
+    issued: 'Invoice date',
+    due: 'Due date',
+    total: 'Total INR',
+    opening_paid: 'Paid INR',
+  }
+  const values = {}
+  for (const [key, label] of Object.entries(labels))
+    values[key] =
+      text.match(new RegExp('^' + label + ' *: *([^\\r\\n]+)', 'im'))?.[1]?.trim() || ''
+  return values
+}
+export async function extractPDF(bytes) {
+  const text = await readPdfText(bytes)
   if (!env.GEMINI_API_KEY) {
-    const labels = {
-      number: 'Invoice number',
-      buyer: 'Buyer',
-      email: 'Email',
-      issued: 'Invoice date',
-      due: 'Due date',
-      total: 'Total INR',
-    }
-    const values = {}
-    for (const [key, label] of Object.entries(labels))
-      values[key] =
-        text.match(new RegExp('^' + label + ' *: *([^\\r\\n]+)', 'im'))?.[1]?.trim() || ''
     return {
-      values,
+      values: extractLabeledFields(text),
       notice:
         'Gemini is disconnected. Basic text extraction only. Check every field and enter missing details.',
     }

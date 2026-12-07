@@ -55,6 +55,8 @@ export function createApp() {
       return res.status(409).json({ error: 'A record with these details already exists.' })
     if (err.code === 'LIMIT_FILE_SIZE')
       return res.status(413).json({ error: 'File exceeds the 10 MB limit.' })
+    if (err.code === 'LIMIT_FILE_COUNT')
+      return res.status(413).json({ error: 'Select at most 10 files per upload batch.' })
     if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid JSON.' })
     const status = err.status >= 400 && err.status <= 599 ? err.status : 500
     if (status === 500) console.error('Request failed', req.method, req.path, err.code || err.name)

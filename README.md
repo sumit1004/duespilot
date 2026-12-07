@@ -101,8 +101,8 @@ The live connector serves one explicitly authorized business. Other workspaces a
 
 ## Invoice and recovery rules
 
-- **Input.** Add an invoice manually, review fields extracted from a PDF, or preview a CSV before importing valid rows. Each business has unique invoice numbers. Original PDFs and supporting files are stored privately in MySQL. The sample [PDF invoice](frontend/public/samples/sample-invoice.pdf) and [CSV template](frontend/public/samples/invoices.csv) are fictional.
-- **Extraction.** Text PDFs use `pdf-parse`. Scans can use Gemini's native PDF input. The owner reviews all fields and confirms the opening payment amount. Without an API key, a basic labeled extractor recognizes printed labels and leaves unknown values blank.
+- **Input (Upload Invoices).** Click **+ Add Invoice** to upload one or multiple invoices together in any mix of **PDF (`.pdf`)**, **CSV (`.csv`)**, **Excel (`.xlsx`)**, and **Legacy Excel (`.xls`)** (up to 10 files, 10 MB per file, 50 MB total, 500 records per batch), or choose **Enter invoice manually**. Headers are normalized and mapped automatically (supporting both internal names like `number,buyer,email,issued,due,total,opening_paid` and human-readable headers like `invoice_number,buyer_name,buyer_email,invoice_date,due_date,total_amount,paid_amount`). Multi-worksheet workbooks ignore non-invoice tabs (`Instructions`, `Summary`, `Expected Results`, `Test Cases`). Each business has unique invoice numbers; empty/missing numbers are never treated as false duplicates. Original PDFs and supporting files are stored privately in MySQL. The sample [PDF invoice](frontend/public/samples/sample-invoice.pdf) and [CSV template](frontend/public/samples/invoices.csv) are fictional.
+- **Extraction.** Text PDFs use `pdf-parse`. Scans can use Gemini's native PDF input. The owner reviews all fields and confirms the opening payment amount (`0` is preserved when explicitly provided; blank opening paid amounts require owner confirmation). Without an API key, a basic labeled extractor recognizes printed labels and leaves unknown values blank.
 - **Money.** INR amounts use MySQL `DECIMAL(14,2)` columns. Node compares exact integer paise (`BigInt`). Outstanding equals invoice total minus opening verified paid minus later verified payments. A transactional invoice lock, payment idempotency key and unique nonempty transaction reference protect the ledger.
 - **Prioritization.** Eligible invoices are ranked by overdue days, an amount contribution capped at 40 points, a missed-promise boost of 40, and a five-point deduction for prior reminders.
 - **Agent.** Each run retrieves invoice context, history, preferences, commitments and reviews. Gemini selects from thirteen server-defined tools, stops after at most seven turns, and persists actions in MySQL. Sending emails and recording verified payments are outside the model's toolset.
@@ -130,10 +130,10 @@ npm run test:mail
 
 ## Project layout and operation
 
-- `frontend/src/` contains the public site, forms, overview, invoices, conversation workspace and account settings.
-- `backend/schema.sql` defines the MySQL tables, ownership constraints, audit records and balance view.
-- `backend/db.js`, `backend/ledger.js` and `backend/domain.js` implement database access, financial and eligibility rules. `agent.js`, `mail.js` and `jobs.js` implement the adaptive loop, approval transport and scheduling.
+- `frontend/src/` contains the public site, unified `Upload invoices` / manual entry modal (`Entry.jsx`), overview, invoices, conversation workspace and account settings.
+- `backend/schema.sql` defines the MySQL tables, ownership constraints, upload batch state, audit records and balance view.
+- `backend/ingest.js`, `backend/db.js`, `backend/ledger.js` and `backend/domain.js` implement universal file format detection, header/value normalization, Excel/CSV/PDF extraction, database access, financial and eligibility rules. `agent.js`, `mail.js` and `jobs.js` implement the adaptive loop, approval transport and scheduling.
 - `backend/scripts/` contains database initialization, local backup migration, sample generation (`npm run db:seed`) and mailbox binding (`npm run db:bind-mailbox`).
-- `tests/` contains unit (`domain.test.js`), MySQL/API integration (`integration.js`, `transport.integration.js`), Playwright browser (`browser.js`) and opt-in live Gemini (`live-ai.js`) tests.
+- `tests/` contains unit (`domain.test.js`, `ingest.test.js`), MySQL/API integration (`integration.js`, `transport.integration.js`, `upload.integration.js`), Playwright browser (`browser.js`) and opt-in live Gemini (`live-ai.js`) tests.
 
 For a single-process local preview, run `npm run build`, set `FRONTEND_URL=http://localhost:5000`, then `npm start`. Express serves the compiled frontend and API together. `/health` checks database availability.

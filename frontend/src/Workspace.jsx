@@ -22,6 +22,7 @@ import {
   ChevronRight,
   MailCheck,
   PanelLeft,
+  Trash2,
 } from 'lucide-react'
 import {
   Brand,
@@ -31,6 +32,7 @@ import {
   Load,
   Empty,
   Button,
+  Modal,
   PageHead,
   inr,
   day,
@@ -120,7 +122,7 @@ function Add({ open }) {
   return (
     <Button kind="primary" onClick={open}>
       <Plus size={17} />
-      Add invoice
+      Add Invoice
     </Button>
   )
 }
@@ -271,10 +273,13 @@ export function Overview() {
 }
 export function Invoices() {
   const { data, error, refresh } = useData('/invoices', true),
+    { notify } = useApp(),
     [find, setFind] = useState(''),
     [status, setStatus] = useState('All statuses'),
     [sort, setSort] = useState('Priority'),
     [add, setAdd] = useState(false),
+    [selectedIds, setSelectedIds] = useState(() => new Set()),
+    [confirmDelete, setConfirmDelete] = useState(null),
     nav = useNavigate()
   if (!data) return <Load error={error} refresh={refresh} />
   const rows = data
@@ -295,6 +300,49 @@ export function Invoices() {
           ? Number(b.outstanding) - Number(a.outstanding)
           : a.due.localeCompare(b.due),
     )
+  const visibleIds = rows.map((r) => r.id)
+  const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.has(id))
+  function toggleRow(id, checked) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (checked) next.add(id)
+      else next.delete(id)
+      return next
+    })
+  }
+  function toggleAllVisible(checked) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      for (const id of visibleIds) {
+        if (checked) next.add(id)
+        else next.delete(id)
+      }
+      return next
+    })
+  }
+  async function executeDelete() {
+    if (!confirmDelete) return
+    if (confirmDelete.mode === 'single') {
+      await api('/invoices/' + confirmDelete.invoice.id, 'DELETE')
+      setSelectedIds((prev) => {
+        const next = new Set(prev)
+        next.delete(confirmDelete.invoice.id)
+        return next
+      })
+      notify(`Deleted invoice ${confirmDelete.invoice.number}.`)
+    } else if (confirmDelete.mode === 'selected') {
+      const ids = [...selectedIds]
+      const res = await api('/invoices/bulk-delete', 'POST', { ids })
+      setSelectedIds(new Set())
+      notify(`Deleted ${res.deleted} ${res.deleted === 1 ? 'invoice' : 'invoices'}.`)
+    } else if (confirmDelete.mode === 'all') {
+      const res = await api('/invoices', 'DELETE')
+      setSelectedIds(new Set())
+      notify(`Deleted all ${res.deleted} ${res.deleted === 1 ? 'invoice' : 'invoices'}.`)
+    }
+    setConfirmDelete(null)
+    await refresh()
+  }
   return (
     <>
       <PageHead eyebrow="Receivables" title="Invoices" action={<Add open={() => setAdd(true)} />}>
@@ -336,12 +384,36 @@ export function Invoices() {
               <option key={x}>{x}</option>
             ))}
           </select>
+          {selectedIds.size > 0 && (
+            <Button
+              kind="danger"
+              onClick={() => setConfirmDelete({ mode: 'selected', count: selectedIds.size })}
+            >
+              <Trash2 size={15} /> Delete selected ({selectedIds.size})
+            </Button>
+          )}
+          {data.length > 0 && selectedIds.size === 0 && (
+            <Button
+              kind="quiet danger"
+              onClick={() => setConfirmDelete({ mode: 'all', count: data.length })}
+            >
+              <Trash2 size={15} /> Delete all
+            </Button>
+          )}
         </div>
         {rows.length ? (
           <div className="scrolltable">
             <table>
               <thead>
                 <tr>
+                  <th>
+                    <input
+                      type="checkbox"
+                      aria-label="Select all visible invoices"
+                      checked={allVisibleSelected}
+                      onChange={(e) => toggleAllVisible(e.target.checked)}
+                    />
+                  </th>
                   {[
                     'Invoice',
                     'Buyer',
@@ -360,6 +432,14 @@ export function Invoices() {
                 {rows.map((i) => (
                   <tr key={i.id}>
                     <td>
+                      <input
+                        type="checkbox"
+                        aria-label={'Select ' + i.number}
+                        checked={selectedIds.has(i.id)}
+                        onChange={(e) => toggleRow(i.id, e.target.checked)}
+                      />
+                    </td>
+                    <td>
                       <InvoiceLink id={i.id}>{i.number}</InvoiceLink>
                     </td>
                     <td>{i.buyer}</td>
@@ -373,9 +453,23 @@ export function Invoices() {
                       <Badge>{i.recovery}</Badge>
                     </td>
                     <td>
-                      <Link aria-label={'View ' + i.number} to={'/app/invoices/' + i.id}>
-                        <ArrowUpRight size={17} />
-                      </Link>
+                      <div className="row-actions-cell">
+                        <Link
+                          className="icon"
+                          aria-label={'View ' + i.number}
+                          to={'/app/invoices/' + i.id}
+                        >
+                          <ArrowUpRight size={17} />
+                        </Link>
+                        <button
+                          type="button"
+                          className="icon danger"
+                          aria-label={'Delete ' + i.number}
+                          onClick={() => setConfirmDelete({ mode: 'single', invoice: i })}
+                        >
+                          <Trash2 size={15} />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -395,6 +489,37 @@ export function Invoices() {
           onClose={() => setAdd(false)}
           onSaved={(id) => (id ? nav('/app/invoices/' + id) : refresh())}
         />
+      )}
+      {confirmDelete && (
+        <Modal
+          title={
+            confirmDelete.mode === 'single'
+              ? `Delete invoice ${confirmDelete.invoice.number}?`
+              : confirmDelete.mode === 'selected'
+                ? `Delete ${confirmDelete.count} selected ${confirmDelete.count === 1 ? 'invoice' : 'invoices'}?`
+                : `Delete all ${confirmDelete.count} ${confirmDelete.count === 1 ? 'invoice' : 'invoices'}?`
+          }
+          onClose={() => setConfirmDelete(null)}
+        >
+          <p>
+            This permanently removes the{' '}
+            {confirmDelete.mode === 'single' ? 'invoice' : 'selected invoices'}, uploaded PDFs,
+            inbox conversations, payment history, commitments and agent activity.
+          </p>
+          <div className="form-actions">
+            <button type="button" onClick={() => setConfirmDelete(null)}>
+              Cancel
+            </button>
+            <Button kind="danger" onClick={executeDelete}>
+              <Trash2 size={15} />{' '}
+              {confirmDelete.mode === 'single'
+                ? 'Delete invoice'
+                : confirmDelete.mode === 'selected'
+                  ? 'Delete selected'
+                  : 'Delete all'}
+            </Button>
+          </div>
+        </Modal>
       )}
     </>
   )

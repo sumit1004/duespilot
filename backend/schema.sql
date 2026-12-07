@@ -212,6 +212,35 @@ CREATE TABLE IF NOT EXISTS sessions (
   INDEX(expires)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS upload_batches (
+  id VARCHAR(36) PRIMARY KEY,
+  business_id INT UNSIGNED NOT NULL,
+  state ENUM('Ready','Imported') NOT NULL DEFAULT 'Ready',
+  payload LONGTEXT NOT NULL,
+  expires_at DATETIME NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX(business_id, expires_at),
+  FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS upload_batch_files (
+  id VARCHAR(36) PRIMARY KEY,
+  batch_id VARCHAR(36) NOT NULL,
+  business_id INT UNSIGNED NOT NULL,
+  name VARCHAR(180) NOT NULL,
+  format VARCHAR(16) NOT NULL,
+  size_bytes INT UNSIGNED NOT NULL,
+  status ENUM('Extracted','Needs review','Failed') NOT NULL,
+  document_id INT UNSIGNED,
+  raw_bytes MEDIUMBLOB,
+  error VARCHAR(500),
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX(batch_id, business_id),
+  FOREIGN KEY (batch_id) REFERENCES upload_batches(id) ON DELETE CASCADE,
+  FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE OR REPLACE VIEW invoice_balances AS
 SELECT i.*, b.name buyer, b.email, COALESCE(p.verified,0.00) verified,
  i.total-i.opening_paid-COALESCE(p.verified,0.00) outstanding

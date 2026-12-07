@@ -20,7 +20,7 @@ Do not replace or add competing frameworks (no Tailwind CSS, TypeScript, Next.js
 - **Database:** External MySQL 8.0+ Server via `mysql2/promise` connection pool (`backend/db.js`).
 - **AI:** Google Gemini API via `@google/genai` (structured JSON extraction + function calling).
 - **Email:** Gmail SMTP (`nodemailer`, TLS port 465) and Gmail IMAP (`imapflow` + `mailparser`, TLS port 993), plus Simulated mode for demos/testing.
-- **Documents & Data:** `pdf-parse` (text PDF extraction), `pdfkit` (PDF generation for samples & evidence reports), `csv-parse` (CSV import preview/validation).
+- **Documents & Data:** `pdf-parse` (text PDF extraction), `pdfkit` (PDF generation for samples & evidence reports), `csv-parse` (CSV import preview/validation), `xlsx` (`0.20.3` from official SheetJS CDN tarball for XLSX/XLS parsing).
 - **Testing:** `node --test`, `supertest`, `@playwright/test`.
 
 ## 4. Current Architecture
@@ -39,9 +39,10 @@ Verified directly in the current codebase:
   - One-click **Explore Demo** creates an isolated demo workspace seeded with 9 fictional invoices, PDFs, drafts, commitments, payments, and simulated replies, plus **Reset demo data**.
 - **Dashboard (`frontend/src/Workspace.jsx`, `/api/dashboard/summary`):**
   - Displays live database totals (`outstanding`, `overdue`, `recovered`) from the `invoice_balances` SQL view, attention queue (`Pending` approvals + non-reminder/commitment pending `followup_tasks`), upcoming commitments, recent agent activity, and AI agent pause/resume/run controls.
-- **Invoice Management (`frontend/src/Entry.jsx`, `frontend/src/Detail.jsx`, `backend/ledger.js`, `backend/files.js`):**
-  - Add invoices via Manual entry, PDF upload (`pdf-parse` + Gemini JSON extraction or labeled fallback), and CSV preview + batch import (up to 500 rows).
-  - Requires explicit owner confirmation of opening balance (`opening_paid`) before creation.
+- **Invoice Management (`frontend/src/Entry.jsx`, `frontend/src/Detail.jsx`, `backend/ingest.js`, `backend/ledger.js`, `backend/files.js`):**
+  - Unified **Upload Invoices** experience (`+ Add Invoice`) supporting single or mixed multi-file drag-and-drop and selection across **PDF (`.pdf`)**, **CSV (`.csv`)**, **Excel (`.xlsx`)**, and **Legacy Excel (`.xls`)** (up to 10 files, 10 MB per file, 50 MB total, 500 records/batch), alongside **Enter invoice manually**.
+  - Automatic magic-byte format detection, CSV delimiter detection (comma, semicolon, tab), multi-worksheet filtering (skipping `Instructions`, `Summary`, `Expected Results`, `Test Cases`), deterministic header normalization & alias mapping (plus optional single-call Gemini mapping fallback for unfamiliar headers), exact date/amount normalization, and per-file retry/removal.
+  - Combined editable preview with human-friendly validation messages, cross-file & workspace duplicate detection (never flagging missing/empty numbers as duplicates), and explicit owner confirmation of `opening_paid` before saving (`POST /api/invoices/upload/preview`, `POST /api/invoices/upload/confirm`).
   - Edit invoice (locks `number`, `total`, `opening_paid` once emails or payments exist), pause/resume reminders, archive invoice, upload/preview/download supporting documents (`documents` table `MEDIUMBLOB`).
   - Record verified payments (partial/full, transactional `FOR UPDATE` lock, `request_key` idempotency, unique transaction reference per invoice, optional receipt upload). Full payment cancels pending follow-up tasks and closes recovery.
   - Export downloadable Evidence PDF (`GET /api/invoices/:id/evidence`) via `pdfkit`.
@@ -92,7 +93,7 @@ Verified directly in the current codebase:
 ## 10. Database Architecture
 
 - **Engine & Access:** External MySQL 8.0+ Server (`backend/db.js`, `mysql2/promise` pool with `connectionLimit: 16`, UTC session timezone `+00:00`, `utf8mb4`, `dateStrings: true`, prepared statements via `.execute()`).
-- **Schema (`backend/schema.sql`):** 17 InnoDB tables (`users`, `businesses`, `business_settings`, `buyers`, `invoices`, `documents`, `payments`, `emails`, `email_documents`, `approvals`, `email_reconciliations`, `payment_commitments`, `followup_tasks`, `agent_runs`, `agent_actions`, `email_sync_state`, `sessions`) + 1 view (`invoice_balances`).
+- **Schema (`backend/schema.sql`):** 19 InnoDB tables (`users`, `businesses`, `business_settings`, `buyers`, `invoices`, `documents`, `payments`, `emails`, `email_documents`, `approvals`, `email_reconciliations`, `payment_commitments`, `followup_tasks`, `agent_runs`, `agent_actions`, `email_sync_state`, `sessions`, `upload_batches`, `upload_batch_files`) + 1 view (`invoice_balances`).
 - **Financial Integrity:** Amounts stored as `DECIMAL(14,2)`, arithmetic validated in integer paise (`BigInt` in `backend/domain.js`), transactional `FOR UPDATE` row locks, `request_key` idempotency, and `CHECK` constraints.
 - **Initialization:** `npm run db:init` (`backend/scripts/init.js`) ensures the configured database exists and executes `schema.sql` idempotently.
 

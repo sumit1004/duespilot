@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { Link, useParams, useSearchParams } from 'react-router-dom'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
   Download,
   FileText,
@@ -17,6 +17,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Paperclip,
+  Trash2,
 } from 'lucide-react'
 import {
   useData,
@@ -149,7 +150,9 @@ function Draft({ d, refresh, id }) {
 export function Conversation({ i, refresh, simulated }) {
   const [reply, set] = useState(''),
     [busy, wait] = useState(false),
-    [msg, status] = useState('')
+    [msg, status] = useState(''),
+    [confirmMsg, setConfirmMsg] = useState(null),
+    { notify } = useApp()
   async function submit(e) {
     e.preventDefault()
     wait(true)
@@ -178,7 +181,17 @@ export function Conversation({ i, refresh, simulated }) {
               >
                 <div className="split">
                   <strong>{e.direction === 'Incoming' ? i.buyer : 'Your business'}</strong>
-                  <small>{stamp(e.created_at)}</small>
+                  <div className="buttons">
+                    <small>{stamp(e.created_at)}</small>
+                    <button
+                      type="button"
+                      className="icon danger"
+                      aria-label={'Delete message ' + e.subject}
+                      onClick={() => setConfirmMsg(e)}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
                 </div>
                 <small>
                   {e.direction} · {e.transport}
@@ -232,6 +245,30 @@ export function Conversation({ i, refresh, simulated }) {
           <Notice>{msg}</Notice>
         </form>
       )}
+      {confirmMsg && (
+        <Modal title="Delete this message?" onClose={() => setConfirmMsg(null)}>
+          <p>
+            Remove “{confirmMsg.subject}” from this conversation history? Your invoice balance and
+            payment ledger stay untouched.
+          </p>
+          <div className="form-actions">
+            <button type="button" onClick={() => setConfirmMsg(null)}>
+              Cancel
+            </button>
+            <Button
+              kind="danger"
+              onClick={async () => {
+                await api('/inbox/' + i.id + '/messages/' + confirmMsg.id, 'DELETE')
+                setConfirmMsg(null)
+                notify('Message deleted.')
+                await refresh()
+              }}
+            >
+              <Trash2 size={15} /> Delete message
+            </Button>
+          </div>
+        </Modal>
+      )}
     </>
   )
 }
@@ -260,10 +297,12 @@ function Reviews({ i, refresh }) {
 }
 export function Detail() {
   const { id } = useParams(),
+    nav = useNavigate(),
     { data: i, error, refresh } = useData('/invoices/' + id, true),
     { data: s } = useData('/settings'),
     { notify } = useApp(),
     [form, setForm] = useState(''),
+    [confirmDoc, setConfirmDoc] = useState(null),
     [file, pick] = useState(null)
   if (!i) return <Load error={error} refresh={refresh} />
   const closed = i.financial === 'Paid' || !!i.archived
@@ -379,13 +418,21 @@ export function Detail() {
       <section className="card">
         <div className="split">
           <h2>Communication timeline</h2>
-          <Button
-            disabled={closed || !!i.pending || !s?.active}
-            onClick={() => mutate('/agent/run', { invoice_id: i.id })}
-          >
-            <Mail size={14} />
-            Prepare reminder
-          </Button>
+          <div className="buttons">
+            {(i.emails.length > 0 || i.approvals.some((d) => d.state === 'Pending')) && (
+              <Button kind="quiet danger" onClick={() => setForm('clear-chat')}>
+                <Trash2 size={14} />
+                Delete chat
+              </Button>
+            )}
+            <Button
+              disabled={closed || !!i.pending || !s?.active}
+              onClick={() => mutate('/agent/run', { invoice_id: i.id })}
+            >
+              <Mail size={14} />
+              Prepare reminder
+            </Button>
+          </div>
         </div>
         <Conversation i={i} refresh={refresh} simulated={s?.transport === 'Simulated'} />
       </section>
@@ -448,6 +495,14 @@ export function Detail() {
             </span>
             {d.mime==='application/pdf'&&<a href={'/api/invoices/'+id+'/documents/'+d.id+'?preview=1'} target="_blank" rel="noreferrer">Preview</a>}
             <a aria-label={'Download '+d.name} href={'/api/invoices/'+id+'/documents/'+d.id}><Download size={15}/></a>
+            <button
+              type="button"
+              className="icon danger"
+              aria-label={'Delete ' + d.name}
+              onClick={() => setConfirmDoc(d)}
+            >
+              <Trash2 size={15} />
+            </button>
           </div>
         ))}
         <div className="fileform">
@@ -476,12 +531,18 @@ export function Detail() {
         <summary>Recovery activity</summary>
         <ActivityList rows={i.agent_actions} />
       </details>
-      {!i.archived && (
-        <Button kind="quiet" onClick={() => setForm('archive')}>
-          <Archive size={15} />
-          Archive invoice
+      <div className="buttons">
+        {!i.archived && (
+          <Button kind="quiet" onClick={() => setForm('archive')}>
+            <Archive size={15} />
+            Archive invoice
+          </Button>
+        )}
+        <Button kind="quiet danger" onClick={() => setForm('delete')}>
+          <Trash2 size={15} />
+          Delete invoice
         </Button>
-      )}
+      </div>
       {form === 'edit' && (
         <InvoiceForm existing={i} onSaved={refresh} onClose={() => setForm('')} />
       )}
@@ -504,11 +565,82 @@ export function Detail() {
           </Button>
         </Modal>
       )}
+      {form === 'delete' && (
+        <Modal title={`Delete invoice ${i.number}?`} onClose={() => setForm('')}>
+          <p>
+            This permanently removes invoice {i.number}, uploaded PDFs and documents, inbox chats,
+            payment history, commitments and agent activity.
+          </p>
+          <div className="form-actions">
+            <button type="button" onClick={() => setForm('')}>
+              Cancel
+            </button>
+            <Button
+              kind="danger"
+              onClick={async () => {
+                await api('/invoices/' + id, 'DELETE')
+                setForm('')
+                notify(`Deleted invoice ${i.number}.`)
+                nav('/app/invoices')
+              }}
+            >
+              <Trash2 size={15} /> Delete invoice
+            </Button>
+          </div>
+        </Modal>
+      )}
+      {form === 'clear-chat' && (
+        <Modal title="Delete this conversation?" onClose={() => setForm('')}>
+          <p>
+            This clears all emails, pending drafts and open inbox reviews for {i.number}. The
+            invoice and payment ledger remain intact.
+          </p>
+          <div className="form-actions">
+            <button type="button" onClick={() => setForm('')}>
+              Cancel
+            </button>
+            <Button
+              kind="danger"
+              onClick={async () => {
+                await api('/inbox/' + id, 'DELETE')
+                setForm('')
+                notify('Conversation deleted.')
+                await refresh()
+              }}
+            >
+              <Trash2 size={15} /> Delete chat
+            </Button>
+          </div>
+        </Modal>
+      )}
+      {confirmDoc && (
+        <Modal title="Delete document?" onClose={() => setConfirmDoc(null)}>
+          <p>Permanently remove “{confirmDoc.name}” ({confirmDoc.kind}) from invoice {i.number}?</p>
+          <div className="form-actions">
+            <button type="button" onClick={() => setConfirmDoc(null)}>
+              Cancel
+            </button>
+            <Button
+              kind="danger"
+              onClick={async () => {
+                await api('/invoices/' + id + '/documents/' + confirmDoc.id, 'DELETE')
+                setConfirmDoc(null)
+                notify('Document deleted.')
+                await refresh()
+              }}
+            >
+              <Trash2 size={15} /> Delete document
+            </Button>
+          </div>
+        </Modal>
+      )}
     </>
   )
 }
-function Thread({ id, simulated }) {
-  const { data: i, error, refresh } = useData('/inbox/' + id, true)
+function Thread({ id, simulated, onDeleted }) {
+  const { data: i, error, refresh } = useData('/inbox/' + id, true),
+    [confirmClear, setConfirmClear] = useState(false),
+    { notify } = useApp()
   if (!i) return <Load error={error} refresh={refresh} />
   return (
     <div className="thread">
@@ -517,7 +649,12 @@ function Thread({ id, simulated }) {
           <h2>{i.buyer}</h2>
           <InvoiceLink id={i.id}>{i.number}</InvoiceLink>
         </div>
-        <Badge>{i.recovery}</Badge>
+        <div className="buttons">
+          <Badge>{i.recovery}</Badge>
+          <Button kind="quiet danger" onClick={() => setConfirmClear(true)}>
+            <Trash2 size={14} /> Delete chat
+          </Button>
+        </div>
       </div>
       <Conversation i={i} refresh={refresh} simulated={simulated} />
       <details>
@@ -525,6 +662,30 @@ function Thread({ id, simulated }) {
         <Reviews i={i} refresh={refresh} />
         <ActivityList rows={i.agent_actions.slice(0, 4)} />
       </details>
+      {confirmClear && (
+        <Modal title="Delete this conversation?" onClose={() => setConfirmClear(false)}>
+          <p>
+            This permanently deletes all messages, pending drafts and open inbox reviews for{' '}
+            {i.number}. The invoice and payment records remain intact.
+          </p>
+          <div className="form-actions">
+            <button type="button" onClick={() => setConfirmClear(false)}>
+              Cancel
+            </button>
+            <Button
+              kind="danger"
+              onClick={async () => {
+                await api('/inbox/' + i.id, 'DELETE')
+                setConfirmClear(false)
+                notify('Conversation deleted.')
+                await onDeleted()
+              }}
+            >
+              <Trash2 size={15} /> Delete chat
+            </Button>
+          </div>
+        </Modal>
+      )}
     </div>
   )
 }
@@ -533,6 +694,7 @@ export function InboxPage() {
     { data: s } = useData('/settings', true),
     [filter, set] = useState('All conversations'),
     [params, setParams] = useSearchParams(),
+    [confirmClearAll, setConfirmClearAll] = useState(false),
     { notify } = useApp()
   if (!rows) return <Load error={error} refresh={refresh} />
   const filtered = rows.filter(
@@ -547,16 +709,24 @@ export function InboxPage() {
         eyebrow="Communications"
         title="Inbox"
         action={
-          <Button
-            onClick={async () => {
-              const r = await api('/inbox/sync', 'POST', {})
-              await refresh()
-              notify(r.summary || r.imported + ' messages imported.')
-            }}
-          >
-            <RefreshCw size={15} />
-            Sync inbox
-          </Button>
+          <div className="buttons">
+            {rows.length > 0 && (
+              <Button kind="quiet danger" onClick={() => setConfirmClearAll(true)}>
+                <Trash2 size={15} />
+                Clear all chats
+              </Button>
+            )}
+            <Button
+              onClick={async () => {
+                const r = await api('/inbox/sync', 'POST', {})
+                await refresh()
+                notify(r.summary || r.imported + ' messages imported.')
+              }}
+            >
+              <RefreshCw size={15} />
+              Sync inbox
+            </Button>
+          </div>
         }
       >
         {s?.transport === 'Gmail'
@@ -597,11 +767,45 @@ export function InboxPage() {
           )}
         </section>
         {selected ? (
-          <Thread key={selected.id} id={selected.id} simulated={s?.transport === 'Simulated'} />
+          <Thread
+            key={selected.id}
+            id={selected.id}
+            simulated={s?.transport === 'Simulated'}
+            onDeleted={async () => {
+              setParams({})
+              await refresh()
+            }}
+          />
         ) : (
           <Empty>Your invoice conversations appear here.</Empty>
         )}
       </div>
+      {confirmClearAll && (
+        <Modal title="Clear all inbox chats?" onClose={() => setConfirmClearAll(false)}>
+          <p>
+            This permanently deletes all {rows.length}{' '}
+            {rows.length === 1 ? 'conversation' : 'conversations'}, messages, pending drafts and
+            open inbox reviews. Your invoices and payment records stay intact.
+          </p>
+          <div className="form-actions">
+            <button type="button" onClick={() => setConfirmClearAll(false)}>
+              Cancel
+            </button>
+            <Button
+              kind="danger"
+              onClick={async () => {
+                const res = await api('/inbox', 'DELETE')
+                setConfirmClearAll(false)
+                setParams({})
+                notify(`Cleared ${res.cleared} ${res.cleared === 1 ? 'conversation' : 'conversations'}.`)
+                await refresh()
+              }}
+            >
+              <Trash2 size={15} /> Clear all chats
+            </Button>
+          </div>
+        </Modal>
+      )}
     </>
   )
 }

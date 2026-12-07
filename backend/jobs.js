@@ -88,6 +88,10 @@ export function startJobs() {
         "INSERT IGNORE INTO followup_tasks(business_id,invoice_id,kind,due,detail,task_key) SELECT e.business_id,e.invoice_id,'Clarification',?, 'Interrupted reply analysis needs owner review.',CONCAT('analysis:',e.id) FROM emails e JOIN agent_runs r ON r.email_id=e.id WHERE e.analysis='Review' AND r.state='Failed' AND r.summary LIKE 'Interrupted run.%'",
         [today()],
       )
+      await query('DELETE FROM upload_batches WHERE expires_at < UTC_TIMESTAMP()')
+      await query(
+        "DELETE FROM documents WHERE invoice_id IS NULL AND kind='Original' AND created_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 2 HOUR) AND NOT EXISTS (SELECT 1 FROM upload_batch_files ubf WHERE ubf.document_id = documents.id)",
+      )
       for (const b of await query('SELECT id,mailbox,demo FROM businesses')) {
         if (
           !b.demo &&
