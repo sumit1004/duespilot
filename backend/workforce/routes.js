@@ -666,6 +666,7 @@ api.post(
   },
 )
 export default api
+import {operationsTick,maintainOperations} from '../operations.js'
 export function startWorkforceJobs() {
   let running = false,
     stopping = false
@@ -677,11 +678,13 @@ export function startWorkforceJobs() {
         "UPDATE workforce_notification_recipients SET state='Delivery uncertain',detail='Interrupted submission. Check provider records.' WHERE state='Processing' AND updated_at<UTC_TIMESTAMP()-INTERVAL 5 MINUTE",
       )
       await cleanupExpiredWorkforceAttachments()
+      await maintainOperations().catch(e=>console.error('Operations maintenance failed',e.code||e.name))
       for (const { business_id: b } of await query(
         'SELECT business_id FROM workforce_settings WHERE autopilot=1 AND paused=0',
       )) {
         try {
           await tickRules(b)
+          await operationsTick(b)
         } catch (e) {
           console.error('Workforce rules check failed for workspace', b, e.code || e.name)
         }

@@ -10,6 +10,7 @@ import { runAgent } from './agent.js'
 import { upload } from './files.js'
 import { normalizeEmailContent, detectAutomatedEmail, isClosingAcknowledgementOnly } from './normalize.js'
 import { getEffectiveRecoveryMode, evaluateCommunicationPolicy } from './policy.js'
+import { isSessionReady, sendWhatsAppWebMessage } from './workforce/whatsappWeb.js'
 const auth = () => ({ user: env.EMAIL_USER, pass: env.EMAIL_APP_PASSWORD })
 const smtp = () =>
   nodemailer.createTransport({
@@ -139,16 +140,30 @@ async function validateDraft(db, b, d) {
       'Invoice changed or reminders are paused.',
     )
   }
-  requireThat(
-    i.email === d.address && mode(s) === d.transport,
-    409,
-    'Recipient or transport changed. Generate a new draft.',
-  )
+  const isWhatsApp = d.transport === 'WhatsApp' || d.channel === 'whatsapp'
+  if (isWhatsApp) {
+    requireThat(
+      i.buyer_phone && i.whatsapp_consent && d.address === i.buyer_phone,
+      409,
+      'Buyer WhatsApp number or consent changed. Generate a new draft.',
+    )
+    requireThat(
+      isSessionReady(b),
+      409,
+      'WhatsApp is disconnected. Connect WhatsApp in Workforce → Notifications before sending.',
+    )
+  } else {
+    requireThat(
+      i.email === d.address && mode(s) === d.transport,
+      409,
+      'Recipient or transport changed. Generate a new draft.',
+    )
+  }
   if (d.kind === 'Reminder') {
     const blocked = reminderBlock(i, s)
     requireThat(!blocked, 409, blocked)
   }
-  checkLive(s, i.email)
+  if (!isWhatsApp) checkLive(s, i.email)
   let attachment
   if (d.document_id) {
     attachment = await one(
@@ -255,6 +270,7 @@ async function submitApprovalInternal(b, id, version, makeTransport = smtp, opts
         settings: s,
         invoice: invLocked,
         kind: d.kind,
+        channel: d.transport === 'WhatsApp' ? 'whatsapp' : 'gmail',
         subject: d.subject,
         body: d.body,
         recipient: d.address,
@@ -297,55 +313,79 @@ async function submitApprovalInternal(b, id, version, makeTransport = smtp, opts
         paymentLink?.short_url && !d.body.includes(paymentLink.short_url)
           ? `${d.body}\n\nPay online securely via Razorpay: ${paymentLink.short_url}`
           : d.body
-      const htmlBody = buildPaymentEmailHtml(s, i, d.body, paymentLink)
-      const sent = await makeTransport().sendMail({
-        from: env.EMAIL_USER,
-        to: i.email,
-        subject: d.subject,
-        text: plainText,
-        ...(htmlBody ? { html: htmlBody } : {}),
-        messageId: msgId,
-        ...(inReplyTo ? { inReplyTo, references: threadIds.slice(-10) } : {}),
-        attachments: attachment
-          ? [
-              {
-                filename: attachment.name,
-                content: attachment.bytes,
-                contentType: attachment.mime,
-              },
-            ]
-          : [],
-      })
-      requireThat(
-        sent.accepted?.some((a) => String(a).toLowerCase() === i.email),
-        502,
-        'SMTP did not accept the message.',
-      )
-      const response = String(sent.response).slice(0, 500)
+      const isWhatsApp = d.transport === 'WhatsApp' || d.channel === 'whatsapp'
+      let storedMsgId = msgId
+      let responseText = ''
+      let providerId = null
+      let extChatId = null
+
+      if (isWhatsApp) {
+        const waId = await sendWhatsAppWebMessage(b, {
+          toMobile: i.buyer_phone,
+          text: plainText,
+          attachment: attachment
+            ? { name: attachment.name, mime: attachment.mime, data: attachment.bytes }
+            : null,
+        })
+        storedMsgId = 'wa:' + waId
+        providerId = waId
+        responseText = 'WhatsApp submitted: ' + waId
+        extChatId = String(i.buyer_phone || '').replace(/\D/g, '') + '@c.us'
+      } else {
+        const htmlBody = buildPaymentEmailHtml(s, i, d.body, paymentLink)
+        const sent = await makeTransport().sendMail({
+          from: env.EMAIL_USER,
+          to: i.email,
+          subject: d.subject,
+          text: plainText,
+          ...(htmlBody ? { html: htmlBody } : {}),
+          messageId: msgId,
+          ...(inReplyTo ? { inReplyTo, references: threadIds.slice(-10) } : {}),
+          attachments: attachment
+            ? [
+                {
+                  filename: attachment.name,
+                  content: attachment.bytes,
+                  contentType: attachment.mime,
+                },
+              ]
+            : [],
+        })
+        requireThat(
+          sent.accepted?.some((a) => String(a).toLowerCase() === i.email),
+          502,
+          'SMTP did not accept the message.',
+        )
+        storedMsgId = sent.messageId || msgId
+        responseText = String(sent.response).slice(0, 500)
+      }
+
       const state = 'Accepted'
       const deliveryMode = opts.isAutomatic ? 'Automatic' : 'Manual'
       await query(
-        'INSERT INTO emails(business_id,invoice_id,direction,transport,address,subject,body,normalized_body,message_id,document_id,processing_source,delivery_mode,approval_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        'INSERT INTO emails(business_id,invoice_id,direction,transport,address,subject,body,normalized_body,message_id,document_id,processing_source,delivery_mode,approval_id,provider_status,external_chat_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
         [
           b,
           i.id,
           'Outgoing',
-          d.transport,
-          i.email,
+          isWhatsApp ? 'WhatsApp' : d.transport,
+          isWhatsApp ? i.buyer_phone : i.email,
           d.subject,
           plainText,
           plainText,
-          sent.messageId || msgId,
+          storedMsgId,
           d.document_id,
           d.processing_source || 'AI',
           deliveryMode,
           id,
+          isWhatsApp ? 'Submitted' : 'Accepted',
+          extChatId,
         ],
         db,
       )
       await query(
-        'UPDATE approvals SET state=?,smtp_result=?,delivery_mode=? WHERE business_id=? AND id=?',
-        [state, response, deliveryMode, b, id],
+        'UPDATE approvals SET state=?,smtp_result=?,delivery_mode=?,provider_message_id=?,provider_status=? WHERE business_id=? AND id=?',
+        [state, responseText, deliveryMode, providerId, isWhatsApp ? 'Submitted' : 'Accepted', b, id],
         db,
       )
       if (d.in_reply_to_email_id) {
@@ -360,10 +400,16 @@ async function submitApprovalInternal(b, id, version, makeTransport = smtp, opts
         db,
         b,
         i.id,
-        opts.isAutomatic ? 'email_auto_sent' : 'email_approved',
         opts.isAutomatic
-          ? `Automatically sent (${d.kind}) email via Gmail SMTP (${d.processing_source || 'Policy'}).`
-          : 'Approved email accepted by Gmail SMTP.',
+          ? isWhatsApp
+            ? 'whatsapp_auto_sent'
+            : 'email_auto_sent'
+          : isWhatsApp
+            ? 'whatsapp_approved'
+            : 'email_approved',
+        opts.isAutomatic
+          ? `Automatically sent (${d.kind}) via ${isWhatsApp ? 'WhatsApp' : 'Gmail SMTP'} (${d.processing_source || 'Policy'}).`
+          : `Approved ${isWhatsApp ? 'WhatsApp message submitted' : 'email accepted by Gmail SMTP'}.`,
       )
       return { state, deliveryMode }
     })
@@ -398,13 +444,34 @@ export async function dispatchAutomaticApproval(b, id, makeTransport = smtp) {
 export async function sendManualEmail(
   b,
   invoiceId,
-  { subject, body, attachOriginal = false, includePaymentLink = false, makeTransport = smtp },
+  {
+    subject,
+    body,
+    channel = 'gmail',
+    attachOriginal = false,
+    includePaymentLink = false,
+    makeTransport = smtp,
+  },
 ) {
   const s = await settings(b)
   const i = await invoice(b, invoiceId)
   requireThat(!i.archived, 409, 'Invoice is archived.')
-  requireThat(mode(s) === 'Gmail', 409, 'Connect your business Gmail mailbox first.')
-  checkLive(s, i.email)
+  const isWa = channel === 'whatsapp'
+  if (isWa) {
+    requireThat(
+      i.buyer_phone && i.whatsapp_consent,
+      422,
+      'Buyer WhatsApp number and consent are required.',
+    )
+    requireThat(
+      isSessionReady(b),
+      409,
+      'WhatsApp is disconnected. Connect WhatsApp in Workforce → Notifications first.',
+    )
+  } else {
+    requireThat(mode(s) === 'Gmail', 409, 'Connect your business Gmail mailbox first.')
+    checkLive(s, i.email)
+  }
 
   let attachment = null
   if (attachOriginal) {
@@ -423,18 +490,25 @@ export async function sendManualEmail(
   const cleanBody = String(body || '').trim()
   const approvalInsert = await tx(async (db) => {
     const r = await query(
-      "INSERT INTO approvals(business_id,invoice_id,kind,address,subject,body,reason,document_id,payment_link_id,balance,transport,delivery_mode,processing_source,policy_decision,policy_reason) VALUES(?,?,'Clarification',?,?,?,?,?,?,?,?, 'Manual','Owner','manual_compose','Direct manual email composed by owner.')",
+      "INSERT INTO approvals(business_id,invoice_id,kind,address,subject,body,reason,document_id,payment_link_id,balance,transport,channel,recipient_phone,delivery_mode,processing_source,policy_decision,policy_reason) VALUES(?,?,'Clarification',?,?,?,?,?,?,?,?,?,?,'Manual','Owner','manual_compose',?)",
       [
         b,
         i.id,
-        i.email,
-        String(subject || '').trim(),
+        isWa ? i.buyer_phone : i.email,
+        String(subject || `WhatsApp message · ${i.number}`).trim(),
         cleanBody,
-        'Manual email sent by owner from conversation composer.',
+        isWa
+          ? 'Manual WhatsApp message sent by owner from conversation composer.'
+          : 'Manual email sent by owner from conversation composer.',
         attachment?.id || null,
         paymentLink?.id || null,
         i.outstanding,
-        mode(s),
+        isWa ? 'WhatsApp' : mode(s),
+        isWa ? 'whatsapp' : 'gmail',
+        isWa ? i.buyer_phone : null,
+        isWa
+          ? 'Direct manual WhatsApp message composed by owner.'
+          : 'Direct manual email composed by owner.',
       ],
       db,
     )
@@ -463,10 +537,27 @@ export async function persistIncoming(
   db,
   b,
   id,
-  { address, subject, body, html = '', headers = {}, messageId, transport, at, attachments = [] },
+  {
+    address,
+    subject,
+    body,
+    html = '',
+    headers = {},
+    messageId,
+    transport,
+    at,
+    attachments = [],
+    externalChatId = null,
+    forceSkipAnalysis = false,
+  },
 ) {
   const i = await invoice(b, id, db, true)
-  requireThat(i.email === address, 409, 'Buyer contact changed.')
+  const isWa = transport === 'WhatsApp'
+  requireThat(
+    isWa ? i.buyer_phone === address : i.email === address,
+    409,
+    'Buyer contact changed.',
+  )
   const exists = await one(
     'SELECT id FROM emails WHERE business_id=? AND message_id=?',
     [b, messageId],
@@ -475,7 +566,9 @@ export async function persistIncoming(
   if (exists) return null
 
   const norm = normalizeEmailContent({ body, html })
-  const autoInfo = detectAutomatedEmail({ subject, body: norm.cleanText || body, address, headers })
+  const autoInfo = isWa
+    ? { automated: false }
+    : detectAutomatedEmail({ subject, body: norm.cleanText || body, address, headers })
   const priorAck = await one(
     "SELECT id FROM approvals WHERE business_id=? AND invoice_id=? AND kind='Acknowledgement' AND state='Accepted' LIMIT 1",
     [b, id],
@@ -485,7 +578,7 @@ export async function persistIncoming(
     isClosingAcknowledgementOnly(norm.cleanText) && (Boolean(priorAck) || i.financial === 'Paid')
 
   const skipAnalysis =
-    i.financial === 'Paid' || i.archived || autoInfo.automated || closingOnly
+    Boolean(forceSkipAnalysis) || i.financial === 'Paid' || i.archived || autoInfo.automated || closingOnly
   const analysisVal = skipAnalysis ? 'Done' : 'Pending'
   const procStatus = autoInfo.automated || closingOnly
     ? 'Processed'
@@ -495,7 +588,7 @@ export async function persistIncoming(
   const procSource = autoInfo.automated || closingOnly ? 'Policy' : null
 
   const r = await query(
-    "INSERT INTO emails(business_id,invoice_id,direction,transport,address,subject,body,normalized_body,quoted_body,headers_json,message_id,created_at,analysis,processing_status,processing_source,is_read) VALUES(?,?,'Incoming',?,?,?,?,?,?,?,?,?,?,?,?,0)",
+    "INSERT INTO emails(business_id,invoice_id,direction,transport,address,subject,body,normalized_body,quoted_body,headers_json,message_id,created_at,analysis,processing_status,processing_source,is_read,provider_status,external_chat_id) VALUES(?,?,'Incoming',?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)",
     [
       b,
       id,
@@ -511,6 +604,8 @@ export async function persistIncoming(
       analysisVal,
       procStatus,
       procSource,
+      isWa ? 'Received' : null,
+      externalChatId ? String(externalChatId).slice(0, 64) : null,
     ],
     db,
   )

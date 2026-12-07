@@ -30,11 +30,46 @@ export const email = z
   .email()
   .max(254)
   .transform((s) => s.toLowerCase())
+
+export function normalizePhoneNumber(raw) {
+  let n = String(raw ?? '').trim().replace(/[\s()-]/g, '')
+  if (!n) return ''
+  if (/^0[6-9]\d{9}$/.test(n)) n = n.slice(1)
+  if (/^[6-9]\d{9}$/.test(n)) n = '+91' + n
+  else if (/^91[6-9]\d{9}$/.test(n)) n = '+' + n
+  else if (n.startsWith('00')) n = '+' + n.slice(2)
+  return n
+}
+
+export function isValidPhoneNumber(normalized) {
+  if (!normalized) return true
+  if (!/^\+[1-9]\d{7,14}$/.test(normalized)) return false
+  if (normalized.startsWith('+91') && !/^\+91[6-9]\d{9}$/.test(normalized)) return false
+  return true
+}
+
+export const phoneSchema = z
+  .union([z.string(), z.number()])
+  .transform((v) => normalizePhoneNumber(v))
+  .refine(
+    (n) => isValidPhoneNumber(n),
+    'Enter a valid phone number (e.g. +919876543210 or 10-digit Indian mobile).',
+  )
+
+export const channelSchema = z.enum(['gmail', 'whatsapp', 'both'])
+
 export const invoiceSchema = z
   .object({
     number: z.string().trim().min(1).max(64),
     buyer: z.string().trim().min(1).max(150),
     email,
+    phone: phoneSchema.optional().default(''),
+    whatsapp_consent: z
+      .union([z.boolean(), z.number(), z.string()])
+      .transform((v) => v === true || v === 1 || /^(true|yes|1)$/i.test(String(v ?? '').trim()))
+      .optional()
+      .default(false),
+    preferred_channel: channelSchema.optional().default('gmail'),
     issued: date,
     due: date,
     total: money,
@@ -52,6 +87,10 @@ export const invoiceSchema = z
   .refine((v) => cents(v.total) > 0n && cents(v.opening_paid) <= cents(v.total), {
     message: 'Check the total and previously paid amount.',
     path: ['total'],
+  })
+  .refine((v) => v.preferred_channel === 'gmail' || (Boolean(v.phone) && Boolean(v.whatsapp_consent)), {
+    message: 'A valid buyer WhatsApp number and consent are required for WhatsApp communication.',
+    path: ['phone'],
   })
 export const password = z
   .string()

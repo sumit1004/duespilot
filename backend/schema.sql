@@ -44,8 +44,12 @@ CREATE TABLE IF NOT EXISTS buyers (
   business_id INT UNSIGNED NOT NULL,
   name VARCHAR(150) NOT NULL,
   email VARCHAR(254) NOT NULL,
+  phone VARCHAR(24) NULL,
+  whatsapp_consent TINYINT(1) NOT NULL DEFAULT 0,
+  preferred_channel ENUM('gmail','whatsapp','both') NOT NULL DEFAULT 'gmail',
   UNIQUE KEY(id,business_id),
   INDEX(business_id,email),
+  INDEX idx_buyers_phone (business_id,phone),
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -119,7 +123,7 @@ CREATE TABLE IF NOT EXISTS emails (
   business_id INT UNSIGNED NOT NULL,
   invoice_id INT UNSIGNED NOT NULL,
   direction ENUM('Incoming','Outgoing') NOT NULL,
-  transport ENUM('Simulated','Gmail') NOT NULL,
+  transport ENUM('Simulated','Gmail','WhatsApp') NOT NULL,
   address VARCHAR(254) NOT NULL,
   subject VARCHAR(250) NOT NULL,
   body TEXT NOT NULL,
@@ -134,6 +138,9 @@ CREATE TABLE IF NOT EXISTS emails (
   delivery_mode VARCHAR(16) NULL,
   approval_id INT UNSIGNED NULL,
   is_read TINYINT(1) NOT NULL DEFAULT 1,
+  provider_status VARCHAR(32) NULL,
+  provider_detail VARCHAR(300) NULL,
+  external_chat_id VARCHAR(64) NULL,
   UNIQUE KEY(business_id,message_id),
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   FOREIGN KEY (invoice_id,business_id) REFERENCES invoices(id,business_id) ON DELETE CASCADE
@@ -161,7 +168,11 @@ CREATE TABLE IF NOT EXISTS approvals (
   balance DECIMAL(14,2) NOT NULL,
   version INT NOT NULL DEFAULT 1,
   state ENUM('Pending','Sending','Accepted','Simulated','Rejected','Cancelled','Uncertain') NOT NULL DEFAULT 'Pending',
-  transport ENUM('Simulated','Gmail') NOT NULL,
+  transport ENUM('Simulated','Gmail','WhatsApp') NOT NULL,
+  channel ENUM('gmail','whatsapp') NOT NULL DEFAULT 'gmail',
+  recipient_phone VARCHAR(24) NULL,
+  provider_message_id VARCHAR(255) NULL,
+  provider_status VARCHAR(32) NULL,
   smtp_result VARCHAR(500),
   delivery_mode ENUM('Manual','Automatic') NOT NULL DEFAULT 'Manual',
   processing_source VARCHAR(32) NOT NULL DEFAULT 'AI',
@@ -413,7 +424,7 @@ CREATE TABLE IF NOT EXISTS payment_reconciliations (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE OR REPLACE VIEW invoice_balances AS
-SELECT i.*, b.name buyer, b.email,
+SELECT i.*, b.name buyer, b.email, b.phone buyer_phone, b.whatsapp_consent, b.preferred_channel,
  COALESCE(p.verified,0.00) verified,
  COALESCE(p.razorpay_verified,0.00) razorpay_verified,
  COALESCE(p.manual_verified,0.00) manual_verified,

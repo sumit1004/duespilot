@@ -276,6 +276,37 @@ export function renderEmailTemplate(templateKey, ctx = {}) {
       }
     }
 
+    case 'balance_enquiry': {
+      const subject = hi
+        ? `चालान ${invNo} बकाया विवरण — INR ${formatInr(outstanding)}`
+        : `Outstanding Balance Summary: Invoice ${invNo} — INR ${formatInr(outstanding)}`
+      const lines = hi
+        ? [
+            `प्रिय ${buyer},`,
+            '',
+            `आपके अनुरोध के अनुसार, चालान ${invNo} (देय तिथि: ${ctx.dueDate || '-'}) पर वर्तमान सत्यापित बकाया राशि INR ${formatInr(outstanding)} है।`,
+            ...linkLines,
+            ...(testLine ? ['', testLine] : []),
+            '',
+            ...signOff,
+          ]
+        : [
+            `Dear ${buyer},`,
+            '',
+            `As per our verified ledger, the current outstanding balance on Invoice ${invNo} (due ${ctx.dueDate || '-'}) is INR ${formatInr(outstanding)}.`,
+            ...linkLines,
+            ...(testLine ? ['', testLine] : []),
+            '',
+            ...signOff,
+          ]
+      return {
+        kind: 'Clarification',
+        subject,
+        body: lines.join('\n').slice(0, 6000),
+        reason: `Answer buyer balance enquiry from verified ledger (INR ${formatInr(outstanding)}).`,
+      }
+    }
+
     default: {
       return {
         kind: 'Clarification',

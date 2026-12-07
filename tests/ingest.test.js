@@ -222,4 +222,20 @@ test('Test S & edge cases: missing opening_paid, ambiguous dates, outstanding-on
     () => detectFileFormat(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), 'image.csv'),
     /not a valid CSV/,
   )
+
+  // Buyer WhatsApp fields normalize cleanly and existing/empty rows default to gmail
+  const csvWithWa =
+    'invoice_number,buyer_name,buyer_email,buyer_phone,whatsapp_consent,communication_channel,invoice_date,due_date,invoice_total,opening_paid\n' +
+    'WA-1,Alpha Traders,alpha@example.invalid,9876543210,yes,WhatsApp,2026-01-01,2026-01-10,5000,0\n' +
+    'WA-2,Beta Goods,beta@example.invalid,,,,2026-01-01,2026-01-10,4000,0\n'
+  const outWa = await extractCsvRecords(Buffer.from(csvWithWa), 'wa.csv', 'f3', { allowAI: false })
+  const evalWa = evaluateBatchRecords(outWa.records, [])
+  assert.equal(evalWa[0].phone, '+919876543210')
+  assert.equal(evalWa[0].whatsapp_consent, true)
+  assert.equal(evalWa[0].preferred_channel, 'whatsapp')
+  assert.equal(evalWa[0].status, 'Ready')
+  assert.equal(evalWa[1].phone, '')
+  assert.equal(evalWa[1].whatsapp_consent, false)
+  assert.equal(evalWa[1].preferred_channel, 'gmail')
+  assert.equal(evalWa[1].status, 'Ready')
 })

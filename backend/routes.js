@@ -34,6 +34,7 @@ import {
 import { runAgent, processAiRetryQueue } from './agent.js'
 import { approve, sendConnectionTest, syncInbox, testMailbox, sendManualEmail } from './mail.js'
 import { mode } from './transport.js'
+import { getSessionStatus } from './workforce/whatsappWeb.js'
 import {
   getAiSettingsView,
   testAiConnection,
@@ -120,6 +121,7 @@ async function settingsView(b) {
       (await one('SELECT last_success,error FROM email_sync_state WHERE business_id=?', [b])) ||
       null,
     payment: await getPaymentSettingsView(b),
+    whatsapp: await getSessionStatus(b),
   }
 }
 api.get('/dashboard/summary', async (req, res) => {
@@ -164,6 +166,12 @@ api.get('/dashboard/summary', async (req, res) => {
       reconciliation_issues_count: Number(linkCounts?.reconciliation_issues_count || 0),
     },
     actions: await attention(b),
+    pendingApprovals: await query(
+      `SELECT a.id,a.invoice_id,a.kind,a.address,a.subject,a.body,a.reason,a.transport,a.policy_decision,a.policy_reason,a.version,a.created_at,i.number,i.buyer,i.outstanding,i.is_test
+       FROM approvals a JOIN live_invoice_balances i ON i.id=a.invoice_id
+       WHERE a.business_id=? AND a.state='Pending' ORDER BY a.id DESC LIMIT 40`,
+      [b],
+    ),
     commitments,
     last,
     latest,
@@ -699,6 +707,9 @@ api.post('/invoices/upload/confirm', async (req, res) => {
           number: z.string(),
           buyer: z.string(),
           email: z.string(),
+          phone: z.union([z.string(), z.number()]).optional(),
+          whatsapp_consent: z.union([z.boolean(), z.number(), z.string()]).optional(),
+          preferred_channel: z.string().optional(),
           issued: z.string(),
           due: z.string(),
           total: z.union([z.string(), z.number()]),
@@ -831,6 +842,9 @@ api.post('/invoices/upload/confirm', async (req, res) => {
         number: row.number,
         buyer: row.buyer,
         email: row.email,
+        phone: row.phone || '',
+        whatsapp_consent: Boolean(row.whatsapp_consent),
+        preferred_channel: row.preferred_channel || 'gmail',
         issued: row.issued,
         due: row.due,
         total: row.total,
@@ -1042,8 +1056,16 @@ api.patch('/invoices/:id', async (req, res) => {
       db,
     )
     await query(
-      'UPDATE buyers SET name=?,email=? WHERE business_id=? AND id=?',
-      [v.buyer, v.email, req.b, i.buyer_id],
+      'UPDATE buyers SET name=?,email=?,phone=?,whatsapp_consent=?,preferred_channel=? WHERE business_id=? AND id=?',
+      [
+        v.buyer,
+        v.email,
+        v.phone || null,
+        v.whatsapp_consent ? 1 : 0,
+        v.preferred_channel,
+        req.b,
+        i.buyer_id,
+      ],
       db,
     )
     await cancelDrafts(db, req.b, id)
@@ -1055,6 +1077,38 @@ api.patch('/invoices/:id', async (req, res) => {
         [req.b, id],
         db,
       )
+  })
+  res.json({ ok: true })
+})
+api.patch('/invoices/:id/preferences', async (req, res) => {
+  const { phoneSchema, channelSchema } = await import('./domain.js')
+  const v = z
+    .object({
+      phone: phoneSchema.optional().default(''),
+      whatsapp_consent: z.boolean().optional().default(false),
+      preferred_channel: channelSchema.optional().default('gmail'),
+    })
+    .refine((d) => d.preferred_channel === 'gmail' || (Boolean(d.phone) && d.whatsapp_consent), {
+      message: 'A valid buyer WhatsApp number and consent are required for WhatsApp communication.',
+      path: ['phone'],
+    })
+    .parse(req.body || {})
+  await tx(async (db) => {
+    const i = await editable(db, req.b, req.params.id)
+    requireThat(!i.archived, 409, 'Invoice is archived.')
+    await query(
+      'UPDATE buyers SET phone=?,whatsapp_consent=?,preferred_channel=? WHERE business_id=? AND id=?',
+      [v.phone || null, v.whatsapp_consent ? 1 : 0, v.preferred_channel, req.b, i.buyer_id],
+      db,
+    )
+    await cancelDrafts(db, req.b, i.id, true)
+    await activity(
+      db,
+      req.b,
+      i.id,
+      'buyer_preferences_updated',
+      `Updated communication channel (${v.preferred_channel}${v.phone ? ', ' + v.phone : ''}).`,
+    )
   })
   res.json({ ok: true })
 })
@@ -1328,7 +1382,7 @@ api.get('/inbox', async (req, res) => {
   const rows = await invoices(req.b)
   const s = await settings(req.b)
   const messages = await query(
-    `SELECT e.invoice_id,e.direction,e.body,e.normalized_body,e.created_at,e.processing_status,e.delivery_mode
+    `SELECT e.invoice_id,e.direction,e.transport,e.provider_status,e.body,e.normalized_body,e.created_at,e.processing_status,e.delivery_mode
      FROM emails e
      INNER JOIN (SELECT invoice_id,MAX(id) id FROM emails WHERE business_id=? GROUP BY invoice_id) latest ON e.id=latest.id`,
     [req.b],
@@ -1337,7 +1391,9 @@ api.get('/inbox', async (req, res) => {
     `SELECT invoice_id,
       SUM(CASE WHEN direction='Incoming' AND is_read=0 THEN 1 ELSE 0 END) unread_count,
       SUM(CASE WHEN direction='Outgoing' AND delivery_mode='Automatic' THEN 1 ELSE 0 END) auto_handled_count,
-      SUM(CASE WHEN direction='Incoming' AND processing_status IN ('Failed','Owner review required','Retry scheduled') THEN 1 ELSE 0 END) processing_error_count
+      SUM(CASE WHEN (direction='Incoming' AND processing_status IN ('Failed','Owner review required','Retry scheduled')) OR provider_status='Failed' THEN 1 ELSE 0 END) processing_error_count,
+      SUM(CASE WHEN transport='Gmail' THEN 1 ELSE 0 END) gmail_count,
+      SUM(CASE WHEN transport='WhatsApp' THEN 1 ELSE 0 END) whatsapp_count
      FROM emails WHERE business_id=? GROUP BY invoice_id`,
     [req.b],
   )
@@ -1355,6 +1411,8 @@ api.get('/inbox', async (req, res) => {
           unread_count: Number(cnt.unread_count || 0),
           auto_handled_count: Number(cnt.auto_handled_count || 0),
           processing_error_count: Number(cnt.processing_error_count || 0),
+          gmail_count: Number(cnt.gmail_count || 0),
+          whatsapp_count: Number(cnt.whatsapp_count || 0),
           effective_mode: eff.effectiveMode,
         }
       })
@@ -1368,10 +1426,15 @@ api.get('/inbox', async (req, res) => {
 api.post('/inbox/:id/send', async (req, res) => {
   const v = z
     .object({
-      subject: z.string().trim().min(1).max(250).regex(/^[^\r\n]+$/),
+      channel: z.enum(['gmail', 'whatsapp']).optional().default('gmail'),
+      subject: z.string().trim().max(250).regex(/^[^\r\n]*$/).optional().default(''),
       body: z.string().trim().min(1).max(6000),
       attachOriginal: z.boolean().optional(),
       includePaymentLink: z.boolean().optional(),
+    })
+    .refine((d) => d.channel === 'whatsapp' || d.subject.length > 0, {
+      message: 'Subject is required for emails.',
+      path: ['subject'],
     })
     .parse(req.body || {})
   const result = await sendManualEmail(req.b, req.params.id, v)

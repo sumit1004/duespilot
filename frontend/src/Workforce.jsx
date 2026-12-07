@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react'
+import { Link, useNavigate } from 'react-router-dom'
 import { Upload, Send, Wallet, Plus, Power, MessageCircle, Paperclip, X } from 'lucide-react'
 import {
   api,
@@ -15,7 +16,9 @@ import {
 import './workforce.css'
 const path = '/workforce'
 const fmt = (p) => {const n=BigInt(p);return '₹'+(n/100n).toLocaleString('en-IN')+(n%100n?'.'+String(n%100n).padStart(2,'0'):'')}
+import {OperationsTab} from './Operations'
 const labels = {
+  tasks:'Tasks',attendance:'Attendance',
   workers: 'Workers',
   notifications: 'Notifications',
   payments: 'Payments',
@@ -375,7 +378,7 @@ function Composer({ d, save, close, scheduled = false, onOpenConnections }) {
         {!providerReady && (
           <Notice bad>
             {v.channel === 'whatsapp_web'
-              ? 'WhatsApp is disconnected. Connect WhatsApp by scanning the QR code in Notifications before sending.'
+              ? 'WhatsApp is disconnected. Connect WhatsApp in Settings before sending.'
               : 'Gmail is not connected to this workspace.'}{' '}
             {onOpenConnections && (
               <button
@@ -386,7 +389,7 @@ function Composer({ d, save, close, scheduled = false, onOpenConnections }) {
                   onOpenConnections()
                 }}
               >
-                Connect WhatsApp
+                Open Settings → WhatsApp Connection
               </button>
             )}
           </Notice>
@@ -566,183 +569,18 @@ function Payment({ row, close, save, d }) {
     </Modal>
   )
 }
-function WhatsAppConnectionCard({ d, refresh, notify }) {
-  const [liveWa, setLiveWa] = useState(null)
-  const [busy, setBusy] = useState(false)
-  const [err, setErr] = useState('')
-  const wa = liveWa || d.whatsapp || {}
-  const polling = ['initializing', 'qr_ready', 'authenticating'].includes(wa.status)
-
-  useEffect(() => {
-    setLiveWa(d.whatsapp || null)
-  }, [d.whatsapp])
-
-  useEffect(() => {
-    if (!polling) return
-    let active = true
-    const timer = setInterval(async () => {
-      try {
-        const st = await api('/workforce/whatsapp/status')
-        if (!active) return
-        setLiveWa(st)
-        if (st.connected) {
-          await refresh()
-          notify('WhatsApp connected.')
-        }
-      } catch {}
-    }, 2000)
-    return () => {
-      active = false
-      clearInterval(timer)
-    }
-  }, [polling, refresh, notify])
-
-  const statusLabel = wa.connected
-    ? 'Connected'
-    : wa.status === 'qr_ready'
-      ? 'Scan QR code'
-      : wa.status === 'initializing'
-        ? 'Connecting...'
-        : wa.status === 'authenticating'
-          ? 'Authenticating...'
-          : wa.status === 'auth_failure'
-            ? 'Authentication failed'
-            : wa.status === 'error'
-              ? 'Session error'
-              : 'Disconnected'
-  const statusClass = wa.connected
-    ? 'ok'
-    : ['auth_failure', 'error'].includes(wa.status)
-      ? 'bad'
-      : 'warn'
-
-  async function handleConnect() {
-    setBusy(true)
-    setErr('')
-    try {
-      const res = await api('/workforce/whatsapp/connect', 'POST', {})
-      if (res.whatsapp) setLiveWa(res.whatsapp)
-      await refresh()
-    } catch (e) {
-      setErr(e.message)
-      notify(e.message, true)
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function handleDisconnect() {
-    setBusy(true)
-    setErr('')
-    try {
-      const res = await api('/workforce/whatsapp/disconnect', 'POST', {})
-      if (res.whatsapp) setLiveWa(res.whatsapp)
-      await refresh()
-      notify('WhatsApp disconnected.')
-    } catch (e) {
-      setErr(e.message)
-      notify(e.message, true)
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <section className="card">
-      <div className="wf-conn-head">
-        <div className="wf-wa-head">
-          <span className="wf-wa-icon">
-            <MessageCircle size={18} />
-          </span>
-          <div>
-            <h2>Connect WhatsApp</h2>
-            <small>{wa.sessionState || statusLabel}</small>
-          </div>
-        </div>
-        <span className={'wf-pill ' + statusClass}>{statusLabel}</span>
-      </div>
-
-      {wa.connected ? (
-        <div className="wf-conn-meta">
-          <div>
-            <span>Connected account</span>
-            {wa.accountName || 'Linked WhatsApp account'}
-          </div>
-          <div>
-            <span>Phone number</span>
-            {wa.phoneNumber || 'Connected'}
-          </div>
-          <div>
-            <span>Status</span>
-            Connected
-          </div>
-          <div>
-            <span>Session status</span>
-            {wa.sessionState || 'Ready'}
-          </div>
-        </div>
-      ) : (
-        <p style={{ marginTop: 10 }}>
-          Link your WhatsApp account to send worker notifications and attachments automatically.
-        </p>
-      )}
-
-      {(err || wa.lastError) && <Notice bad>{err || wa.lastError}</Notice>}
-
-      <div className="buttons">
-        {!wa.connected ? (
-          <Button kind="primary" disabled={busy || polling} onClick={handleConnect}>
-            {polling ? 'Waiting for QR scan...' : 'Connect WhatsApp'}
-          </Button>
-        ) : (
-          <Button disabled={busy} onClick={handleDisconnect}>
-            Disconnect
-          </Button>
-        )}
-        {polling && (
-          <Button disabled={busy} onClick={handleDisconnect}>
-            Cancel
-          </Button>
-        )}
-      </div>
-
-      {!wa.connected && wa.qrDataUrl && (
-        <div className="wf-qr-wrap">
-          <img
-            className="wf-qr-img"
-            src={wa.qrDataUrl}
-            alt="WhatsApp authentication QR code"
-          />
-          <div>
-            <ol className="wf-help-steps">
-              <li>Open WhatsApp on your phone.</li>
-              <li>Open Linked Devices.</li>
-              <li>Scan the QR code.</li>
-            </ol>
-            {wa.qrExpiresInSeconds > 0 && (
-              <small>QR refreshes automatically if it expires ({wa.qrExpiresInSeconds}s).</small>
-            )}
-          </div>
-        </div>
-      )}
-
-      {wa.unofficialNotice && (
-        <p style={{ marginTop: 12 }}>
-          <small>{wa.unofficialNotice}</small>
-        </p>
-      )}
-    </section>
-  )
-}
-
-export function Workforce() {
+export function Workforce({ section = 'workers' }) {
   const { data: d, error, refresh } = useData(path, true),
     { notify } = useApp(),
-    [tab, go] = useState('workers'),
+    nav = useNavigate(),
+    [tab, go] = useState(section || 'workers'),
     [modal, set] = useState(''),
     [row, select] = useState(null),
     [find, search] = useState(''),
     [instruction, type] = useState('')
+  useEffect(() => {
+    go(section || 'workers')
+  }, [section])
   useEffect(() => {
     if (!d?.deliveries?.some((x) => ['Queued', 'Processing'].includes(x.state))) return
     const timer = setInterval(() => {
@@ -847,6 +685,7 @@ export function Workforce() {
           </button>
         ))}
       </nav>
+      {['tasks','attendance'].includes(tab)&&<OperationsTab tab={tab} workers={d.workers}/>}
       {tab === 'workers' && (
         <section className="card tablecard">
           <div className="toolbar">
@@ -911,7 +750,31 @@ export function Workforce() {
       )}
       {tab === 'notifications' && (
         <>
-          <WhatsAppConnectionCard d={d} refresh={refresh} notify={notify} />
+          <section className="card">
+            <div className="wf-conn-head">
+              <div className="wf-wa-head">
+                <span className="wf-wa-icon">
+                  <MessageCircle size={18} />
+                </span>
+                <div>
+                  <strong>Shared WhatsApp Connection</strong>{' '}
+                  <span className={'wf-pill ' + (d.whatsapp?.connected ? 'ok' : 'warn')}>
+                    {d.whatsapp?.connected ? 'Connected' : 'Disconnected'}
+                  </span>
+                  <div>
+                    <small>
+                      {d.whatsapp?.connected
+                        ? `${d.whatsapp.accountName || 'Linked'} ${d.whatsapp.phoneNumber || ''} · Shared across Worker Notifications & Buyer Recovery.`
+                        : 'Connect your workspace WhatsApp Web session in Settings to send automatic notifications.'}
+                    </small>
+                  </div>
+                </div>
+              </div>
+              <Link className="btn" to="/app/settings#whatsapp">
+                {d.whatsapp?.connected ? 'Manage in Settings' : 'Settings → WhatsApp Connection'}
+              </Link>
+            </div>
+          </section>
           <div className="buttons" style={{ marginBottom: 16 }}>
             <Button kind="primary" onClick={() => open('compose')}>
               <Send size={15} />
@@ -1184,7 +1047,7 @@ export function Workforce() {
         <Composer
           {...{ d, save, close }}
           scheduled={modal === 'schedule'}
-          onOpenConnections={() => go('notifications')}
+          onOpenConnections={() => nav('/app/settings#whatsapp')}
         />
       )}{' '}
       {modal === 'payment' && <Payment {...{ d, row, save, close }} />}

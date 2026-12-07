@@ -8,6 +8,8 @@ import {
   describe,
   reminderBlock,
   invoiceSchema,
+  normalizePhoneNumber,
+  isValidPhoneNumber,
 } from '../backend/domain.js'
 import { matchMessage } from '../backend/mail.js'
 import { mode, permitted } from '../backend/transport.js'
@@ -94,3 +96,30 @@ test('opening balance requires explicit confirmation and paid amount', () => {
 })
 test('legacy demo cannot use Gmail', () =>
   assert.equal(mode({ demo: 1, mailbox: process.env.EMAIL_USER }), 'Email not connected'))
+
+test('buyer phone normalization validates E.164 and Indian numbers cleanly', () => {
+  assert.equal(normalizePhoneNumber('98765 43210'), '+919876543210')
+  assert.equal(normalizePhoneNumber('09876543210'), '+919876543210')
+  assert.equal(normalizePhoneNumber('+1 415 555 0199'), '+14155550199')
+  assert.equal(isValidPhoneNumber(normalizePhoneNumber('invalid-phone')), false)
+  assert.equal(isValidPhoneNumber('+919876543210'), true)
+  assert.equal(isValidPhoneNumber('123'), false)
+  const base = {
+    number: 'WA-INV-1',
+    buyer: 'Test Buyer',
+    email: 'buyer@example.invalid',
+    issued: '2026-01-01',
+    due: '2026-01-10',
+    total: '100',
+    opening_paid: '0',
+    confirmed: true,
+    phone: '9876543210',
+    whatsapp_consent: true,
+    preferred_channel: 'whatsapp',
+  }
+  const parsed = invoiceSchema.safeParse(base)
+  assert.equal(parsed.success, true)
+  assert.equal(parsed.data.phone, '+919876543210')
+  assert.equal(parsed.data.preferred_channel, 'whatsapp')
+  assert.equal(invoiceSchema.safeParse({ ...base, phone: '', preferred_channel: 'whatsapp' }).success, false)
+})

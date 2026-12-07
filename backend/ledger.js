@@ -94,8 +94,8 @@ export async function reminder(db, b, id, due) {
 export async function createInvoice(db, b, input) {
   const v = invoiceSchema.parse(input)
   const buyer = await query(
-    'INSERT INTO buyers(business_id,name,email) VALUES(?,?,?)',
-    [b, v.buyer, v.email],
+    'INSERT INTO buyers(business_id,name,email,phone,whatsapp_consent,preferred_channel) VALUES(?,?,?,?,?,?)',
+    [b, v.buyer, v.email, v.phone || null, v.whatsapp_consent ? 1 : 0, v.preferred_channel],
     db,
   )
   const { insertId: id } = await query(

@@ -26,6 +26,9 @@ const initial = {
   number: '',
   buyer: '',
   email: '',
+  phone: '',
+  whatsapp_consent: false,
+  preferred_channel: 'gmail',
   issued: '',
   due: '',
   total: '',
@@ -70,6 +73,9 @@ function recomputeClientBatch(rawRecords, existingNumbers = []) {
     const number = String(rec.number ?? '').trim()
     const buyer = String(rec.buyer ?? '').trim()
     const email = String(rec.email ?? '').trim().toLowerCase()
+    const phone = String(rec.phone ?? '').trim()
+    const whatsapp_consent = Boolean(rec.whatsapp_consent)
+    const preferred_channel = rec.preferred_channel || 'gmail'
     const issued = String(rec.issued ?? '').trim()
     const due = String(rec.due ?? '').trim()
     const total = String(rec.total ?? '').trim()
@@ -109,6 +115,9 @@ function recomputeClientBatch(rawRecords, existingNumbers = []) {
 
     if (currency !== 'INR') {
       errors.currency = `Currency "${currency}" is not supported. Only INR invoices are supported.`
+    }
+    if (preferred_channel !== 'gmail' && (!phone || !whatsapp_consent)) {
+      errors.phone = 'WhatsApp number and consent are required for WhatsApp communication.'
     }
 
     let duplicate = null
@@ -190,7 +199,17 @@ function uploadBatchWithProgress(formData, csrfToken, onUploadProgress, onProces
 }
 
 function ManualInvoiceForm({ existing, onBack, onClose, onSaved }) {
-  const [v, set] = useState(existing ? { ...existing, currency: 'INR' } : initial),
+  const [v, set] = useState(
+      existing
+        ? {
+            ...existing,
+            phone: existing.buyer_phone || existing.phone || '',
+            whatsapp_consent: Boolean(existing.whatsapp_consent),
+            preferred_channel: existing.preferred_channel || 'gmail',
+            currency: 'INR',
+          }
+        : initial,
+    ),
     [confirmed, confirm] = useState(false),
     [busy, wait] = useState(false),
     [error, err] = useState('')
@@ -204,7 +223,14 @@ function ManualInvoiceForm({ existing, onBack, onClose, onSaved }) {
       const result = await api(
         existing ? '/invoices/' + existing.id : '/invoices',
         existing ? 'PATCH' : 'POST',
-        { ...v, is_test: Boolean(v.is_test), confirmed },
+        {
+          ...v,
+          phone: v.phone || '',
+          whatsapp_consent: Boolean(v.whatsapp_consent),
+          preferred_channel: v.preferred_channel || 'gmail',
+          is_test: Boolean(v.is_test),
+          confirmed,
+        },
       )
       await onSaved(result.id || existing?.id)
       onClose()
@@ -255,6 +281,25 @@ function ManualInvoiceForm({ existing, onBack, onClose, onSaved }) {
               max={key === 'opening_paid' ? v.total : undefined}
             />
           ))}
+          <Field label="Buyer WhatsApp number (optional)">
+            <input
+              type="tel"
+              value={v.phone || ''}
+              placeholder="+919876543210"
+              onChange={(e) => put('phone', e.target.value)}
+            />
+          </Field>
+          <Field label="Communication channel">
+            <select
+              aria-label="Communication channel"
+              value={v.preferred_channel || 'gmail'}
+              onChange={(e) => put('preferred_channel', e.target.value)}
+            >
+              <option value="gmail">Gmail only</option>
+              <option value="whatsapp">WhatsApp only</option>
+              <option value="both">Gmail and WhatsApp</option>
+            </select>
+          </Field>
           <Field label="Notes (optional)">
             <textarea
               rows={2}
@@ -263,6 +308,14 @@ function ManualInvoiceForm({ existing, onBack, onClose, onSaved }) {
             />
           </Field>
         </div>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={Boolean(v.whatsapp_consent)}
+            onChange={(e) => put('whatsapp_consent', e.target.checked)}
+          />
+          Buyer consented to WhatsApp recovery messages.
+        </label>
         <label className="check">
           <input
             type="checkbox"
@@ -560,6 +613,9 @@ export function InvoiceForm({ existing, onClose, onSaved }) {
           number: r.number,
           buyer: r.buyer,
           email: r.email,
+          phone: r.phone || '',
+          whatsapp_consent: Boolean(r.whatsapp_consent),
+          preferred_channel: r.preferred_channel || 'gmail',
           issued: r.issued,
           due: r.due,
           total: r.total,
@@ -1004,6 +1060,47 @@ export function InvoiceForm({ existing, onClose, onSaved }) {
                               )}
                               {open && (
                                 <div className="drawer-extra">
+                                  <Field label="WhatsApp phone">
+                                    <input
+                                      placeholder="+919876543210"
+                                      value={r.phone || ''}
+                                      disabled={r.imported}
+                                      onChange={(e) =>
+                                        updateRecordField(r.record_id, 'phone', e.target.value)
+                                      }
+                                    />
+                                  </Field>
+                                  <Field label="Channel">
+                                    <select
+                                      value={r.preferred_channel || 'gmail'}
+                                      disabled={r.imported}
+                                      onChange={(e) =>
+                                        updateRecordField(
+                                          r.record_id,
+                                          'preferred_channel',
+                                          e.target.value,
+                                        )
+                                      }
+                                    >
+                                      <option value="gmail">Gmail only</option>
+                                      <option value="whatsapp">WhatsApp only</option>
+                                      <option value="both">Gmail and WhatsApp</option>
+                                    </select>
+                                  </Field>
+                                  <Field label="WhatsApp consent">
+                                    <input
+                                      type="checkbox"
+                                      checked={Boolean(r.whatsapp_consent)}
+                                      disabled={r.imported}
+                                      onChange={(e) =>
+                                        updateRecordField(
+                                          r.record_id,
+                                          'whatsapp_consent',
+                                          e.target.checked,
+                                        )
+                                      }
+                                    />
+                                  </Field>
                                   <Field label="Notes">
                                     <input
                                       value={r.notes || ''}

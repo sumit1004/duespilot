@@ -11,7 +11,19 @@ const require = createRequire(import.meta.url)
 
 const SESSION_ROOT = path.resolve(process.cwd(), '.local', 'whatsapp-sessions')
 const sessions = new Map()
+const incomingHandlers = new Set()
+const ackHandlers = new Set()
 let customClientFactory = null
+
+export function registerIncomingMessageHandler(fn) {
+  if (typeof fn === 'function') incomingHandlers.add(fn)
+  return () => incomingHandlers.delete(fn)
+}
+
+export function registerAckHandler(fn) {
+  if (typeof fn === 'function') ackHandlers.add(fn)
+  return () => ackHandlers.delete(fn)
+}
 
 export function setWhatsAppWebFactory(fn) {
   customClientFactory = fn || null
@@ -321,7 +333,56 @@ export async function initSession(businessId) {
       })
 
       client.on('message_ack', async (msg, ack) => {
-        await applyMessageAck(b, msg?.id?._serialized || msg?.id?.id, ack)
+        const msgId = msg?.id?._serialized || msg?.id?.id
+        await applyMessageAck(b, msgId, ack)
+        for (const fn of ackHandlers) {
+          try {
+            await fn({ businessId: b, messageId: msgId, ack })
+          } catch {}
+        }
+      })
+
+      client.on('message', async (msg) => {
+        if (entry.destroying || entry.client !== client) return
+        try {
+          if (!msg || msg.fromMe || msg.isStatus || msg.broadcast) return
+          const from = String(msg.from || '')
+          if (
+            !from ||
+            from === 'status@broadcast' ||
+            from.endsWith('@g.us') ||
+            from.endsWith('@newsletter')
+          ) {
+            return
+          }
+          const ignoredTypes = new Set([
+            'e2e_notification',
+            'notification_template',
+            'call_log',
+            'gp2',
+            'protocol',
+            'revoked',
+          ])
+          if (msg.type && ignoredTypes.has(String(msg.type).toLowerCase())) return
+
+          let digits = ''
+          if (from.endsWith('@c.us')) {
+            digits = from.slice(0, -5).replace(/\D/g, '')
+          } else if (typeof msg.getContact === 'function') {
+            const contact = await msg.getContact().catch(() => null)
+            digits = String(contact?.number || '').replace(/\D/g, '')
+          }
+          const senderPhone = digits ? `+${digits}` : ''
+          for (const fn of incomingHandlers) {
+            try {
+              await fn({ businessId: b, msg, senderPhone })
+            } catch (err) {
+              console.error('Incoming WhatsApp handler error:', sanitizeWaError(err))
+            }
+          }
+        } catch (err) {
+          console.error('Incoming WhatsApp message dispatch failed:', sanitizeWaError(err))
+        }
       })
 
       await client.initialize()
@@ -406,9 +467,10 @@ export async function sendWhatsAppWebMessage(businessId, { toMobile, text, attac
 
   let sentMsg
   if (attachment) {
+    const rawData = attachment.data || attachment.bytes
     const media = new MessageMedia(
       attachment.mime,
-      Buffer.from(attachment.data).toString('base64'),
+      Buffer.from(rawData).toString('base64'),
       attachment.name,
     )
     const isVisual = attachment.mime.startsWith('image/') || attachment.mime === 'video/mp4'

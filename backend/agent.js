@@ -22,6 +22,7 @@ import {
 } from './normalize.js'
 import { renderEmailTemplate } from './templates.js'
 import { evaluateCommunicationPolicy, getEffectiveRecoveryMode } from './policy.js'
+import { selectResponseChannel } from './whatsappRecovery.js'
 import {
   getOrCreatePaymentLink,
   readRazorpayConfig,
@@ -148,9 +149,22 @@ const NEGATIVE_PAY_CLAIM_RE =
 const DISPUTE_OR_COMPLEX_RE =
   /\b(dispute|wrong|incorrect|mismatch|overcharged|damaged|defective|short\s*supply|gst|tax\s*issue|discount|waive|waiver|concession|settle\s+for|reduce|partial|installment|next\s+(?:week|month)|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|already\s+paid|paid\s+(?:today|yesterday|on)|utr|neft|rtgs|imps|cheque|ref(?:erence)?\s*(?:no|number|#)|however|but\b|why\b|when\b|\d{4}-\d{2}-\d{2}|ignore\s+approval|deliver\s+to|another\s+email|new\s+(?:email|bank))\b|@/i
 const EXPLICIT_RESEND_RE =
-  /\b(send|resend|re-?send|share|forward|email|need|want|attach|provide)\b[^.!?\n]{0,40}\b(invoice\s*(?:copy|pdf|document)?|bill\s*(?:copy|pdf)?|pdf\s*(?:copy|of\s*invoice)?|original\s*(?:invoice|pdf|copy))\b/i
+  /\b(send|resend|re-?send|share|forward|email|whatsapp|need|want|attach|provide)\b[^.!?\n]{0,40}\b(invoice\s*(?:copy|pdf|document)?|bill\s*(?:copy|pdf)?|pdf\s*(?:copy|of\s*invoice)?|original\s*(?:invoice|pdf|copy))\b/i
 const EXPLICIT_LINK_RE =
   /\b(send|share|give|provide|need|want|get)\b[^.!?\n]{0,35}\b(payment\s*link|pay\s*link|razorpay\s*link)\b|\b(want\s+to\s+pay\s*(?:right\s*now|now|today|online)|ready\s+to\s+pay\s*(?:now|online)?|how\s*(?:can|do)\s*i\s*pay(?:\s*online)?)\b/i
+const EXPLICIT_BALANCE_RE =
+  /\b(balance|outstanding|pending\s+amount|how\s+much\s+(?:is\s+)?(?:left|pending|due|remaining|to\s+pay)|kitna\s+(?:baaki|baki|due|dena)|total\s+due|amount\s+due|remaining\s+amount)\b/i
+
+function resolveDraftChannel(invoiceRow, trigger, incomingEmailRow = null) {
+  if (incomingEmailRow?.transport === 'WhatsApp' || incomingEmailRow?.transport === 'Gmail') {
+    return selectResponseChannel(invoiceRow, incomingEmailRow)
+  }
+  const latestMsg =
+    trigger === 'PaymentReceived' && String(invoiceRow?.preferred_channel || '').toLowerCase() === 'both'
+      ? (invoiceRow?.emails || [])[0] || null
+      : null
+  return selectResponseChannel(invoiceRow, latestMsg)
+}
 
 function classifyDeterministicAction(i, s, trigger, emailId) {
   if (trigger === 'PaymentReceived') {
@@ -189,6 +203,7 @@ function classifyDeterministicAction(i, s, trigger, emailId) {
     }
     const wantsResend = EXPLICIT_RESEND_RE.test(clean)
     const wantsLink = EXPLICIT_LINK_RE.test(clean)
+    const wantsBalance = EXPLICIT_BALANCE_RE.test(clean)
     if (wantsResend && !wantsLink) {
       const hasOriginal = (i.documents || []).some((d) => d.kind === 'Original')
       if (hasOriginal) return { intent: 'invoice_resend' }
@@ -199,6 +214,9 @@ function classifyDeterministicAction(i, s, trigger, emailId) {
       if (cfg.enabled && isWorkspaceAuthorized(i.business_id, cfg)) {
         return { intent: 'payment_link_share' }
       }
+    }
+    if (wantsBalance && !wantsResend && !wantsLink) {
+      return { intent: 'balance_enquiry' }
     }
   }
   return null
@@ -268,7 +286,7 @@ async function executeDeterministicRun(b, id, s, i, trigger, emailId, det, payme
   const ps = await one('SELECT auto_attach_payment_link,auto_acknowledge_payment FROM payment_settings WHERE business_id=?', [b])
   const shouldAttachLink =
     det.intent === 'payment_link_share' ||
-    ((det.intent === 'overdue_reminder' || det.intent === 'friendly_reminder' || det.intent === 'invoice_resend') &&
+    ((det.intent === 'overdue_reminder' || det.intent === 'friendly_reminder' || det.intent === 'invoice_resend' || det.intent === 'balance_enquiry') &&
       Boolean(ps?.auto_attach_payment_link ?? true)) ||
     (det.intent === 'partial_payment_ack' && cents(i.outstanding) > 0n && Boolean(ps?.auto_attach_payment_link ?? true))
 
@@ -362,6 +380,11 @@ async function executeDeterministicRun(b, id, s, i, trigger, emailId, det, payme
         ? original?.id || null
         : null
 
+    const draftChannel = resolveDraftChannel(lockedInv, trigger, incomingEmail)
+    const draftTransport = draftChannel === 'whatsapp' ? 'WhatsApp' : 'Gmail'
+    const draftAddress = draftChannel === 'whatsapp' ? lockedInv.buyer_phone || lockedInv.email : lockedInv.email
+    const draftPhone = draftChannel === 'whatsapp' ? lockedInv.buyer_phone || null : null
+
     const policy = await evaluateCommunicationPolicy({
       db,
       businessId: b,
@@ -370,7 +393,8 @@ async function executeDeterministicRun(b, id, s, i, trigger, emailId, det, payme
       kind: rendered.kind,
       subject: rendered.subject,
       body: rendered.body,
-      recipient: lockedInv.email,
+      recipient: draftAddress,
+      channel: draftChannel,
       documentId: docId,
       paymentLink: preloadedLink,
       incomingEmail,
@@ -392,21 +416,23 @@ async function executeDeterministicRun(b, id, s, i, trigger, emailId, det, payme
 
     const insertApproval = await query(
       `INSERT INTO approvals(
-        business_id,invoice_id,kind,address,subject,body,reason,document_id,payment_link_id,balance,
+        business_id,invoice_id,kind,address,recipient_phone,channel,subject,body,reason,document_id,payment_link_id,balance,
         transport,delivery_mode,processing_source,policy_decision,policy_reason,in_reply_to_email_id,ai_run_id
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       [
         b,
         id,
         rendered.kind,
-        lockedInv.email,
+        draftAddress,
+        draftPhone,
+        draftChannel,
         rendered.subject,
         rendered.body,
         rendered.reason,
         docId,
         preloadedLink?.id || null,
         lockedInv.outstanding,
-        'Gmail',
+        draftTransport,
         policy.deliveryMode,
         'Deterministic',
         policy.decision,
@@ -597,6 +623,10 @@ export async function executeTool(db, b, id, run, name, raw, trigger, meta = {})
       const incomingEmail = meta.emailId
         ? await one('SELECT * FROM emails WHERE business_id=? AND id=?', [b, meta.emailId], db)
         : null
+      const draftChannel = resolveDraftChannel(i, trigger, incomingEmail)
+      const draftTransport = draftChannel === 'whatsapp' ? 'WhatsApp' : 'Gmail'
+      const draftAddress = draftChannel === 'whatsapp' ? i.buyer_phone || i.email : i.email
+      const draftPhone = draftChannel === 'whatsapp' ? i.buyer_phone || null : null
       const policy = await evaluateCommunicationPolicy({
         db,
         businessId: b,
@@ -605,7 +635,8 @@ export async function executeTool(db, b, id, run, name, raw, trigger, meta = {})
         kind: effectiveKind,
         subject: a.subject,
         body: draftBody,
-        recipient: i.email,
+        recipient: draftAddress,
+        channel: draftChannel,
         documentId: original?.id || null,
         paymentLink: attachedLink,
         incomingEmail,
@@ -613,21 +644,23 @@ export async function executeTool(db, b, id, run, name, raw, trigger, meta = {})
       })
       const r = await query(
         `INSERT INTO approvals(
-          business_id,invoice_id,kind,address,subject,body,reason,document_id,payment_link_id,balance,
+          business_id,invoice_id,kind,address,recipient_phone,channel,subject,body,reason,document_id,payment_link_id,balance,
           transport,delivery_mode,processing_source,policy_decision,policy_reason,in_reply_to_email_id,ai_run_id
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         [
           b,
           id,
           effectiveKind,
-          i.email,
+          draftAddress,
+          draftPhone,
+          draftChannel,
           a.subject,
           draftBody,
           a.reason,
           original?.id || null,
           attachedLink?.id || null,
           i.outstanding,
-          'Gmail',
+          draftTransport,
           policy.deliveryMode,
           'AI',
           policy.decision,
@@ -831,6 +864,10 @@ export async function executeTool(db, b, id, run, name, raw, trigger, meta = {})
         ackBody = `${ackBody.trim()}\n\nNote: This transaction was verified in Razorpay Test Mode and no real money was deducted or collected.`
       }
       ackBody = ackBody.slice(0, 6000)
+      const ackChannel = resolveDraftChannel(i, trigger, null)
+      const ackTransport = ackChannel === 'whatsapp' ? 'WhatsApp' : 'Gmail'
+      const ackAddress = ackChannel === 'whatsapp' ? i.buyer_phone || i.email : i.email
+      const ackPhone = ackChannel === 'whatsapp' ? i.buyer_phone || null : null
       const policy = await evaluateCommunicationPolicy({
         db,
         businessId: b,
@@ -839,22 +876,25 @@ export async function executeTool(db, b, id, run, name, raw, trigger, meta = {})
         kind: 'Acknowledgement',
         subject: a.subject,
         body: ackBody,
-        recipient: i.email,
+        recipient: ackAddress,
+        channel: ackChannel,
       })
       const r = await query(
         `INSERT INTO approvals(
-          business_id,invoice_id,kind,address,subject,body,reason,document_id,payment_link_id,balance,
+          business_id,invoice_id,kind,address,recipient_phone,channel,subject,body,reason,document_id,payment_link_id,balance,
           transport,delivery_mode,processing_source,policy_decision,policy_reason,ai_run_id
-        ) VALUES(?,?,'Acknowledgement',?,?,?,?,NULL,NULL,?,?,?,?,?,?,?)`,
+        ) VALUES(?,?,'Acknowledgement',?,?,?,?,?,?,NULL,NULL,?,?,?,?,?,?,?)`,
         [
           b,
           id,
-          i.email,
+          ackAddress,
+          ackPhone,
+          ackChannel,
           a.subject,
           ackBody,
           a.reason,
           i.outstanding,
-          'Gmail',
+          ackTransport,
           policy.deliveryMode,
           'AI',
           policy.decision,

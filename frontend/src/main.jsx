@@ -4,8 +4,9 @@ import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-route
 import { X } from 'lucide-react'
 import { AppContext, api, Load } from './common'
 import { Landing, AuthPage } from './Public'
-import { Layout, Overview, Invoices } from './Workspace'
+import { Layout, Overview, Invoices, RecoveryPage } from './Workspace'
 import { Detail, InboxPage } from './Detail'
+import { Business, AttendanceLink } from './Operations'
 import { Workforce } from './Workforce'
 import { Settings } from './Settings'
 import { PaymentStatus } from './PaymentStatus'
@@ -39,6 +40,7 @@ function App() {
       <Routes>
         <Route path="/" element={<Landing />} />
         <Route path="/login" element={<AuthPage key="login" />} />
+        <Route path="/attendance" element={<AttendanceLink/>}/>
         <Route path="/signup" element={<AuthPage key="signup" signup />} />
         <Route path="/payment/status" element={<PaymentStatus />} />
         <Route
@@ -55,10 +57,22 @@ function App() {
         >
           <Route index element={<Navigate to="overview" replace />} />
           <Route path="overview" element={<Overview />} />
+          <Route path="copilot" element={<Business section="copilot" />} />
           <Route path="invoices" element={<Invoices />} />
           <Route path="invoices/:id" element={<Detail />} />
           <Route path="inbox" element={<InboxPage />} />
-          <Route path="workforce" element={<Workforce/>}/>
+          <Route path="recovery" element={<RecoveryPage />} />
+          <Route path="workforce" element={<Workforce section="workers" />} />
+          <Route path="workforce/workers" element={<Workforce section="workers" />} />
+          <Route path="workforce/tasks" element={<Workforce section="tasks" />} />
+          <Route path="workforce/attendance" element={<Workforce section="attendance" />} />
+          <Route path="workforce/payroll" element={<Workforce section="payments" />} />
+          <Route path="workforce/notifications" element={<Workforce section="notifications" />} />
+          <Route path="workforce/automation" element={<Workforce section="automation" />} />
+          <Route path="business" element={<Business section="copilot" />} />
+          <Route path="cash-flow" element={<Business section="cash" />} />
+          <Route path="reports" element={<Business section="reports" />} />
+          <Route path="activity" element={<Business section="activity" />} />
           <Route path="settings" element={<Settings />} />
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />

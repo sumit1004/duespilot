@@ -52,6 +52,7 @@ export function extractLabeledFields(text) {
     number: 'Invoice number',
     buyer: 'Buyer',
     email: 'Email',
+    phone: '(?:WhatsApp|Mobile|Phone)',
     issued: 'Invoice date',
     due: 'Due date',
     total: 'Total INR',
@@ -157,6 +158,17 @@ export async function report(b, id, db) {
         s.name,
         i.buyer,
         i.email,
+        ...(i.buyer_phone
+          ? [
+              'WhatsApp / Phone: ' +
+                i.buyer_phone +
+                ' (' +
+                (i.whatsapp_consent ? 'Consent granted' : 'Opted out') +
+                ', Preferred: ' +
+                (i.preferred_channel || 'gmail') +
+                ')',
+            ]
+          : ['Preferred channel: ' + (i.preferred_channel || 'gmail')]),
         'Invoice ' + i.number + (i.is_test ? ' [Test Mode / Fictional]' : ''),
         'Issued ' + i.issued + ' | Due ' + i.due,
       ],
@@ -243,6 +255,7 @@ export async function report(b, id, db) {
             e.direction +
             ' / ' +
             e.transport +
+            (e.provider_status ? ' [' + e.provider_status + ']' : '') +
             '\n' +
             e.subject +
             '\n' +

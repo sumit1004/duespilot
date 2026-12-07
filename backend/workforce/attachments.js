@@ -100,6 +100,7 @@ export async function cleanupExpiredWorkforceAttachments() {
   await query(
     `DELETE a FROM workforce_attachments a
      WHERE a.created_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 7 DAY)
+       AND NOT EXISTS (SELECT 1 FROM ops_tasks t WHERE t.business_id=a.business_id AND (t.attachment_id=a.id OR t.submission_id=a.id))
        AND EXISTS (SELECT 1 FROM workforce_notifications n WHERE n.attachment_id=a.id)
        AND NOT EXISTS (
          SELECT 1 FROM workforce_notifications n

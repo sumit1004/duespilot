@@ -7,6 +7,7 @@ import {
   Plus,
   Route,
   Mail,
+  MessageCircle,
   Pause,
   Play,
   Pencil,
@@ -160,7 +161,13 @@ function Draft({ d, refresh, id }) {
     try {
       const r = await api('/approvals/' + d.id + '/' + action, 'POST', { version: d.version })
       await refresh()
-      notify(r.state === 'Accepted' ? 'Submission accepted by Gmail SMTP.' : 'Draft rejected.')
+      notify(
+        r.state === 'Accepted'
+          ? d.transport === 'WhatsApp'
+            ? 'Submitted to WhatsApp Web.'
+            : 'Submission accepted by Gmail SMTP.'
+          : 'Draft rejected.',
+      )
     } catch (ex) {
       err(ex.message)
     } finally {
@@ -171,11 +178,13 @@ function Draft({ d, refresh, id }) {
     <article className="draft compact-draft">
       <div className="split">
         <strong>
-          Pending draft
+          {d.transport === 'WhatsApp' ? 'Pending WhatsApp draft' : 'Pending draft'}
           {d.kind === 'Acknowledgement'
             ? ' · Payment Acknowledgement'
             : d.kind === 'PaymentLink'
-              ? ' · Payment Link Email'
+              ? d.transport === 'WhatsApp'
+                ? ' · Payment Link'
+                : ' · Payment Link Email'
               : d.payment_link_id
                 ? ' · Razorpay Link Attached'
                 : ` · ${d.kind}`}
@@ -212,7 +221,7 @@ function Draft({ d, refresh, id }) {
         </Button>
       </div>
       {edit && (
-        <Modal title="Edit email draft" onClose={() => set(false)}>
+        <Modal title={d.transport === 'WhatsApp' ? 'Edit WhatsApp draft' : 'Edit email draft'} onClose={() => set(false)}>
           <form onSubmit={save}>
             <Field
               label="Subject"
@@ -277,19 +286,28 @@ function MessageBubble({ email: e, invoice: i, onDelete }) {
   )
   const tags = friendlySourceLabel(e)
 
+  const isWa = e.transport === 'WhatsApp'
+
   return (
     <article className={'conv-bubble ' + (e.direction === 'Outgoing' ? 'out' : 'in')}>
       <div className="split">
         <div className="bubble-who">
           <strong>{e.direction === 'Incoming' ? i.buyer : 'Your business'}</strong>
-          <small>
+          <small className="channel-label">
+            {isWa ? <MessageCircle size={12} /> : <Mail size={12} />}
             {e.direction === 'Incoming' ? `Incoming ${e.transport}` : `Outgoing ${e.transport}`}
+            {isWa && e.provider_status ? ` · ${e.provider_status}` : ''}
             {e.processing_status && ['Failed', 'Owner review required', 'Retry scheduled'].includes(e.processing_status)
               ? ` · ${e.processing_status}`
               : ''}
           </small>
         </div>
         <div className="buttons">
+          {isWa && e.provider_status && (
+            <Badge className={e.provider_status === 'Failed' ? 'wa-badge failed' : 'wa-badge'}>
+              {e.provider_status}
+            </Badge>
+          )}
           {tags.map((tag) => (
             <Badge key={tag}>{tag}</Badge>
           ))}
@@ -350,7 +368,15 @@ function MessageBubble({ email: e, invoice: i, onDelete }) {
 
 function EmailComposer({ i, s, closed, refresh }) {
   const { notify } = useApp()
+  const hasOriginal = (i.documents || []).some((d) => d.kind === 'Original')
+  const mailboxReady = s?.transport === 'Gmail'
+  const canWa = Boolean(i.buyer_phone && i.whatsapp_consent)
+  const waConnected = Boolean(s?.whatsapp?.connected)
+  const waReady = canWa && waConnected
   const [open, setOpen] = useState(false)
+  const [channel, setChannel] = useState(() =>
+    i.preferred_channel === 'whatsapp' && waReady ? 'whatsapp' : mailboxReady ? 'gmail' : waReady ? 'whatsapp' : 'gmail',
+  )
   const [subject, setSubject] = useState(() => `Regarding Invoice ${i.number}`)
   const [body, setBody] = useState('')
   const [attachOriginal, setAttachOriginal] = useState(false)
@@ -359,12 +385,18 @@ function EmailComposer({ i, s, closed, refresh }) {
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
 
-  const hasOriginal = (i.documents || []).some((d) => d.kind === 'Original')
-  const mailboxReady = s?.transport === 'Gmail'
-
   useEffect(() => {
     setSubject(`Regarding Invoice ${i.number}`)
-  }, [i.id, i.number])
+    setChannel(
+      i.preferred_channel === 'whatsapp' && canWa && waConnected
+        ? 'whatsapp'
+        : mailboxReady
+          ? 'gmail'
+          : canWa && waConnected
+            ? 'whatsapp'
+            : 'gmail',
+    )
+  }, [i.id, i.number, i.preferred_channel, canWa, waConnected, mailboxReady])
 
   async function sendManual(e) {
     e.preventDefault()
@@ -372,7 +404,8 @@ function EmailComposer({ i, s, closed, refresh }) {
     setErr('')
     try {
       await api(`/inbox/${i.id}/send`, 'POST', {
-        subject,
+        channel,
+        subject: channel === 'whatsapp' ? `WhatsApp: Invoice ${i.number}` : subject,
         body,
         attachOriginal,
         includePaymentLink: !closed && includePaymentLink,
@@ -380,7 +413,7 @@ function EmailComposer({ i, s, closed, refresh }) {
       setBody('')
       setPreview(false)
       setOpen(false)
-      notify('Email sent via Gmail SMTP.')
+      notify(channel === 'whatsapp' ? 'Message submitted via WhatsApp Web.' : 'Email sent via Gmail SMTP.')
       await refresh()
     } catch (ex) {
       setErr(ex.message)
@@ -406,12 +439,15 @@ function EmailComposer({ i, s, closed, refresh }) {
     }
   }
 
+  const canOpenComposer = mailboxReady || waReady
+
   return (
     <div className="composer-shell">
       <div className="split">
         <div className="buttons">
-          <Button type="button" disabled={!!i.archived || !mailboxReady} onClick={() => setOpen(!open)}>
-            <Mail size={14} /> {open ? 'Close composer' : 'Write manual reply'}
+          <Button type="button" disabled={!!i.archived || !canOpenComposer} onClick={() => setOpen(!open)}>
+            {channel === 'whatsapp' ? <MessageCircle size={14} /> : <Mail size={14} />}{' '}
+            {open ? 'Close composer' : 'Write manual reply'}
           </Button>
           {!closed && (
             <Button
@@ -423,31 +459,53 @@ function EmailComposer({ i, s, closed, refresh }) {
             </Button>
           )}
         </div>
-        {!mailboxReady && <small>Connect Gmail in Settings to send emails.</small>}
+        {!canOpenComposer && (
+          <small>Connect Gmail or link WhatsApp with buyer consent to message.</small>
+        )}
       </div>
       <Notice bad>{err}</Notice>
       {open && (
         <form className="composer-form" onSubmit={sendManual}>
-          <Field
-            label="Subject"
-            value={subject}
-            onChange={(e) => setSubject(e.target.value)}
-            maxLength={250}
-            required
-          />
+          <div className="channel-tabs" role="group" aria-label="Send channel">
+            <button
+              type="button"
+              className={channel === 'gmail' ? 'active' : ''}
+              disabled={!mailboxReady}
+              onClick={() => setChannel('gmail')}
+            >
+              <Mail size={13} /> Gmail
+            </button>
+            <button
+              type="button"
+              className={channel === 'whatsapp' ? 'active' : ''}
+              disabled={!waReady}
+              onClick={() => setChannel('whatsapp')}
+            >
+              <MessageCircle size={13} /> WhatsApp {canWa ? (waConnected ? '' : '(Disconnected)') : '(No consent)'}
+            </button>
+          </div>
+          {channel === 'gmail' && (
+            <Field
+              label="Subject"
+              value={subject}
+              onChange={(e) => setSubject(e.target.value)}
+              maxLength={250}
+              required
+            />
+          )}
           {preview ? (
             <div className="composer-preview">
-              <small>Preview to {i.email}</small>
-              <strong>{subject}</strong>
+              <small>Preview to {channel === 'whatsapp' ? i.buyer_phone : i.email}</small>
+              {channel === 'gmail' && <strong>{subject}</strong>}
               <p className="pre">{body}</p>
             </div>
           ) : (
-            <Field label="Message">
+            <Field label={channel === 'whatsapp' ? `WhatsApp message to ${i.buyer_phone || 'buyer'}` : 'Message'}>
               <textarea
                 rows={4}
                 value={body}
                 onChange={(e) => setBody(e.target.value)}
-                placeholder={`Write a message to ${i.buyer}...`}
+                placeholder={`Write a ${channel === 'whatsapp' ? 'WhatsApp ' : ''}message to ${i.buyer}...`}
                 maxLength={6000}
                 required
               />
@@ -479,8 +537,12 @@ function EmailComposer({ i, s, closed, refresh }) {
             <Button type="button" onClick={() => setPreview(!preview)}>
               {preview ? 'Edit' : 'Preview'}
             </Button>
-            <Button type="submit" kind="primary" disabled={busy || !body.trim()}>
-              <Send size={14} /> Send via Gmail
+            <Button
+              type="submit"
+              kind="primary"
+              disabled={busy || !body.trim() || (channel === 'whatsapp' ? !waReady : !mailboxReady)}
+            >
+              <Send size={14} /> {channel === 'whatsapp' ? 'Send via WhatsApp' : 'Send via Gmail'}
             </Button>
           </div>
         </form>
@@ -492,6 +554,7 @@ function EmailComposer({ i, s, closed, refresh }) {
 export function Conversation({ i, s, closed, refresh }) {
   const [confirmMsg, setConfirmMsg] = useState(null)
   const [search, setSearch] = useState('')
+  const [channelFilter, setChannelFilter] = useState('all')
   const [visibleLimit, setVisibleLimit] = useState(14)
   const scrollRef = useRef(null)
   const didInitialScrollRef = useRef(null)
@@ -516,18 +579,21 @@ export function Conversation({ i, s, closed, refresh }) {
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
-    if (!q) return timeline
     return timeline.filter((item) => {
+      if (channelFilter !== 'all') {
+        if (item.kind !== 'email' || item.email.transport !== channelFilter) return false
+      }
+      if (!q) return true
       if (item.kind === 'system_payment') {
         return `${item.payment.provider_payment_id || ''} ${item.payment.amount} ${item.payment.method}`
           .toLowerCase()
           .includes(q)
       }
-      return `${item.email.subject} ${item.email.normalized_body || item.email.body}`
+      return `${item.email.subject} ${item.email.normalized_body || item.email.body} ${item.email.transport}`
         .toLowerCase()
         .includes(q)
     })
-  }, [timeline, search])
+  }, [timeline, search, channelFilter])
 
   const sliced = filtered.length > visibleLimit ? filtered.slice(-visibleLimit) : filtered
   const hiddenCount = Math.max(0, filtered.length - sliced.length)
@@ -548,6 +614,18 @@ export function Conversation({ i, s, closed, refresh }) {
   return (
     <div className="conv-workspace">
       <div className="conv-toolbar">
+        <div className="channel-tabs" role="group" aria-label="Filter by channel">
+          {['all', 'Gmail', 'WhatsApp'].map((ch) => (
+            <button
+              key={ch}
+              type="button"
+              className={channelFilter === ch ? 'active' : ''}
+              onClick={() => setChannelFilter(ch)}
+            >
+              {ch === 'all' ? 'All' : ch}
+            </button>
+          ))}
+        </div>
         <label className="search conv-search">
           <Search size={15} />
           <input
@@ -671,6 +749,11 @@ function Reviews({ i, refresh }) {
 function RecoveryContextPanel({ i, s, closed, mutate, refresh }) {
   const { notify } = useApp()
   const [busyMode, setBusyMode] = useState(false)
+  const [prefPhone, setPrefPhone] = useState(i.buyer_phone || '')
+  const [prefConsent, setPrefConsent] = useState(Boolean(i.whatsapp_consent))
+  const [prefChannel, setPrefChannel] = useState(i.preferred_channel || 'gmail')
+  const [prefBusy, setPrefBusy] = useState(false)
+  const [prefErr, setPrefErr] = useState('')
   const eff = i.effective_recovery_mode || { effectiveMode: 'manual', override: 'inherit' }
   const latestRun = (i.agent_runs || [])[0]
   const latestPay = (i.payments || [])[0]
@@ -681,6 +764,13 @@ function RecoveryContextPanel({ i, s, closed, mutate, refresh }) {
     latestRun?.state === 'Failed' ||
     (i.emails || []).some((e) => ['Failed', 'Owner review required', 'Retry scheduled'].includes(e.processing_status))
 
+  useEffect(() => {
+    setPrefPhone(i.buyer_phone || '')
+    setPrefConsent(Boolean(i.whatsapp_consent))
+    setPrefChannel(i.preferred_channel || 'gmail')
+    setPrefErr('')
+  }, [i.id, i.buyer_phone, i.whatsapp_consent, i.preferred_channel])
+
   async function changeOverride(nextVal) {
     setBusyMode(true)
     try {
@@ -689,6 +779,25 @@ function RecoveryContextPanel({ i, s, closed, mutate, refresh }) {
       await refresh()
     } finally {
       setBusyMode(false)
+    }
+  }
+
+  async function savePreferences(e) {
+    e.preventDefault()
+    setPrefBusy(true)
+    setPrefErr('')
+    try {
+      await api(`/invoices/${i.id}/preferences`, 'PATCH', {
+        phone: prefPhone.trim(),
+        whatsapp_consent: prefConsent,
+        preferred_channel: prefChannel,
+      })
+      notify('Buyer communication preferences saved.')
+      await refresh()
+    } catch (ex) {
+      setPrefErr(ex.message || 'Could not update buyer preferences.')
+    } finally {
+      setPrefBusy(false)
     }
   }
 
@@ -745,7 +854,48 @@ function RecoveryContextPanel({ i, s, closed, mutate, refresh }) {
                 : s.payment.status}
             </strong>
           </div>
+          <div>
+            <small>Shared WhatsApp Web</small>
+            <strong>
+              {s?.whatsapp?.connected
+                ? `Connected${s.whatsapp.phoneNumber ? ' · ' + s.whatsapp.phoneNumber : ''}`
+                : 'Disconnected (manage in Workforce)'}
+            </strong>
+          </div>
         </div>
+        <form className="pref-form" onSubmit={savePreferences}>
+          <small>Buyer WhatsApp & channel</small>
+          <input
+            aria-label="Buyer WhatsApp number"
+            placeholder="+919876543210"
+            value={prefPhone}
+            disabled={prefBusy || !!i.archived}
+            onChange={(e) => setPrefPhone(e.target.value)}
+          />
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={prefConsent}
+              disabled={prefBusy || !!i.archived}
+              onChange={(e) => setPrefConsent(e.target.checked)}
+            />
+            WhatsApp recovery consent
+          </label>
+          <select
+            aria-label="Preferred communication channel"
+            value={prefChannel}
+            disabled={prefBusy || !!i.archived}
+            onChange={(e) => setPrefChannel(e.target.value)}
+          >
+            <option value="gmail">Gmail only</option>
+            <option value="whatsapp">WhatsApp only</option>
+            <option value="both">Both (Gmail + WhatsApp)</option>
+          </select>
+          <Notice bad>{prefErr}</Notice>
+          <Button type="submit" disabled={prefBusy || !!i.archived}>
+            Save preferences
+          </Button>
+        </form>
         <div className="rail-actions">
           <Button
             kind="primary"
@@ -770,6 +920,22 @@ function RecoveryContextPanel({ i, s, closed, mutate, refresh }) {
             <Download size={14} /> Export evidence
           </a>
         </div>
+        {!closed && i.overdue > 0 && (
+          <details className="pref-form" style={{ marginTop: 12 }}>
+            <summary>MSME delayed payment guidance ({i.overdue}d overdue)</summary>
+            <p className="rail-note" style={{ marginTop: 6 }}>
+              Under India&apos;s MSMED Act, 2006 (Sections 15–24), Micro and Small Enterprises with prior Udyam registration have a statutory 45-day maximum payment period (15 days without written agreement). DuesPilot does not file legal notices or guarantee statutory eligibility.
+            </p>
+            <div className="buttons" style={{ marginTop: 6 }}>
+              <a className="textlink" href="https://odr.msme.gov.in" target="_blank" rel="noreferrer">
+                MSME ODR Portal
+              </a>
+              <a className="textlink" href="https://samadhaan.msme.gov.in" target="_blank" rel="noreferrer">
+                Samadhaan Status
+              </a>
+            </div>
+          </details>
+        )}
       </section>
 
       <section className="card rail-card">
@@ -846,7 +1012,8 @@ export function Detail() {
             </div>
             <h1>{i.number}</h1>
             <p className="header-sub">
-              <strong>{i.buyer}</strong> · {i.email} · Issued {day(i.issued)} · Due {day(i.due)}
+              <strong>{i.buyer}</strong> · {i.email}
+              {i.buyer_phone ? ` · WhatsApp ${i.buyer_phone}` : ''} · Issued {day(i.issued)} · Due {day(i.due)}
             </p>
           </div>
           <div className="buttons">
@@ -1331,19 +1498,25 @@ export function InboxPage() {
   const { data: rows, error, refresh } = useData('/inbox', true),
     { data: s } = useData('/settings', true),
     [filter, set] = useState('All conversations'),
+    [channelTab, setChannelTab] = useState('all'),
     [params, setParams] = useSearchParams(),
     [confirmClearAll, setConfirmClearAll] = useState(false),
     { notify } = useApp()
   if (!rows) return <Load error={error} refresh={refresh} />
-  const filtered = rows.filter(
-    (i) =>
+  const filtered = rows.filter((i) => {
+    const channelOk =
+      channelTab === 'all' ||
+      (channelTab === 'Gmail' && (i.gmail_count > 0 || i.latest?.transport === 'Gmail')) ||
+      (channelTab === 'WhatsApp' && (i.whatsapp_count > 0 || i.latest?.transport === 'WhatsApp' || i.preferred_channel === 'whatsapp'))
+    const statusOk =
       filter === 'All conversations' ||
       (filter === 'Unread' && i.unread_count > 0) ||
       (filter === 'Awaiting approval' && i.pending > 0) ||
       (filter === 'Automatically handled' && i.auto_handled_count > 0) ||
       (filter === 'Owner review required' && (i.disputed || i.clarify || i.verifying || i.payment_review)) ||
-      (filter === 'Processing error' && i.processing_error_count > 0),
-  )
+      (filter === 'Processing error' && i.processing_error_count > 0)
+    return channelOk && statusOk
+  })
   const selected = filtered.find((i) => String(i.id) === params.get('invoice')) || filtered[0]
 
   return (
@@ -1376,6 +1549,10 @@ export function InboxPage() {
         {s?.transport === 'Gmail'
           ? 'Gmail · Last synced ' + stamp(s.sync?.last_success)
           : 'Email not connected'}
+        {' · WhatsApp '}
+        {s?.whatsapp?.connected
+          ? `Connected (${s.whatsapp.phoneNumber || 'Active'})`
+          : 'Disconnected'}
       </PageHead>
       <Notice bad>{s?.sync?.error}</Notice>
       <div className={'inboxgrid ' + (params.has('invoice') ? 'show-thread' : 'show-list')}>
@@ -1384,6 +1561,18 @@ export function InboxPage() {
           Conversations
         </button>
         <section className="threadlist">
+          <div className="channel-tabs" role="group" aria-label="Filter inbox channel">
+            {['all', 'Gmail', 'WhatsApp'].map((ch) => (
+              <button
+                key={ch}
+                type="button"
+                className={channelTab === ch ? 'active' : ''}
+                onClick={() => setChannelTab(ch)}
+              >
+                {ch === 'all' ? 'All' : ch}
+              </button>
+            ))}
+          </div>
           <label className="field">
             <span>Conversations</span>
             <select aria-label="Conversations" value={filter} onChange={(e) => set(e.target.value)}>
@@ -1413,8 +1602,18 @@ export function InboxPage() {
                   </strong>
                   <small>{inr(i.outstanding)}</small>
                 </div>
-                <small>
-                  {i.number} · {i.recovery} · {i.effective_mode === 'automatic' ? 'Auto' : 'Manual'} ·{' '}
+                <small className="channel-label">
+                  {i.latest?.transport === 'WhatsApp' ? (
+                    <MessageCircle size={11} />
+                  ) : (
+                    <Mail size={11} />
+                  )}
+                  {i.number} · {i.latest?.transport || i.preferred_channel || 'Gmail'}
+                  {i.latest?.transport === 'WhatsApp' && i.latest?.provider_status
+                    ? ` (${i.latest.provider_status})`
+                    : ''}
+                  {' · '}
+                  {i.effective_mode === 'automatic' ? 'Auto' : 'Manual'} ·{' '}
                   {stamp(i.latest?.created_at || i.created_at)}
                 </small>
                 <span>{i.latest?.normalized_body || i.latest?.body || 'Email awaiting approval'}</span>

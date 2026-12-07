@@ -142,4 +142,17 @@ test('renderEmailTemplate renders English and Hindi dynamic templates with live 
   assert.equal(hiReminder.kind, 'Reminder')
   assert.match(hiReminder.body, /https:\/\/rzp\.io\/rzp\/hi123/)
   assert.match(hiReminder.body, /Test Mode/i)
+
+  const bal = renderEmailTemplate('balance_enquiry', {
+    language: 'English',
+    buyerName: 'Cedar Homeware',
+    businessName: 'tarq digital',
+    invoiceNumber: 'DP-LIVE-2003',
+    dueDate: '2026-12-10',
+    outstanding: '15000.00',
+    paymentLink: { short_url: 'https://rzp.io/rzp/bal123', amount: '15000.00', is_test: true },
+  })
+  assert.equal(bal.kind, 'Clarification')
+  assert.match(bal.body, /15,000/)
+  assert.match(bal.body, /https:\/\/rzp\.io\/rzp\/bal123/)
 })

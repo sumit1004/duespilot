@@ -4,7 +4,7 @@ import { parse as parseCsv } from 'csv-parse/sync'
 import * as XLSX from 'xlsx'
 import * as cptable from 'xlsx/dist/cpexcel.full.mjs'
 import { z } from 'zod'
-import { cents, decimal, invoiceSchema } from './domain.js'
+import { cents, decimal, invoiceSchema, normalizePhoneNumber, isValidPhoneNumber } from './domain.js'
 import { env } from './db.js'
 import { extractLabeledFields, gemini, model, readPdfText } from './files.js'
 
@@ -24,6 +24,9 @@ export const INTERNAL_FIELDS = [
   'number',
   'buyer',
   'email',
+  'phone',
+  'whatsapp_consent',
+  'preferred_channel',
   'issued',
   'due',
   'total',
@@ -38,6 +41,9 @@ const FIELD_LABELS = {
   number: 'invoice number',
   buyer: 'buyer name',
   email: 'buyer email',
+  phone: 'buyer phone number',
+  whatsapp_consent: 'whatsapp consent',
+  preferred_channel: 'communication channel',
   issued: 'invoice date',
   due: 'due date',
   total: 'invoice total',
@@ -82,6 +88,35 @@ const ALIAS_GROUPS = {
     'buyer email address',
     'customer email address',
     'contact email',
+  ],
+  phone: [
+    'phone',
+    'buyer_phone',
+    'buyer phone',
+    'mobile',
+    'mobile_number',
+    'mobile number',
+    'whatsapp',
+    'whatsapp_number',
+    'whatsapp number',
+    'buyer_mobile',
+    'buyer mobile',
+    'whatsapp_phone',
+    'contact phone',
+    'contact number',
+  ],
+  whatsapp_consent: [
+    'whatsapp_consent',
+    'whatsapp consent',
+    'wa_consent',
+    'whatsapp opt in',
+  ],
+  preferred_channel: [
+    'communication_channel',
+    'communication channel',
+    'preferred_channel',
+    'preferred channel',
+    'channel',
   ],
   issued: [
     'issued',
@@ -687,6 +722,19 @@ export function validateSingleRecord(rawRec, { hasOutstandingColumn = false } = 
   const number = String(rawRec.number ?? '').trim()
   const buyer = String(rawRec.buyer ?? '').replace(/\s+/g, ' ').trim()
   const email = String(rawRec.email ?? '').trim().toLowerCase()
+  const phone = normalizePhoneNumber(rawRec.phone ?? '')
+  const whatsappConsentRaw = rawRec.whatsapp_consent
+  const whatsapp_consent =
+    whatsappConsentRaw === true ||
+    whatsappConsentRaw === 1 ||
+    /^(true|yes|1|y|consented)$/i.test(String(whatsappConsentRaw ?? '').trim())
+  const chRaw = String(rawRec.preferred_channel ?? 'gmail').trim().toLowerCase()
+  const preferred_channel =
+    chRaw === 'whatsapp' || chRaw === 'wa'
+      ? 'whatsapp'
+      : chRaw === 'both' || chRaw.includes('and') || chRaw.includes('+')
+        ? 'both'
+        : 'gmail'
   const issued = String(rawRec.issued ?? '').trim()
   const due = String(rawRec.due ?? '').trim()
   const total = String(rawRec.total ?? '').trim()
@@ -707,6 +755,12 @@ export function validateSingleRecord(rawRec, { hasOutstandingColumn = false } = 
     else if (!z.email().max(254).safeParse(email).success) {
       errors.email = 'Buyer email is invalid. Please enter a valid email address.'
     }
+  }
+  if (!errors.phone && phone && !isValidPhoneNumber(phone)) {
+    errors.phone = 'Enter a valid phone number (e.g. +919876543210 or 10-digit Indian mobile).'
+  }
+  if (!errors.phone && preferred_channel !== 'gmail' && (!phone || !whatsapp_consent)) {
+    errors.phone = 'A valid buyer WhatsApp number and consent are required for WhatsApp communication.'
   }
   if (!errors.issued && !issued) {
     errors.issued = 'Invoice date is missing. Please enter the invoice date.'
@@ -764,6 +818,9 @@ export function validateSingleRecord(rawRec, { hasOutstandingColumn = false } = 
       number,
       buyer,
       email,
+      phone,
+      whatsapp_consent,
+      preferred_channel,
       issued,
       due,
       total: normalizedTotal,
@@ -791,6 +848,9 @@ export function validateSingleRecord(rawRec, { hasOutstandingColumn = false } = 
     number,
     buyer,
     email,
+    phone,
+    whatsapp_consent,
+    preferred_channel,
     issued,
     due,
     total: normalizedTotal,
@@ -1024,6 +1084,22 @@ function buildRecordFromMappedRow({
       }
     } else if (field === 'email') {
       raw.email = String(chosen.value).trim().toLowerCase()
+    } else if (field === 'phone') {
+      const rawPhone =
+        typeof chosen.value === 'number' && Number.isFinite(chosen.value)
+          ? String(chosen.text && !/[eE]/.test(chosen.text) ? chosen.text : Math.trunc(chosen.value))
+          : String(chosen.text || chosen.value || '')
+      raw.phone = normalizePhoneNumber(rawPhone)
+    } else if (field === 'whatsapp_consent') {
+      raw.whatsapp_consent = /^(true|yes|1|y|consented)$/i.test(String(chosen.value || '').trim())
+    } else if (field === 'preferred_channel') {
+      const ch = String(chosen.value || '').trim().toLowerCase()
+      raw.preferred_channel =
+        ch === 'whatsapp' || ch === 'wa'
+          ? 'whatsapp'
+          : ch === 'both' || ch.includes('and') || ch.includes('+')
+            ? 'both'
+            : 'gmail'
     } else {
       raw[field] = String(chosen.value).trim()
     }
@@ -1400,7 +1476,7 @@ export async function extractPdfRecords(buffer, filename, fileId, documentId) {
     if (text.trim().length >= 80) parts.push({ text: text.slice(0, 40000) })
     else parts.push({ inlineData: { mimeType: 'application/pdf', data: buffer.toString('base64') } })
 
-    const pdfInvoiceFields = ['number', 'buyer', 'email', 'issued', 'due', 'total', 'opening_paid', 'currency', 'notes']
+    const pdfInvoiceFields = ['number', 'buyer', 'email', 'phone', 'issued', 'due', 'total', 'opening_paid', 'currency', 'notes']
     let parsed
     try {
       const r = await runGeminiQueued(() =>
@@ -1494,6 +1570,9 @@ export async function extractPdfRecords(buffer, filename, fileId, documentId) {
       number: normalizeInvoiceNumber(item.number),
       buyer: String(item.buyer || '').trim(),
       email: String(item.email || '').trim().toLowerCase(),
+      phone: normalizePhoneNumber(item.phone || ''),
+      whatsapp_consent: false,
+      preferred_channel: 'gmail',
       issued: issuedRes.status === 'ok' ? issuedRes.value : '',
       due: dueRes.status === 'ok' ? dueRes.value : '',
       total: totalRes.status === 'ok' ? totalRes.value : '',

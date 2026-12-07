@@ -7,9 +7,11 @@ import { existsSync } from 'node:fs'
 import { env, query, pool, describeDatabaseError } from './db.js'
 import { auth } from './auth.js'
 import routes from './routes.js'
+import operations,{locate,attendanceContext} from './operations.js'
 import workforce, {startWorkforceJobs} from './workforce/routes.js'
 import {callbacks} from './workforce/providers.js'
 import { restoreWorkforceWhatsAppSessions, shutdownWhatsAppSessions } from './workforce/whatsappWeb.js'
+import { registerWhatsAppBuyerListeners } from './whatsappRecovery.js'
 import { startJobs } from './jobs.js'
 import { ingestWebhookEvent, verifyAndRecordCallback, getReceiptStatusByToken } from './razorpay.js'
 export function createApp() {
@@ -78,7 +80,10 @@ export function createApp() {
     await query('SELECT 1')
     res.json({ status: 'ready', database: 'connected' })
   })
+  app.post('/api/attendance/context',attendanceContext)
+  app.post('/api/attendance/location',locate)
   auth(app)
+  app.use('/api/operations',operations)
   app.use('/api/workforce',workforce)
   app.use('/api', routes)
   app.use('/api', (req, res) => res.status(404).json({ error: 'Resource not found.' }))
@@ -126,6 +131,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if(err){console.error('HTTP startup failed:',err.code||'listen error');await pool.end();process.exit(1)}
     jobs=startJobs()
     workforceJobs=startWorkforceJobs()
+    registerWhatsAppBuyerListeners()
     restoreWorkforceWhatsAppSessions()
     console.log('DuesPilot API listening on port '+(env.PORT||5000))
   })

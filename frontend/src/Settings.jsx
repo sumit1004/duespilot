@@ -1,9 +1,31 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Save, ShieldCheck, RefreshCw, LogOut, CreditCard, Copy, HelpCircle, Bot, Zap, Pause, Play } from 'lucide-react'
+import {
+  Save,
+  ShieldCheck,
+  RefreshCw,
+  LogOut,
+  CreditCard,
+  Copy,
+  HelpCircle,
+  Bot,
+  Zap,
+  Pause,
+  Play,
+  MessageCircle,
+  Users,
+  Power,
+  MapPin,
+  Smartphone,
+  FileBarChart2,
+} from 'lucide-react'
 import { PageHead, useData, Load, api, Field, Button, Notice, Badge, useApp, Modal } from './common'
+import './workforce.css'
+
 export function Settings() {
   const { data: s, error, refresh } = useData('/settings', true),
+    { data: wf, refresh: refreshWf } = useData('/workforce', true),
+    { data: ops, refresh: refreshOps } = useData('/operations', true),
     { setUser, notify } = useApp(),
     nav = useNavigate(),
     [test, setTest] = useState(null),
@@ -11,9 +33,16 @@ export function Settings() {
     [payGuide, setPayGuide] = useState(false),
     [payBusy, setPayBusy] = useState(false),
     [aiBusy, setAiBusy] = useState(false),
+    [wfBusy, setWfBusy] = useState(false),
+    [opsBusy, setOpsBusy] = useState(false),
+    [opsNotice, setOpsNotice] = useState(''),
     [err, setErr] = useState(''),
     [busy, wait] = useState(false)
   if (!s) return <Load error={error} refresh={refresh} />
+
+  async function refreshAll() {
+    await Promise.all([refresh(), refreshWf(), refreshOps()])
+  }
   async function save(e) {
     e.preventDefault()
     const f = Object.fromEntries(new FormData(e.currentTarget))
@@ -53,11 +82,30 @@ export function Settings() {
   }
   return (
     <>
-      <PageHead eyebrow="Account" title="Workspace settings">
-        Manage your business profile, mailbox and follow-up policy.
+      <PageHead eyebrow="System" title="Centralized settings">
+        Manage general business settings, WhatsApp connection, Gmail, Gemini AI, Razorpay, automation, attendance, owner commands and reports.
       </PageHead>
+      <div className="settings-jump-links">
+        {[
+          ['#general', 'General'],
+          ['#whatsapp', 'WhatsApp'],
+          ['#gmail', 'Gmail'],
+          ['#ai', 'Gemini AI'],
+          ['#razorpay', 'Razorpay'],
+          ['#recovery', 'Recovery'],
+          ['#workforce', 'Workforce'],
+          ['#attendance', 'Attendance'],
+          ['#owner-commands', 'Owner commands'],
+          ['#reports', 'Daily reports'],
+        ].map(([href, label]) => (
+          <a key={href} className="btn" href={href}>
+            {label}
+          </a>
+        ))}
+      </div>
       <Notice bad>{err}</Notice>
-      <form className="card" onSubmit={save}>
+      <Notice>{opsNotice}</Notice>
+      <form id="general" className="card" onSubmit={save}>
         <h2>Business & communication</h2>
         <div className="formgrid">
           <Field label="Business name" name="name" defaultValue={s.name} required maxLength={150} />
@@ -103,7 +151,12 @@ export function Settings() {
           Save settings
         </button>
       </form>
-      <section className="card">
+      <WhatsAppSettingsCard
+        initialWa={wf?.whatsapp || s.whatsapp}
+        refresh={refreshAll}
+        notify={notify}
+      />
+      <section id="gmail" className="card">
         <div className="split">
           <h2>Email connection</h2>
           <Badge>{s.transport}</Badge>
@@ -172,16 +225,39 @@ export function Settings() {
           </Notice>
         )}
       </section>
-      <AutopilotSettingsCard s={s} busy={busy} wait={wait} setErr={setErr} refresh={refresh} notify={notify} />
-      <AiEngineCard ai={s.aiEngine} busy={aiBusy} setBusy={setAiBusy} setErr={setErr} refresh={refresh} notify={notify} />
-      <RazorpaySettingsCard
-        p={s.payment}
-        busy={payBusy}
-        setBusy={setPayBusy}
+      <div id="recovery">
+        <AutopilotSettingsCard s={s} busy={busy} wait={wait} setErr={setErr} refresh={refreshAll} notify={notify} />
+      </div>
+      <div id="ai">
+        <AiEngineCard ai={s.aiEngine} busy={aiBusy} setBusy={setAiBusy} setErr={setErr} refresh={refreshAll} notify={notify} />
+      </div>
+      <div id="razorpay">
+        <RazorpaySettingsCard
+          p={s.payment}
+          busy={payBusy}
+          setBusy={setPayBusy}
+          setErr={setErr}
+          refresh={refreshAll}
+          notify={notify}
+          onOpenGuide={() => setPayGuide(true)}
+        />
+      </div>
+      <WorkforceAutomationSettingsCard
+        wf={wf}
+        busy={wfBusy}
+        setBusy={setWfBusy}
         setErr={setErr}
-        refresh={refresh}
+        refresh={refreshAll}
         notify={notify}
-        onOpenGuide={() => setPayGuide(true)}
+      />
+      <OperationsSettingsCards
+        ops={ops}
+        busy={opsBusy}
+        setBusy={setOpsBusy}
+        setErr={setErr}
+        setNotice={setOpsNotice}
+        refresh={refreshAll}
+        notify={notify}
       />
       {payGuide && <RazorpaySetupModal p={s.payment} onClose={() => setPayGuide(false)} />}
       {!s.demo && (
@@ -634,5 +710,450 @@ function RazorpaySetupModal({ p, onClose }) {
         </li>
       </ol>
     </Modal>
+  )
+}
+
+function WhatsAppSettingsCard({ initialWa, refresh, notify }) {
+  const [liveWa, setLiveWa] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [confirmDisconnect, setConfirmDisconnect] = useState(false)
+  const [err, setErr] = useState('')
+  const wa = liveWa || initialWa || {}
+  const polling = ['initializing', 'qr_ready', 'authenticating'].includes(wa.status)
+
+  useEffect(() => {
+    setLiveWa(initialWa || null)
+  }, [initialWa])
+
+  useEffect(() => {
+    if (!polling) return
+    let active = true
+    const timer = setInterval(async () => {
+      try {
+        const st = await api('/workforce/whatsapp/status')
+        if (!active) return
+        setLiveWa(st)
+        if (st.connected) {
+          await refresh()
+          notify('WhatsApp connected and ready across all modules.')
+        }
+      } catch {}
+    }, 2000)
+    return () => {
+      active = false
+      clearInterval(timer)
+    }
+  }, [polling, refresh, notify])
+
+  const statusLabel = wa.connected
+    ? 'Connected'
+    : wa.status === 'qr_ready'
+      ? 'QR scan required'
+      : wa.status === 'initializing'
+        ? 'Connecting'
+        : wa.status === 'authenticating'
+          ? 'Authenticating'
+          : wa.status === 'auth_failure'
+            ? 'Session expired / auth failed'
+            : wa.status === 'error'
+              ? 'Connection error'
+              : 'Disconnected'
+  const statusClass = wa.connected
+    ? 'ok'
+    : ['auth_failure', 'error'].includes(wa.status)
+      ? 'bad'
+      : 'warn'
+
+  async function handleConnect() {
+    setBusy(true)
+    setErr('')
+    try {
+      const res = await api('/workforce/whatsapp/connect', 'POST', {})
+      if (res.whatsapp) setLiveWa(res.whatsapp)
+      await refresh()
+    } catch (e) {
+      setErr(e.message)
+      notify(e.message, true)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleDisconnect() {
+    setBusy(true)
+    setErr('')
+    try {
+      const res = await api('/workforce/whatsapp/disconnect', 'POST', {})
+      if (res.whatsapp) setLiveWa(res.whatsapp)
+      setConfirmDisconnect(false)
+      await refresh()
+      notify('WhatsApp disconnected cleanly.')
+    } catch (e) {
+      setErr(e.message)
+      notify(e.message, true)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section id="whatsapp" className="card">
+      <div className="wf-conn-head">
+        <div className="wf-wa-head">
+          <span className="wf-wa-icon">
+            <MessageCircle size={18} />
+          </span>
+          <div>
+            <h2>WhatsApp Connection</h2>
+            <small>{wa.sessionState || statusLabel} · Shared single session</small>
+          </div>
+        </div>
+        <span className={'wf-pill ' + statusClass}>{statusLabel}</span>
+      </div>
+
+      {wa.connected ? (
+        <div className="wf-conn-meta">
+          <div>
+            <span>Connected account</span>
+            {wa.accountName || 'Linked WhatsApp account'}
+          </div>
+          <div>
+            <span>Phone number</span>
+            {wa.phoneNumber || 'Connected'}
+          </div>
+          <div>
+            <span>Session status</span>
+            {wa.sessionState || 'Connected & Ready'}
+          </div>
+          <div>
+            <span>Shared modules</span>
+            Receivables, Workforce, Tasks, Attendance, Owner Commands & Reports
+          </div>
+        </div>
+      ) : (
+        <p style={{ marginTop: 10 }}>
+          Connect one linked WhatsApp Web session to power buyer recovery, worker notifications, task updates, attendance confirmations, owner commands and reports.
+        </p>
+      )}
+
+      {(err || wa.lastError) && <Notice bad>{err || wa.lastError}</Notice>}
+
+      <div className="buttons">
+        {!wa.connected ? (
+          <Button kind="primary" disabled={busy || polling} onClick={handleConnect}>
+            {polling
+              ? 'Waiting for QR scan...'
+              : ['auth_failure', 'error'].includes(wa.status)
+                ? 'Reconnect WhatsApp'
+                : 'Connect WhatsApp'}
+          </Button>
+        ) : (
+          <Button kind="quiet danger" disabled={busy} onClick={() => setConfirmDisconnect(true)}>
+            Disconnect / Logout
+          </Button>
+        )}
+        {polling && (
+          <Button disabled={busy} onClick={handleDisconnect}>
+            Cancel
+          </Button>
+        )}
+      </div>
+
+      {!wa.connected && wa.qrDataUrl && (
+        <div className="wf-qr-wrap">
+          <img className="wf-qr-img" src={wa.qrDataUrl} alt="WhatsApp authentication QR code" />
+          <div>
+            <ol className="wf-help-steps">
+              <li>Open WhatsApp on your phone.</li>
+              <li>Open Linked Devices &rarr; Link a Device.</li>
+              <li>Scan this QR code.</li>
+            </ol>
+            {wa.qrExpiresInSeconds > 0 && (
+              <small>QR refreshes automatically when expired ({wa.qrExpiresInSeconds}s).</small>
+            )}
+          </div>
+        </div>
+      )}
+
+      {wa.unofficialNotice && (
+        <p style={{ marginTop: 12 }}>
+          <small>{wa.unofficialNotice}</small>
+        </p>
+      )}
+
+      {confirmDisconnect && (
+        <Modal title="Disconnect WhatsApp session?" onClose={() => setConfirmDisconnect(false)}>
+          <p>
+            Disconnecting logs out the linked WhatsApp Web device and removes the saved local session. Buyer and worker WhatsApp sends will pause until reconnected.
+          </p>
+          <div className="form-actions">
+            <button type="button" onClick={() => setConfirmDisconnect(false)}>
+              Cancel
+            </button>
+            <Button kind="danger" disabled={busy} onClick={handleDisconnect}>
+              Confirm Disconnect
+            </Button>
+          </div>
+        </Modal>
+      )}
+    </section>
+  )
+}
+
+function WorkforceAutomationSettingsCard({ wf, busy, setBusy, setErr, refresh, notify }) {
+  if (!wf?.settings) return null
+  const ws = wf.settings
+  const rules = {
+    autopilot: 'Workforce Autopilot (payroll & scheduled rules)',
+    welcome: 'Welcome new workers automatically',
+    meeting: 'Meeting reminders',
+    deadline: 'Work deadline reminders',
+    salary_notice: 'Salary updates and payment confirmations',
+    owner_notice: 'Email owner about upcoming payroll',
+  }
+  async function patchWf(patch, msg) {
+    setBusy(true)
+    setErr('')
+    try {
+      await api('/workforce/settings', 'PATCH', patch)
+      await refresh()
+      notify(msg || 'Workforce automation updated.')
+    } catch (ex) {
+      setErr(ex.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <section id="workforce" className="card">
+      <div className="split">
+        <h2>
+          <Users size={18} /> Workforce automation
+        </h2>
+        <Button disabled={busy} onClick={() => patchWf({ paused: !ws.paused }, ws.paused ? 'Emergency pause released.' : 'Workforce emergency pause enabled.')}>
+          <Power size={15} /> {ws.paused ? 'Release emergency pause' : 'Emergency pause'}
+        </Button>
+      </div>
+      {Object.entries(rules).map(([k, label]) => (
+        <div className="listrow" key={k}>
+          <span>{label}</span>
+          <Button disabled={busy} aria-pressed={!!ws[k]} onClick={() => patchWf({ [k]: !ws[k] })}>
+            {ws[k] ? 'On' : 'Off'}
+          </Button>
+        </div>
+      ))}
+      <div className="formgrid" style={{ marginTop: 12 }}>
+        <Field label="Default workforce channel">
+          <select
+            value={ws.channel === 'email' ? 'email' : 'whatsapp_web'}
+            disabled={busy}
+            onChange={(e) => patchWf({ channel: e.target.value })}
+          >
+            <option value="whatsapp_web">WhatsApp</option>
+            <option value="email">Gmail</option>
+          </select>
+        </Field>
+        <form
+          key={ws.timezone}
+          onSubmit={(e) => {
+            e.preventDefault()
+            patchWf({ timezone: new FormData(e.currentTarget).get('timezone') })
+          }}
+        >
+          <Field label="Workspace timezone" name="timezone" required defaultValue={ws.timezone} />
+          <Button type="submit" disabled={busy}>
+            Save timezone
+          </Button>
+        </form>
+      </div>
+    </section>
+  )
+}
+
+function OperationsSettingsCards({ ops, busy, setBusy, setErr, setNotice, refresh, notify }) {
+  if (!ops) return null
+  async function postOps(path, body, okMsg) {
+    setBusy(true)
+    setErr('')
+    setNotice('')
+    try {
+      const r = await api('/operations' + path, 'POST', body)
+      await refresh()
+      const msg = r?.summary || okMsg || 'Updated.'
+      setNotice(msg)
+      notify(msg)
+    } catch (ex) {
+      setErr(ex.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <>
+      <section id="attendance" className="card">
+        <div className="split">
+          <h2>
+            <MapPin size={18} /> Attendance configuration
+          </h2>
+          <Badge>{ops.attendancePolicy?.enabled ? 'Enabled' : 'Disabled'}</Badge>
+        </div>
+        {!ops.attendancePublicOriginConfigured && (
+          <Notice>
+            ATTENDANCE_PUBLIC_ORIGIN is not set to a public HTTPS URL. Office settings and manual attendance exceptions work locally, while phone GPS verification links require an HTTPS public origin.
+          </Notice>
+        )}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            const f = new FormData(e.currentTarget)
+            postOps(
+              '/office',
+              {
+                office: f.get('office'),
+                lat: Number(f.get('lat')),
+                lng: Number(f.get('lng')),
+                radius: Number(f.get('radius')),
+                accuracy: Number(f.get('accuracy')),
+              },
+              'Office attendance location saved.',
+            )
+          }}
+        >
+          <div className="formgrid">
+            <Field label="Office name" name="office" required defaultValue={ops.config?.office ?? ''} />
+            <Field label="Latitude" name="lat" type="number" step="any" required defaultValue={ops.config?.lat ?? ''} />
+            <Field label="Longitude" name="lng" type="number" step="any" required defaultValue={ops.config?.lng ?? ''} />
+            <Field label="Allowed radius (m)" name="radius" type="number" min="10" max="5000" required defaultValue={ops.config?.radius ?? 100} />
+            <Field label="Maximum uncertainty (m)" name="accuracy" type="number" min="1" max="200" required defaultValue={ops.config?.accuracy ?? 50} />
+          </div>
+          <Button type="submit" disabled={busy}>
+            Save office location
+          </Button>
+        </form>
+        <form
+          style={{ marginTop: 14 }}
+          onSubmit={(e) => {
+            e.preventDefault()
+            const f = new FormData(e.currentTarget)
+            postOps(
+              '/attendance-settings',
+              {
+                enabled: f.has('enabled'),
+                checkin: f.get('checkin'),
+                checkout: f.get('checkout'),
+                retention: Number(f.get('retention')),
+              },
+              'Attendance policy saved.',
+            )
+          }}
+        >
+          <div className="formgrid">
+            <Field label="Expected check-in" name="checkin" type="time" required defaultValue={String(ops.attendancePolicy?.checkin || '09:00').slice(0, 5)} />
+            <Field label="Expected check-out" name="checkout" type="time" required defaultValue={String(ops.attendancePolicy?.checkout || '18:00').slice(0, 5)} />
+            <Field label="Location retention (days)" name="retention" type="number" min="7" max="730" required defaultValue={ops.attendancePolicy?.retention_days ?? 90} />
+          </div>
+          <label className="check">
+            <input type="checkbox" name="enabled" defaultChecked={!!ops.attendancePolicy?.enabled} />
+            Attendance verification active
+          </label>
+          <Button type="submit" disabled={busy}>
+            Save attendance policy
+          </Button>
+        </form>
+      </section>
+
+      <section id="owner-commands" className="card">
+        <div className="split">
+          <h2>
+            <Smartphone size={18} /> Owner WhatsApp commands
+          </h2>
+          <Badge>{ops.config?.owner ? 'Verified' : ops.config?.ownerPhone ? 'Pending verification' : 'Not linked'}</Badge>
+        </div>
+        <p>
+          {ops.config?.owner
+            ? `Verified owner number: ${ops.config.owner}. Send COPILOT followed by any business instruction via WhatsApp.`
+            : 'Link an authorized owner WhatsApp number (different from worker/buyer automation misuse) and confirm the verification challenge from that phone.'}
+        </p>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            const f = new FormData(e.currentTarget)
+            postOps('/owner', { phone: f.get('phone') })
+          }}
+        >
+          <Field
+            label="Authorized owner WhatsApp number"
+            name="phone"
+            placeholder="+919876543210"
+            defaultValue={ops.config?.ownerPhone || ''}
+            required
+          />
+          <div className="buttons">
+            <Button type="submit" kind="primary" disabled={busy}>
+              Generate verification challenge
+            </Button>
+            {ops.config?.ownerPhone && (
+              <Button
+                type="button"
+                kind="quiet danger"
+                disabled={busy}
+                onClick={() => postOps('/owner', { phone: '' }, 'Owner WhatsApp access revoked.')}
+              >
+                Revoke authorization
+              </Button>
+            )}
+          </div>
+        </form>
+      </section>
+
+      <section id="reports" className="card">
+        <div className="split">
+          <h2>
+            <FileBarChart2 size={18} /> Daily business reports
+          </h2>
+          <Badge>{ops.config?.hour !== null && ops.config?.hour !== undefined ? `Scheduled at ${ops.config.hour}:00` : 'Manual only'}</Badge>
+        </div>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            const f = new FormData(e.currentTarget)
+            const h = String(f.get('hour') || '').trim()
+            postOps(
+              '/schedule',
+              {
+                hour: h === '' ? null : Number(h),
+                channel: f.get('channel'),
+                alerts: f.has('alerts'),
+              },
+              'Daily business report preferences saved.',
+            )
+          }}
+        >
+          <div className="formgrid">
+            <Field label="Delivery channel">
+              <select name="channel" defaultValue={ops.config?.channel || 'email'}>
+                <option value="email">Gmail</option>
+                <option value="whatsapp_web">Verified WhatsApp</option>
+              </select>
+            </Field>
+            <Field
+              label="Daily report hour (0-23, workspace time; blank disables)"
+              name="hour"
+              type="number"
+              min="0"
+              max="23"
+              defaultValue={ops.config?.hour ?? ''}
+            />
+          </div>
+          <label className="check">
+            <input type="checkbox" name="alerts" defaultChecked={!!ops.config?.alerts} />
+            Send cash shortage and overdue task alerts automatically
+          </label>
+          <Button type="submit" kind="primary" disabled={busy}>
+            Save report preferences
+          </Button>
+        </form>
+      </section>
+    </>
   )
 }

@@ -1,0 +1,17 @@
+# Autonomous business operations implementation
+
+All frontend navigation, unified Overview dashboard, centralized Settings (including WhatsApp QR connection relocation), backend route/query fixes, database migrations, automated tests, production build, and live server verification have been completed against the existing DuesPilot AI project.
+
+## Root Cause Diagnosed & Resolved
+
+1. **Missing categorized sidebar & direct URL routes (`Workspace.jsx`, `main.jsx`):** The previous revision only showed flat links (`Overview`, `Invoices`, `Inbox`, `Workforce`, `Business`), keeping `AI Copilot`, `Tasks`, `Attendance`, `Cash Flow`, `Reports`, `Agent Activity`, `Recovery`, and `Settings` buried inside sub-tabs or a profile menu. Replaced with a categorized collapsible sidebar (`WORKSPACE`, `RECEIVABLES`, `WORKFORCE`, `BUSINESS`, `SYSTEM`) and direct routes (`/app/overview`, `/app/copilot`, `/app/invoices`, `/app/inbox`, `/app/recovery`, `/app/workforce/{workers,tasks,attendance,payroll,notifications,automation}`, `/app/cash-flow`, `/app/reports`, `/app/activity`, `/app/settings`).
+2. **Stale external Vite/backend processes & missing QA schema:** An external `npm run dev` process (`vite` + `backend/server.js`) held port `5173`/`5000` with stale code (`vite:command-lock`), and `duespilot_test` had not been migrated after `ops_*` tables were added to `backend/workforce/schema.sql`. Cleared the stale dev process, verified all 9 `ops_*` tables in both `duespilot` and `duespilot_test`, and restarted the clean server.
+3. **Overview, Settings & `locate()` SQL bug (`Workspace.jsx`, `Workforce.jsx`, `Settings.jsx`, `Operations.jsx`, `backend/operations.js`):**
+   - Converted `Overview` into a unified business overview across Receivables, Workforce & Payroll, Tasks & Attendance, Cash Flow & Impact, Quick Actions, compact inline AI Copilot (`POST /api/operations/copilot`), Workforce Autopilot status, unified Needs Attention, and Recent Agent Activity.
+   - Relocated `WhatsApp Connection` (`Connect WhatsApp` / QR / status / Disconnect confirmation modal) exclusively to `Settings → WhatsApp Connection`, replacing Workforce's inline QR block with a status indicator + link to Settings.
+   - Completed Centralized Settings with General, WhatsApp, Gmail, Gemini AI, Razorpay, Recovery Automation, Workforce Automation, Attendance Configuration, Owner WhatsApp Commands, Daily Business Reports, and Password/Account controls.
+   - Fixed a live SQL bug in `backend/operations.js` (`locate()` and `attendanceContext()`) where unqualified `expires` / `challenge` across joined `ops_attendance` and `ops_config` threw `ER_NON_UNIQ_ERROR` (HTTP 500) on GPS checks, plus `CONCAT(' · ', e.address)` in `unifiedActivityList`, Hinglish Copilot deterministic handlers, `POST /api/operations/report/generate`, `GET /api/operations/reports/:id/pdf`, `ATTENDANCE_PUBLIC_ORIGIN` UI warning, and lightweight MSMED Act awareness in `Detail.jsx`.
+
+## Operational limits
+
+WhatsApp delivery and incoming attachments depend on the existing linked-device `whatsapp-web.js` session (`LocalAuth`). Ambiguous or interrupted submissions require owner review. Attendance tokens expire after ten minutes, require a public HTTPS `ATTENDANCE_PUBLIC_ORIGIN`, provide location-assisted confirmation rather than biometric/anti-spoof guarantees, never continuously track workers, and never auto-deduct salary. Estimated Time Saved is calculated explicitly from recorded automated reminder counts multiplied by an adjustable minutes-per-reminder factor.

@@ -15,7 +15,7 @@
     "db:bind-mailbox": "node backend/scripts/bind.js",
     "db:seed": "node backend/scripts/seed.js",
     "test": "node --test tests/*.test.js",
-    "test:integration": "node --test tests/integration.js tests/transport.integration.js tests/upload.integration.js tests/razorpay.integration.js tests/autopilot.integration.js tests/workforce.integration.js",
+    "test:integration": "node --test tests/integration.js tests/transport.integration.js tests/upload.integration.js tests/razorpay.integration.js tests/autopilot.integration.js tests/workforce.integration.js tests/whatsapp-recovery.integration.js tests/operations.integration.js",
     "test:workforce-clock": "node tests/workforce-clock.js",
     "test:browser": "node tests/browser.js",
     "test:ai": "node tests/live-ai.js",

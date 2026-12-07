@@ -213,6 +213,19 @@ async function migrateExistingTables(dbName) {
     ['recovery_mode_override', "ALTER TABLE invoices ADD COLUMN recovery_mode_override ENUM('inherit','manual','automatic') NOT NULL DEFAULT 'inherit' AFTER is_test"],
   ])
 
+  await ensureColumns('buyers', [
+    ['phone', 'ALTER TABLE buyers ADD COLUMN phone VARCHAR(24) NULL AFTER email'],
+    ['whatsapp_consent', 'ALTER TABLE buyers ADD COLUMN whatsapp_consent TINYINT(1) NOT NULL DEFAULT 0 AFTER phone'],
+    ['preferred_channel', "ALTER TABLE buyers ADD COLUMN preferred_channel ENUM('gmail','whatsapp','both') NOT NULL DEFAULT 'gmail' AFTER whatsapp_consent"],
+  ])
+  const [buyerPhoneIdx] = await pool.query(
+    `SELECT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'buyers' AND INDEX_NAME = 'idx_buyers_phone'`,
+    [dbName],
+  )
+  if (!buyerPhoneIdx.length) {
+    await pool.query('ALTER TABLE buyers ADD INDEX idx_buyers_phone (business_id,phone)')
+  }
+
   await ensureColumns('emails', [
     ['normalized_body', 'ALTER TABLE emails ADD COLUMN normalized_body TEXT NULL AFTER analysis'],
     ['quoted_body', 'ALTER TABLE emails ADD COLUMN quoted_body MEDIUMTEXT NULL AFTER normalized_body'],
@@ -222,9 +235,23 @@ async function migrateExistingTables(dbName) {
     ['delivery_mode', 'ALTER TABLE emails ADD COLUMN delivery_mode VARCHAR(16) NULL AFTER processing_source'],
     ['approval_id', 'ALTER TABLE emails ADD COLUMN approval_id INT UNSIGNED NULL AFTER delivery_mode'],
     ['is_read', 'ALTER TABLE emails ADD COLUMN is_read TINYINT(1) NOT NULL DEFAULT 1 AFTER approval_id'],
+    ['provider_status', 'ALTER TABLE emails ADD COLUMN provider_status VARCHAR(32) NULL AFTER is_read'],
+    ['provider_detail', 'ALTER TABLE emails ADD COLUMN provider_detail VARCHAR(300) NULL AFTER provider_status'],
+    ['external_chat_id', 'ALTER TABLE emails ADD COLUMN external_chat_id VARCHAR(64) NULL AFTER provider_detail'],
   ])
+  const [emailTrCol] = await pool.query(
+    `SELECT COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'emails' AND COLUMN_NAME = 'transport'`,
+    [dbName],
+  )
+  if (emailTrCol[0] && !String(emailTrCol[0].COLUMN_TYPE).includes("'WhatsApp'")) {
+    await pool.query("ALTER TABLE emails MODIFY COLUMN transport ENUM('Simulated','Gmail','WhatsApp') NOT NULL")
+  }
 
   await ensureColumns('approvals', [
+    ['channel', "ALTER TABLE approvals ADD COLUMN channel ENUM('gmail','whatsapp') NOT NULL DEFAULT 'gmail' AFTER transport"],
+    ['recipient_phone', 'ALTER TABLE approvals ADD COLUMN recipient_phone VARCHAR(24) NULL AFTER channel'],
+    ['provider_message_id', 'ALTER TABLE approvals ADD COLUMN provider_message_id VARCHAR(255) NULL AFTER recipient_phone'],
+    ['provider_status', 'ALTER TABLE approvals ADD COLUMN provider_status VARCHAR(32) NULL AFTER provider_message_id'],
     ['delivery_mode', "ALTER TABLE approvals ADD COLUMN delivery_mode ENUM('Manual','Automatic') NOT NULL DEFAULT 'Manual' AFTER smtp_result"],
     ['processing_source', "ALTER TABLE approvals ADD COLUMN processing_source VARCHAR(32) NOT NULL DEFAULT 'AI' AFTER delivery_mode"],
     ['policy_decision', "ALTER TABLE approvals ADD COLUMN policy_decision VARCHAR(32) NOT NULL DEFAULT 'require_approval' AFTER processing_source"],
@@ -232,6 +259,13 @@ async function migrateExistingTables(dbName) {
     ['in_reply_to_email_id', 'ALTER TABLE approvals ADD COLUMN in_reply_to_email_id INT UNSIGNED NULL AFTER policy_reason'],
     ['ai_run_id', 'ALTER TABLE approvals ADD COLUMN ai_run_id INT UNSIGNED NULL AFTER in_reply_to_email_id'],
   ])
+  const [appTrCol] = await pool.query(
+    `SELECT COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'approvals' AND COLUMN_NAME = 'transport'`,
+    [dbName],
+  )
+  if (appTrCol[0] && !String(appTrCol[0].COLUMN_TYPE).includes("'WhatsApp'")) {
+    await pool.query("ALTER TABLE approvals MODIFY COLUMN transport ENUM('Simulated','Gmail','WhatsApp') NOT NULL")
+  }
 
   await ensureColumns('agent_runs', [
     ['processing_source', "ALTER TABLE agent_runs ADD COLUMN processing_source VARCHAR(32) NOT NULL DEFAULT 'AI' AFTER email_id"],

@@ -38,7 +38,7 @@ export async function settings(b, db, lock = false) {
   )
   return one(
     'SELECT s.*,b.name company,b.mailbox,b.demo FROM workforce_settings s JOIN businesses b ON b.id=s.business_id WHERE s.business_id=?' +
-      (lock ? ' FOR UPDATE' : ''),
+      (lock ? ' FOR UPDATE OF s' : ''),
     [b],
     db,
   )
@@ -382,7 +382,7 @@ export async function deliverOne(send = submit, businessId = null) {
   await tx(async (db) => {
     const s = await settings(b, db, true),
       j = await one(
-        "SELECT r.*,n.rule_name,n.channel,n.template,n.title,n.attachment_id,n.body custom_body,w.name,w.department,w.active,w.consent,w.mobile,w.email FROM workforce_notification_recipients r JOIN workforce_notifications n ON n.id=r.notification_id LEFT JOIN workforce_workers w ON w.id=r.worker_id WHERE r.business_id=? AND r.id=? AND r.state='Processing' FOR UPDATE",
+        "SELECT r.*,n.request_key,n.rule_name,n.channel,n.template,n.title,n.attachment_id,n.body custom_body,w.name,w.department,w.active,w.consent,w.mobile,w.email FROM workforce_notification_recipients r JOIN workforce_notifications n ON n.id=r.notification_id LEFT JOIN workforce_workers w ON w.id=r.worker_id WHERE r.business_id=? AND r.id=? AND r.state='Processing' FOR UPDATE",
         [b, id],
         db,
       )
@@ -395,8 +395,11 @@ export async function deliverOne(send = submit, businessId = null) {
       providerId = null
     const eligible = j.worker_id
       ? j.active && j.consent && j.destination === (j.channel === 'email' ? j.email : j.mobile)
-      : j.rule_name === 'owner_notice' && j.destination === s.mailbox
-    if (!eligible) detail = 'Worker eligibility or contact changed.'
+      : j.channel==='whatsapp_web' ? !!await one('SELECT business_id FROM ops_config WHERE business_id=? AND owner_verified=1 AND owner_phone=?',[b,j.destination],db) : ['explicit','scheduled','owner_notice'].includes(j.rule_name) && j.destination===s.mailbox
+    const taskReminder=/^task-reminder:(\d+):/.exec(j.request_key)
+    const stillDue=!taskReminder||await one("SELECT id FROM ops_tasks WHERE business_id=? AND id=? AND worker_id=? AND remind=1 AND state NOT IN ('Completed','Submitted','Cancelled')",[b,taskReminder[1],j.worker_id],db)
+    if(!stillDue)detail='Task is no longer awaiting work.'
+    else if (!eligible) detail = 'Worker eligibility or contact changed.'
     else if (s.paused || (j.rule_name !== 'explicit' && !s.autopilot)) state = 'Queued'
     else if (Object.hasOwn(s, j.rule_name) && !s[j.rule_name]) detail = 'Automation rule disabled.'
     else if (j.channel === 'cloud' && render(j.template, '', j, s.company) !== j.body)
