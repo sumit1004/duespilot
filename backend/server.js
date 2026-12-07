@@ -9,6 +9,7 @@ import { auth } from './auth.js'
 import routes from './routes.js'
 import workforce, {startWorkforceJobs} from './workforce/routes.js'
 import {callbacks} from './workforce/providers.js'
+import { restoreWorkforceWhatsAppSessions, shutdownWhatsAppSessions } from './workforce/whatsappWeb.js'
 import { startJobs } from './jobs.js'
 import { ingestWebhookEvent, verifyAndRecordCallback, getReceiptStatusByToken } from './razorpay.js'
 export function createApp() {
@@ -125,10 +126,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if(err){console.error('HTTP startup failed:',err.code||'listen error');await pool.end();process.exit(1)}
     jobs=startJobs()
     workforceJobs=startWorkforceJobs()
+    restoreWorkforceWhatsAppSessions()
     console.log('DuesPilot API listening on port '+(env.PORT||5000))
   })
   const stop = () => {
-    const drained = Promise.all([jobs?.stop(),workforceJobs?.stop()])
+    const drained = Promise.all([jobs?.stop(),workforceJobs?.stop(),shutdownWhatsAppSessions()])
     server.close(async () => {
       await drained
       await pool.end()

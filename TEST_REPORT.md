@@ -66,3 +66,18 @@ The configured database reported duespilot on MySQL port 3306. The connection us
   - `npm run test:mail` verified live Gmail `SMTP Connected` and `IMAP Connected`.
   - `npm run build` compiled `frontend/dist` cleanly (`5.11s`, `0` errors).
   - Live `duespilot` verification confirmed `DP-LIVE-2003` (`id=12`, `total=65000.00`, `test_verified=65000.00`, `outstanding=0.00`, `recovery=Closed`) and Workspace 1 worker `"Sumit Kumar"` (`salary_paise=10000000`, `payrollRows=0`) intact.
+
+## Simplified QR-Based WhatsApp Web & Attachments Verification (current check)
+
+- **UI & Provider Simplification:** Removed Meta Cloud API configuration panel/fields, click-to-chat instructions, and Open Chat / Manual send workflows for new notifications from [`Workforce.jsx`](frontend/src/Workforce.jsx); replaced them with a single **Connect WhatsApp** card (`MessageCircle` icon, `Disconnected` / `Connected` state, real PNG QR image + 3-step Linked Devices instructions, account name, phone number, session state, **Disconnect**), **Send Notification** button with file attachment upload (`JPG`, `JPEG`, `PNG`, `PDF`, `DOCX`, `XLSX`, `CSV`, `MP4` up to 10 MB), and grouped **Notification history** preserving historical click-to-chat records read-only.
+- **Session Manager & Attachments (`backend/workforce/whatsappWeb.js`, `attachments.js`, `schema.sql`, `routes.js`, `server.js`):**
+  - Implemented workspace-scoped `whatsapp-web.js` + `LocalAuth` (`ws-<businessId>`) stored outside public paths under `.local/whatsapp-sessions/` (excluded in `.gitignore`), non-blocking restart restoration, concurrent-init locking, graceful `Paused` handling when disconnected + stale reminder cancellation on reconnect, and `message_ack` status tracking (`Submitted` -> `Sent` -> `Delivered` -> `Read` / `Failed`).
+  - Added `workforce_attachments` BLOB storage with magic-byte validation, multi-worker confidential payroll blocking, scheduled retention, and unused/expired cleanup.
+- **Post-edit test results:**
+  - `node --check` passed on all `backend/*.js`, `backend/workforce/*.js`, and `tests/*.js` (`Syntax OK`).
+  - `npm test` passed **30 of 30** unit tests (`0` failures), including template placeholder guards and attachment validation.
+  - `npm run test:integration` on `duespilot_test` passed **41 of 41** tests across all six suites (`0` failures), including WhatsApp Web QR lifecycle (`qr_ready -> authenticating -> ready`), image/PDF attachment delivery, `Sent -> Delivered -> Read` acks, disconnect pause + reconnect resume, cross-workspace isolation, and confidential payroll protection.
+  - Live Chrome + `whatsapp-web.js` verification on isolated `duespilot_test` launched Google Chrome, reached `web.whatsapp.com`, and generated an actual PNG QR (`status: "qr_ready"`, `qrLen: 6674`, `lastError: ""`), followed by clean logout/disconnect.
+  - `npm run test:workforce-clock` on `duespilot_workforce_clock_test` passed (`Clock PASS`, 2m0s).
+  - `npm run test:browser` passed Playwright Chromium desktop and mobile (`Browser PASS`).
+  - `npm run build` succeeded cleanly (`2.70s`, `0` errors).

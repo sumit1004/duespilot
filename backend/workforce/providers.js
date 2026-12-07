@@ -3,6 +3,7 @@ import { env, query, one, requireThat } from '../db.js'
 import { mode, checkLive } from '../transport.js'
 import { gmailTransport } from '../mail.js'
 import { templates } from './domain.js'
+import { isSessionReady, sendWhatsAppWebMessage } from './whatsappWeb.js'
 
 const GRAPH_VERSION_RE = /^v\d+\.\d+$/
 const PHONE_ID_RE = /^\d{5,32}$/
@@ -136,6 +137,7 @@ export function capabilities(s) {
     email: mode(s) === 'Gmail',
     manual: true,
     cloud: Boolean(cfg),
+    whatsapp_web: isSessionReady(s.business_id),
     mailbox: mode(s) === 'Gmail' ? s.mailbox : null,
     whatsapp: {
       cloudConnected: Boolean(cfg),
@@ -260,6 +262,17 @@ export async function submit(s, j) {
       subject: j.title,
       text: j.body,
       messageId: '<workforce-' + j.business_id + '-' + j.id + '@duespilot.local>',
+      ...(j.attachment
+        ? {
+            attachments: [
+              {
+                filename: j.attachment.name,
+                content: Buffer.from(j.attachment.data),
+                contentType: j.attachment.mime,
+              },
+            ],
+          }
+        : {}),
     })
     requireThat(
       sent.accepted?.some((a) => String(a).toLowerCase() === j.destination.toLowerCase()),
@@ -267,6 +280,13 @@ export async function submit(s, j) {
       'Recipient rejected.',
     )
     return sent.messageId
+  }
+  if (j.channel === 'whatsapp_web') {
+    return sendWhatsAppWebMessage(s.business_id, {
+      toMobile: j.destination,
+      text: j.body,
+      attachment: j.attachment || null,
+    })
   }
   const cfg = resolveCloudConfig(s)
   requireThat(

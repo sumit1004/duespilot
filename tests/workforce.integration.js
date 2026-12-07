@@ -477,6 +477,164 @@ test('Workforce owner workflows in isolated MySQL workspaces', async (t) => {
         }
       },
     )
+    await t.test(
+      'WhatsApp Web QR session lifecycle, attachments, individual/multi send, ack statuses, pause/resume & isolation',
+      async () => {
+        const { EventEmitter } = await import('node:events')
+        const { setWhatsAppWebFactory, getSessionStatus } = await import(
+          '../backend/workforce/whatsappWeb.js'
+        )
+        const { reconcilePausedWhatsAppJobs } = await import('../backend/workforce/service.js')
+        const { cleanupExpiredWorkforceAttachments } = await import(
+          '../backend/workforce/attachments.js'
+        )
+
+        const clients = new Map()
+        const sentMessages = []
+        setWhatsAppWebFactory((bid) => {
+          const client = new EventEmitter()
+          client.info = { pushname: 'Owner Test Phone', wid: { user: '919876543210' } }
+          client.destroyed = false
+          client.loggedOut = false
+          client.initialize = async () => {
+            client.emit('qr', 'MOCK_WA_QR_PAYLOAD_' + bid)
+          }
+          client.getNumberId = async (digits) =>
+            digits === '12025550199' ? null : { _serialized: `${digits}@c.us` }
+          client.sendMessage = async (chatId, content, opts = {}) => {
+            const msgId = `true_${chatId}_MSG_${sentMessages.length + 1}`
+            sentMessages.push({ bid, chatId, content, opts, msgId })
+            return { id: { _serialized: msgId } }
+          }
+          client.logout = async () => {
+            client.loggedOut = true
+          }
+          client.destroy = async () => {
+            client.destroyed = true
+          }
+          clients.set(bid, client)
+          return client
+        })
+
+        try {
+          // 1. Disconnected state blocks send clearly without falling back to Gmail
+          const disc = await get()
+          assert.equal(disc.whatsapp.connected, false)
+          const blocked = await a
+            .call('post', '/notifications')
+            .send(compose([w.id], { channel: 'whatsapp_web' }))
+          assert.equal(blocked.status, 409)
+          assert.match(blocked.body.error, /Connect WhatsApp/i)
+
+          // 2. Concurrent connect calls initialize once and produce real QR data URL
+          const [c1, c2] = await Promise.all([
+            post('/whatsapp/connect', {}, 200),
+            post('/whatsapp/connect', {}, 200),
+          ])
+          assert.equal(c1.whatsapp.status, 'qr_ready')
+          assert.equal(c2.whatsapp.status, 'qr_ready')
+          assert.match(c1.whatsapp.qrDataUrl, /^data:image\/png;base64,/)
+          const qrRes = await a.call('get', '/whatsapp/qr')
+          assert.equal(qrRes.status, 200)
+          assert.equal(qrRes.body.qrDataUrl, c1.whatsapp.qrDataUrl)
+
+          // 3. Authenticating -> Ready confirms connected account & number
+          const cli = clients.get(a.b)
+          cli.emit('authenticated')
+          assert.equal((await get()).whatsapp.connected, false)
+          assert.equal((await get()).whatsapp.status, 'authenticating')
+          cli.emit('ready')
+          await new Promise((r) => setTimeout(r, 40))
+          const readyState = await get()
+          assert.equal(readyState.whatsapp.connected, true)
+          assert.equal(readyState.whatsapp.accountName, 'Owner Test Phone')
+          assert.equal(readyState.whatsapp.phoneNumber, '+919876543210')
+          assert.equal((await other.call('get', '/whatsapp/status')).body.connected, false)
+
+          // 4. Upload PNG image & PDF document; delete unused works cleanly; cross-workspace isolated
+          const pngUp = await a
+            .call('post', '/attachments')
+            .attach('file', Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2]), 'flyer.png')
+          assert.equal(pngUp.status, 201, pngUp.text)
+          const pdfUp = await a
+            .call('post', '/attachments')
+            .attach('file', Buffer.from('%PDF-1.4\nhello\n%%EOF'), 'roster.pdf')
+          assert.equal(pdfUp.status, 201, pdfUp.text)
+          const tempUp = await a
+            .call('post', '/attachments')
+            .attach('file', Buffer.from('%PDF-1.4\ntemp\n%%EOF'), 'temp.pdf')
+          assert.equal(tempUp.status, 201)
+          assert.equal((await a.call('delete', '/attachments/' + tempUp.body.id)).status, 200)
+
+          // Cross-workspace attachment ID rejected
+          assert.equal(
+            (
+              await other
+                .call('post', '/notifications')
+                .send({ ...compose(ids.slice(0, 1)), channel: 'whatsapp_web', attachment_id: pdfUp.body.id })
+            ).status,
+            422,
+          )
+
+          // Confidential bulk payroll document blocked for multi-worker send
+          const secretDoc = await a
+            .call('post', '/attachments')
+            .attach('file', Buffer.from('%PDF-1.4\npayroll\n%%EOF'), 'payroll_ledger_dec.pdf')
+          assert.equal(secretDoc.status, 201)
+          const blockedConfidential = await a
+            .call('post', '/notifications')
+            .send(compose(ids.slice(0, 2), { channel: 'whatsapp_web', attachment_id: secretDoc.body.id }))
+          assert.equal(blockedConfidential.status, 422)
+
+          // 5. Individual text + Image + Multi-worker PDF notifications deliver through whatsapp_web
+          const camp1 = await post(
+            '/notifications',
+            compose([w.id], { channel: 'whatsapp_web', attachment_id: pngUp.body.id }),
+          )
+          const camp2 = await post(
+            '/notifications',
+            compose(ids.slice(0, 2), { channel: 'whatsapp_web', attachment_id: pdfUp.body.id }),
+          )
+          await drain()
+          assert.equal(sentMessages.length, 3)
+          assert.equal(sentMessages[0].opts.caption.includes('QA Workforce'), true)
+          assert.equal(sentMessages[0].opts.sendMediaAsDocument, undefined)
+          assert.equal(sentMessages[1].opts.sendMediaAsDocument, true)
+
+          // 6. Real message_ack updates Submitted -> Sent -> Delivered -> Read
+          const firstMsgId = sentMessages[0].msgId
+          assert.equal((await states(camp1.id))[0].state, 'Submitted')
+          cli.emit('message_ack', { id: { _serialized: firstMsgId } }, 1)
+          await new Promise((r) => setTimeout(r, 30))
+          assert.equal((await states(camp1.id))[0].state, 'Sent')
+          cli.emit('message_ack', { id: { _serialized: firstMsgId } }, 2)
+          await new Promise((r) => setTimeout(r, 30))
+          assert.equal((await states(camp1.id))[0].state, 'Delivered')
+          cli.emit('message_ack', { id: { _serialized: firstMsgId } }, 3)
+          await new Promise((r) => setTimeout(r, 30))
+          assert.equal((await states(camp1.id))[0].state, 'Read')
+
+          // 7. Disconnect pauses queued jobs, and reconnect resumes non-expired jobs cleanly
+          const campPaused = await post('/notifications', compose([w.id], { channel: 'whatsapp_web' }))
+          await post('/whatsapp/disconnect', {}, 200)
+          assert.equal((await get()).whatsapp.connected, false)
+          await drain()
+          assert.equal((await states(campPaused.id))[0].state, 'Paused')
+
+          await post('/whatsapp/connect', {}, 200)
+          clients.get(a.b).emit('ready')
+          await new Promise((r) => setTimeout(r, 40))
+          await reconcilePausedWhatsAppJobs(a.b)
+          await drain()
+          assert.equal((await states(campPaused.id))[0].state, 'Submitted')
+          await post('/whatsapp/disconnect', {}, 200)
+          assert.equal((await getSessionStatus(a.b)).connected, false)
+          await cleanupExpiredWorkforceAttachments()
+        } finally {
+          setWhatsAppWebFactory(null)
+        }
+      },
+    )
   } finally {
     for (const o of [a, other]) if (o) await query('DELETE FROM users WHERE id=?', [o.id])
     await pool.end()

@@ -120,3 +120,28 @@ test('WhatsApp secret sealing round-trip, masking, and disconnect capabilities i
   assert.equal(disconnected.whatsapp.disconnected, true)
   assert.equal(disconnected.whatsapp.cloudConfigured, true)
 })
+test('Workforce template placeholder guard and attachment validation', async () => {
+  const { validateAttachmentFile, assertAttachmentSafeForRecipients } = await import(
+    '../backend/workforce/attachments.js'
+  )
+  assert.throws(() => render('general', 'Hello {unknown_var}', { language: 'English', name: 'A' }, 'Co'))
+  assert.equal(render('general', 'Hello {name} at {company}', { language: 'English', name: 'Meera' }, 'Studio'), 'Hello Meera at Studio')
+  const png = validateAttachmentFile({
+    originalname: 'schedule.png',
+    buffer: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0]),
+  })
+  assert.equal(png.mime, 'image/png')
+  const pdf = validateAttachmentFile({
+    originalname: 'shift.pdf',
+    buffer: Buffer.from('%PDF-1.4 sample\n%%EOF'),
+  })
+  assert.equal(pdf.mime, 'application/pdf')
+  assert.throws(() =>
+    validateAttachmentFile({
+      originalname: 'fake.png',
+      buffer: Buffer.from('NOT_A_PNG'),
+    }),
+  )
+  assert.throws(() => assertAttachmentSafeForRecipients('payroll_ledger_dec.pdf', 3))
+  assert.doesNotThrow(() => assertAttachmentSafeForRecipients('shift.pdf', 3))
+})

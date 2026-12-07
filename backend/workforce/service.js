@@ -14,7 +14,8 @@ import {
 } from './domain.js'
 import { money } from '../domain.js'
 import { capabilities, submit } from './providers.js'
-export const channel = z.enum(['email', 'manual', 'cloud'])
+import { getAttachmentForBusiness, assertAttachmentSafeForRecipients } from './attachments.js'
+export const channel = z.enum(['email', 'manual', 'cloud', 'whatsapp_web'])
 export const message = z.object({
   title: z
     .string()
@@ -25,6 +26,7 @@ export const message = z.object({
   template: z.enum(Object.keys(templates)),
   body: z.string().trim().max(3000).default(''),
   channel,
+  attachment_id: z.number().int().positive().nullable().optional().default(null),
   ids: z.array(z.number().int().positive()).min(1).max(1000),
   key: z.uuid(),
 })
@@ -136,11 +138,13 @@ export async function campaign(db, s, v, rule = 'explicit', optional = false) {
   if (!optional) {
     if (!capabilities(s)[v.channel]) {
       const msg =
-        v.channel === 'cloud'
-          ? s.wa_disconnected
-            ? 'WhatsApp Business Platform is disconnected for this workspace. Reconnect it in Notifications or explicitly select Gmail / Click-to-Chat.'
-            : 'WhatsApp Business Platform is not connected. Add your Meta Cloud API Phone Number ID and Access Token in Notifications, or explicitly choose another channel.'
-          : 'Gmail is not connected to this workspace. Connect Gmail in Account Settings or choose another channel.'
+        v.channel === 'whatsapp_web'
+          ? 'WhatsApp is not connected. Click Connect WhatsApp and scan the QR code before sending.'
+          : v.channel === 'cloud'
+            ? s.wa_disconnected
+              ? 'WhatsApp Business Platform is disconnected for this workspace.'
+              : 'WhatsApp Business Platform is not connected.'
+            : 'Gmail is not connected to this workspace. Connect Gmail in Account Settings or choose WhatsApp.'
       requireThat(false, 409, msg)
     }
     requireThat(!s.paused, 409, 'Emergency pause is on.')
@@ -150,15 +154,23 @@ export async function campaign(db, s, v, rule = 'explicit', optional = false) {
     422,
     'Select a standard approved WhatsApp template.',
   )
+  let attachmentId = v.attachment_id || null
+  if (attachmentId) {
+    const att = await getAttachmentForBusiness(b, attachmentId, db)
+    requireThat(att, 404, 'Attached file was not found or has expired.')
+    assertAttachmentSafeForRecipients(att.name, selected.length)
+    await query('UPDATE workforce_attachments SET expires_at=NULL WHERE business_id=? AND id=?', [b, attachmentId], db)
+  }
   const at=v.scheduled?scheduledUtc(v.scheduled,s.timezone):null
+  const initialPaused = v.channel === 'whatsapp_web' && !v.scheduled && !capabilities(s).whatsapp_web
   const result = await query(
-    'INSERT INTO workforce_notifications(business_id,request_key,title,template,body,channel,rule_name,run_at) VALUES(?,?,?,?,?,?,?,COALESCE(?,UTC_TIMESTAMP()))',
-    [b, v.key, v.title, v.template, v.body, v.channel, rule,at],
+    'INSERT INTO workforce_notifications(business_id,request_key,title,template,body,channel,rule_name,attachment_id,run_at) VALUES(?,?,?,?,?,?,?,?,COALESCE(?,UTC_TIMESTAMP()))',
+    [b, v.key, v.title, v.template, v.body, v.channel, rule, attachmentId, at],
     db,
   )
   for (const w of selected) {
     await query(
-      "INSERT INTO workforce_notification_recipients(business_id,notification_id,worker_id,destination,body,language,state,next_at) VALUES(?,?,?,?,?,?,?,COALESCE(?,UTC_TIMESTAMP()))",
+      "INSERT INTO workforce_notification_recipients(business_id,notification_id,worker_id,destination,body,language,state,detail,next_at) VALUES(?,?,?,?,?,?,?,?,COALESCE(?,UTC_TIMESTAMP()))",
       [
         b,
         result.insertId,
@@ -166,7 +178,8 @@ export async function campaign(db, s, v, rule = 'explicit', optional = false) {
         v.channel === 'email' ? w.email : w.mobile,
         render(v.template, v.body, w, s.company),
         w.language,
-        v.scheduled ? 'Scheduled' : 'Queued',
+        v.scheduled ? 'Scheduled' : initialPaused ? 'Paused' : 'Queued',
+        initialPaused ? 'Paused: WhatsApp Web session is disconnected.' : '',
         at,
       ],
       db,
@@ -369,11 +382,14 @@ export async function deliverOne(send = submit, businessId = null) {
   await tx(async (db) => {
     const s = await settings(b, db, true),
       j = await one(
-        "SELECT r.*,n.rule_name,n.channel,n.template,n.title,n.body custom_body,w.name,w.department,w.active,w.consent,w.mobile,w.email FROM workforce_notification_recipients r JOIN workforce_notifications n ON n.id=r.notification_id LEFT JOIN workforce_workers w ON w.id=r.worker_id WHERE r.business_id=? AND r.id=? AND r.state='Processing' FOR UPDATE",
+        "SELECT r.*,n.rule_name,n.channel,n.template,n.title,n.attachment_id,n.body custom_body,w.name,w.department,w.active,w.consent,w.mobile,w.email FROM workforce_notification_recipients r JOIN workforce_notifications n ON n.id=r.notification_id LEFT JOIN workforce_workers w ON w.id=r.worker_id WHERE r.business_id=? AND r.id=? AND r.state='Processing' FOR UPDATE",
         [b, id],
         db,
       )
     if (!j) return
+    if (j.attachment_id) {
+      j.attachment = await getAttachmentForBusiness(b, j.attachment_id, db)
+    }
     let state = 'Cancelled',
       detail = '',
       providerId = null
@@ -386,14 +402,22 @@ export async function deliverOne(send = submit, businessId = null) {
     else if (j.channel === 'cloud' && render(j.template, '', j, s.company) !== j.body)
       detail = 'Personalization changed. Review and send a new campaign.'
     else if (j.channel === 'manual') state = 'Manual send required'
-    else if (!capabilities(s)[j.channel]) {
+    else if (j.attachment_id && !j.attachment) {
       state = 'Failed'
-      detail =
-        j.channel === 'cloud'
-          ? s.wa_disconnected
-            ? 'WhatsApp Business Platform disconnected before sending.'
-            : 'WhatsApp Business Platform credentials missing or invalid.'
-          : 'Provider disconnected.'
+      detail = 'Required attachment is no longer available.'
+    } else if (!capabilities(s)[j.channel]) {
+      if (j.channel === 'whatsapp_web') {
+        state = 'Paused'
+        detail = 'Paused: WhatsApp session is disconnected. Connect WhatsApp to resume.'
+      } else {
+        state = 'Failed'
+        detail =
+          j.channel === 'cloud'
+            ? s.wa_disconnected
+              ? 'WhatsApp Business Platform disconnected before sending.'
+              : 'WhatsApp Business Platform credentials missing or invalid.'
+            : 'Provider disconnected.'
+      }
     } else if (await limitReached(db, b, j.channel)) {
       state = 'Queued'
       detail = 'Waiting for channel sending capacity.'
@@ -405,7 +429,7 @@ export async function deliverOne(send = submit, businessId = null) {
       } catch (e) {
         const code = Number(e.responseCode)
         const rawDetail = String(e.providerDetail || e.message || '').trim()
-        if (code >= 400 && code < 500 && j.attempts < 3) {
+        if (code >= 400 && code < 500 && code !== 404 && j.attempts < 3) {
           state = 'Queued'
           detail = rawDetail
             ? ('Temporary rejection: ' + rawDetail).slice(0, 480)
@@ -430,6 +454,28 @@ export async function deliverOne(send = submit, businessId = null) {
   return true
 }
 
+export async function reconcilePausedWhatsAppJobs(b) {
+  const s = await settings(b)
+  await query(
+    `UPDATE workforce_notification_recipients r
+     JOIN workforce_notifications n ON n.id=r.notification_id
+     SET r.state='Cancelled', r.detail='Cancelled: scheduled reminder expired while WhatsApp was disconnected.'
+     WHERE r.business_id=? AND n.channel='whatsapp_web' AND n.rule_name<>'explicit'
+       AND r.state='Paused' AND n.run_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 30 MINUTE)`,
+    [b],
+  ).catch(() => {})
+  if (!s.paused && capabilities(s).whatsapp_web) {
+    await query(
+      `UPDATE workforce_notification_recipients r
+       JOIN workforce_notifications n ON n.id=r.notification_id
+       SET r.state='Queued', r.detail='Resumed after WhatsApp connected.', r.next_at=UTC_TIMESTAMP()
+       WHERE r.business_id=? AND n.channel='whatsapp_web' AND r.state='Paused'
+         AND (n.rule_name='explicit' OR n.run_at >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 30 MINUTE))`,
+      [b],
+    ).catch(() => {})
+  }
+}
+
 export async function retryFailedRecipient(b, recipientId) {
   return tx(async (db) => {
     const s = await settings(b, db, true)
@@ -440,11 +486,11 @@ export async function retryFailedRecipient(b, recipientId) {
     )
     requireThat(j, 404, 'Notification delivery record not found.')
     requireThat(
-      j.state === 'Failed',
+      j.state === 'Failed' || j.state === 'Paused',
       409,
       j.state === 'Delivery uncertain'
         ? 'Delivery uncertain cannot be automatically retried; verify provider logs first.'
-        : `Only confirmed Failed deliveries can be retried (current state: ${j.state}).`,
+        : `Only Failed or Paused deliveries can be re-queued (current state: ${j.state}).`,
     )
     requireThat(!s.paused, 409, 'Emergency pause is on.')
     requireThat(capabilities(s)[j.channel], 409, 'Selected provider is disconnected or not configured.')

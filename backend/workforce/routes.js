@@ -29,6 +29,7 @@ import {
   tickRules,
   deliverOne,
   retryFailedRecipient,
+  reconcilePausedWhatsAppJobs,
 } from './service.js'
 import {
   capabilities,
@@ -38,9 +39,24 @@ import {
   verifyCloudConnection,
   sendCloudTemplateMessage,
 } from './providers.js'
+import {
+  saveAttachment,
+  deleteUnusedAttachment,
+  cleanupExpiredWorkforceAttachments,
+} from './attachments.js'
+import {
+  getSessionStatus,
+  getSessionQr,
+  initSession,
+  disconnectSession,
+} from './whatsappWeb.js'
 const api = Router(),
   upload = multer({
     limits: { fileSize: 3 * 1024 * 1024, files: 1 },
+    storage: multer.memoryStorage(),
+  }).single('file'),
+  attachmentUpload = multer({
+    limits: { fileSize: 10 * 1024 * 1024, files: 1 },
     storage: multer.memoryStorage(),
   }).single('file')
 const policy = z.object({
@@ -96,7 +112,7 @@ api.get('/', async (req, res) => {
       'salary_paise',
     )
   const deliveries = await query(
-    'SELECT r.id,r.notification_id,r.worker_id,r.destination,r.state,r.detail,r.provider_id,r.attempts,r.next_at,r.submitted_at,r.delivered_at,r.read_at,r.updated_at,r.body,n.title,n.template,n.body AS campaign_body,n.channel,n.rule_name,n.run_at,n.created_at,w.name FROM workforce_notification_recipients r JOIN workforce_notifications n ON n.id=r.notification_id LEFT JOIN workforce_workers w ON w.id=r.worker_id WHERE r.business_id=? ORDER BY n.id DESC,r.id ASC LIMIT 300',
+    'SELECT r.id,r.notification_id,r.worker_id,r.destination,r.state,r.detail,r.provider_id,r.attempts,r.next_at,r.submitted_at,r.delivered_at,r.read_at,r.updated_at,r.body,n.title,n.template,n.body AS campaign_body,n.channel,n.rule_name,n.attachment_id,n.run_at,n.created_at,w.name,a.name AS attachment_name,a.mime AS attachment_mime,a.size_bytes AS attachment_size FROM workforce_notification_recipients r JOIN workforce_notifications n ON n.id=r.notification_id LEFT JOIN workforce_workers w ON w.id=r.worker_id LEFT JOIN workforce_attachments a ON a.business_id=n.business_id AND a.id=n.attachment_id WHERE r.business_id=? ORDER BY n.id DESC,r.id ASC LIMIT 300',
     [b],
   )
   const campaignMap = new Map()
@@ -110,6 +126,14 @@ api.get('/', async (req, res) => {
         body: row.campaign_body || row.body,
         channel: row.channel,
         rule_name: row.rule_name,
+        attachment: row.attachment_id
+          ? {
+              id: row.attachment_id,
+              name: row.attachment_name || 'Attachment',
+              mime: row.attachment_mime || '',
+              size_bytes: row.attachment_size || 0,
+            }
+          : null,
         run_at: row.run_at,
         created_at: row.created_at || row.run_at,
         counts: {
@@ -122,6 +146,7 @@ api.get('/', async (req, res) => {
           delivered: 0,
           read: 0,
           failed: 0,
+          paused: 0,
           manual: 0,
           uncertain: 0,
           cancelled: 0,
@@ -159,9 +184,11 @@ api.get('/', async (req, res) => {
     'SELECT id,spec,next_local,frequency,active FROM workforce_reminders WHERE business_id=? AND active=1 ORDER BY next_local',
     [b],
   )
+  const whatsapp = await getSessionStatus(b, s)
   res.json({
     settings: Object.fromEntries(Object.keys(policy.shape).map((k) => [k, s[k]])),
     providers: capabilities(s),
+    whatsapp,
     workers: ws.map((w) => ({ ...w, salary: decimal(BigInt(w.salary_paise)) })),
     period,
     ledger,
@@ -334,11 +361,26 @@ api.post('/reminders/:id/cancel', async (req, res) => {
 })
 api.post('/deliveries/:id/cancel', async (req, res) => {
   const r = await query(
-    "UPDATE workforce_notification_recipients SET state='Cancelled' WHERE business_id=? AND id=? AND state IN ('Scheduled','Queued','Manual send required')",
+    "UPDATE workforce_notification_recipients SET state='Cancelled' WHERE business_id=? AND id=? AND state IN ('Scheduled','Queued','Paused','Manual send required')",
     [req.b, req.params.id],
   )
   requireThat(r.affectedRows, 409, 'Delivery is no longer cancellable.')
   res.json({ ok: true })
+})
+api.post('/attachments', attachmentUpload, async (req, res) => {
+  res.status(201).json(await saveAttachment(req.b, req.file))
+})
+api.delete('/attachments/:id', async (req, res) => {
+  const id = z.coerce.number().int().positive().parse(req.params.id)
+  res.json(await deleteUnusedAttachment(req.b, id))
+})
+api.get('/whatsapp/status', async (req, res) => {
+  await settings(req.b)
+  res.json(await getSessionStatus(req.b))
+})
+api.get('/whatsapp/qr', async (req, res) => {
+  await settings(req.b)
+  res.json(await getSessionQr(req.b))
 })
 api.post('/deliveries/:id/manual', async (req, res) => {
   const s = await settings(req.b),
@@ -364,6 +406,11 @@ api.post('/deliveries/:id/retry', async (req, res) => {
   res.json({ ok: true, ...out })
 })
 api.post('/whatsapp/connect', async (req, res) => {
+  if (!req.body || !Object.hasOwn(req.body, 'phone_id')) {
+    await settings(req.b)
+    const wa = await initSession(req.b)
+    return res.json({ ok: true, whatsapp: wa })
+  }
   const body = z
     .object({
       phone_id: z.string().trim().regex(/^\d{5,32}$/, 'Enter a valid numeric Meta Phone Number ID.'),
@@ -471,6 +518,11 @@ api.post('/whatsapp/reconnect', async (req, res) => {
   }
 })
 api.post('/whatsapp/disconnect', async (req, res) => {
+  if (!req.body || !Object.hasOwn(req.body, 'clearCredentials')) {
+    await settings(req.b)
+    const wa = await disconnectSession(req.b)
+    return res.json({ ok: true, whatsapp: wa })
+  }
   const { clearCredentials } = z
     .object({ clearCredentials: z.boolean().optional().default(false) })
     .parse(req.body || {})
@@ -624,6 +676,7 @@ export function startWorkforceJobs() {
       await query(
         "UPDATE workforce_notification_recipients SET state='Delivery uncertain',detail='Interrupted submission. Check provider records.' WHERE state='Processing' AND updated_at<UTC_TIMESTAMP()-INTERVAL 5 MINUTE",
       )
+      await cleanupExpiredWorkforceAttachments()
       for (const { business_id: b } of await query(
         'SELECT business_id FROM workforce_settings WHERE autopilot=1 AND paused=0',
       )) {
@@ -632,6 +685,11 @@ export function startWorkforceJobs() {
         } catch (e) {
           console.error('Workforce rules check failed for workspace', b, e.code || e.name)
         }
+      }
+      for (const { business_id: b } of await query(
+        "SELECT DISTINCT business_id FROM workforce_notification_recipients WHERE state='Paused'",
+      )) {
+        await reconcilePausedWhatsAppJobs(b).catch(() => {})
       }
       for (let n = 0; n < 6 && !stopping; n++) if (!(await deliverOne())) break
     } catch {

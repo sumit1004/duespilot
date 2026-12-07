@@ -268,7 +268,13 @@ export async function migrateWorkforceTables(dbName) {
   }
 
   await ensureWfColumns('workforce_settings', [
-    ['wa_connected', 'ALTER TABLE workforce_settings ADD COLUMN wa_connected BOOLEAN NOT NULL DEFAULT 0 AFTER timezone'],
+    ['wa_web_enabled', 'ALTER TABLE workforce_settings ADD COLUMN wa_web_enabled BOOLEAN NOT NULL DEFAULT 0 AFTER timezone'],
+    ['wa_web_status', "ALTER TABLE workforce_settings ADD COLUMN wa_web_status VARCHAR(32) NOT NULL DEFAULT 'disconnected' AFTER wa_web_enabled"],
+    ['wa_web_name', 'ALTER TABLE workforce_settings ADD COLUMN wa_web_name VARCHAR(120) NULL AFTER wa_web_status'],
+    ['wa_web_number', 'ALTER TABLE workforce_settings ADD COLUMN wa_web_number VARCHAR(32) NULL AFTER wa_web_name'],
+    ['wa_web_error', "ALTER TABLE workforce_settings ADD COLUMN wa_web_error VARCHAR(300) NOT NULL DEFAULT '' AFTER wa_web_number"],
+    ['wa_web_updated_at', 'ALTER TABLE workforce_settings ADD COLUMN wa_web_updated_at DATETIME NULL AFTER wa_web_error'],
+    ['wa_connected', 'ALTER TABLE workforce_settings ADD COLUMN wa_connected BOOLEAN NOT NULL DEFAULT 0 AFTER wa_web_updated_at'],
     ['wa_disconnected', 'ALTER TABLE workforce_settings ADD COLUMN wa_disconnected BOOLEAN NOT NULL DEFAULT 0 AFTER wa_connected'],
     ['wa_business_account_id', 'ALTER TABLE workforce_settings ADD COLUMN wa_business_account_id VARCHAR(64) NULL AFTER wa_disconnected'],
     ['wa_phone_id', 'ALTER TABLE workforce_settings ADD COLUMN wa_phone_id VARCHAR(64) NULL AFTER wa_business_account_id'],
@@ -283,9 +289,29 @@ export async function migrateWorkforceTables(dbName) {
     ['wa_last_error', "ALTER TABLE workforce_settings ADD COLUMN wa_last_error VARCHAR(300) NOT NULL DEFAULT '' AFTER wa_last_checked_at"],
   ])
 
+  const [wsChanCol] = await pool.query(
+    `SELECT COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'workforce_settings' AND COLUMN_NAME = 'channel'`,
+    [dbName],
+  )
+  if (wsChanCol[0] && !String(wsChanCol[0].COLUMN_TYPE).includes("'whatsapp_web'")) {
+    await pool.query(
+      "ALTER TABLE workforce_settings MODIFY COLUMN channel ENUM('email','manual','cloud','whatsapp_web') NOT NULL DEFAULT 'whatsapp_web'",
+    )
+  }
+
   await ensureWfColumns('workforce_notifications', [
+    ['attachment_id', 'ALTER TABLE workforce_notifications ADD COLUMN attachment_id INT UNSIGNED NULL AFTER rule_name'],
     ['created_at', 'ALTER TABLE workforce_notifications ADD COLUMN created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP AFTER run_at'],
   ])
+  const [notifChanCol] = await pool.query(
+    `SELECT COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'workforce_notifications' AND COLUMN_NAME = 'channel'`,
+    [dbName],
+  )
+  if (notifChanCol[0] && !String(notifChanCol[0].COLUMN_TYPE).includes("'whatsapp_web'")) {
+    await pool.query(
+      "ALTER TABLE workforce_notifications MODIFY COLUMN channel ENUM('email','manual','cloud','whatsapp_web') NOT NULL",
+    )
+  }
 
   await ensureWfColumns('workforce_notification_recipients', [
     ['submitted_at', 'ALTER TABLE workforce_notification_recipients ADD COLUMN submitted_at DATETIME NULL AFTER detail'],
@@ -298,9 +324,13 @@ export async function migrateWorkforceTables(dbName) {
     [dbName],
   )
   const stateCol = recStateCols.find((c) => String(c.COLUMN_TYPE).startsWith('enum'))
-  if (stateCol && !String(stateCol.COLUMN_TYPE).includes("'Read'")) {
+  if (
+    stateCol &&
+    (!String(stateCol.COLUMN_TYPE).includes("'Read'") ||
+      !String(stateCol.COLUMN_TYPE).includes("'Paused'"))
+  ) {
     await pool.query(
-      "ALTER TABLE workforce_notification_recipients MODIFY COLUMN state ENUM('Scheduled','Queued','Processing','Submitted','Sent','Delivered','Read','Failed','Cancelled','Manual send required','Delivery uncertain') NOT NULL",
+      "ALTER TABLE workforce_notification_recipients MODIFY COLUMN state ENUM('Scheduled','Queued','Processing','Submitted','Sent','Delivered','Read','Failed','Paused','Cancelled','Manual send required','Delivery uncertain') NOT NULL",
     )
   }
   const detailCol = recStateCols.find((c) => String(c.COLUMN_TYPE).startsWith('varchar'))

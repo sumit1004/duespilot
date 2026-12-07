@@ -6,6 +6,9 @@ private/
 dist/
 *.log
 test-results/
+.wwebjs_auth/
+.wwebjs_cache/
+whatsapp-sessions/
 
 
 backups/

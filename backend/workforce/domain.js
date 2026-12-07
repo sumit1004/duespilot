@@ -285,8 +285,16 @@ export function nextDate(local, freq, anchor) {
 export function render(template, body, w, company) {
   let text = body || templates[template]?.[w.language === 'Hindi' ? 1 : 0]
   requireThat(text, 422, 'Write a message or select a template.')
-  return text.replace(/\{(name|department|company)\}/g, (_, k) =>
-    k === 'company' ? company : w[k] || '',
+  const rendered = text.replace(/\{(name|department|company)\}/gi, (_, k) => {
+    const key = k.toLowerCase()
+    if (key === 'company') return company || ''
+    return w[key] || ''
+  })
+  requireThat(
+    !/\{[a-z0-9_]+\}/i.test(rendered),
+    422,
+    'Remove unresolved placeholders. Supported variables are {name}, {department}, and {company}.',
   )
+  return rendered
 }
 export { cents, decimal }
