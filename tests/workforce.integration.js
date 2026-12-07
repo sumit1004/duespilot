@@ -175,9 +175,18 @@ test('Workforce owner workflows in isolated MySQL workspaces', async (t) => {
       'monthly snapshots, exact partial/full verified amounts, references and individual confirmation',
       async () => {
         await policy({ autopilot: true, channel: 'manual', owner_notice: false })
+        const beforePay = await get()
+        assert.equal(beforePay.metrics.payrollGenerated, false)
+        assert.equal(beforePay.metrics.generated, '0')
+        assert.equal(beforePay.metrics.pending, '0')
+        assert.equal(beforePay.metrics.upcoming, '60066')
         assert.equal((await post('/payroll', {}, 200)).count, 6)
         assert.equal((await post('/payroll', {}, 200)).count, 0)
-        const p = (await get()).ledger.find((x) => x.worker_id === w.id)
+        const genPay = await get()
+        assert.equal(genPay.metrics.payrollGenerated, true)
+        assert.equal(genPay.metrics.generated, '60066')
+        assert.equal(genPay.metrics.upcoming, '0')
+        const p = genPay.ledger.find((x) => x.worker_id === w.id)
         assert.equal(String(p.amount), '10011')
         await patch('/workers/' + w.id, { ...w, salary: '101.22' })
         await post('/payroll', {}, 200)
@@ -293,6 +302,9 @@ test('Workforce owner workflows in isolated MySQL workspaces', async (t) => {
           await callback('delivered')
           await callback('sent')
           assert.equal((await states(wa.id))[0].state, 'Delivered')
+          assert.equal((await callback('read')).status, 200)
+          await callback('delivered')
+          assert.equal((await states(wa.id))[0].state, 'Read')
         } finally {
           env.LIVE_EMAIL_ENABLED = 'false'
           ;[env.EMAIL_USER, env.EMAIL_APP_PASSWORD] = prior
@@ -344,6 +356,125 @@ test('Workforce owner workflows in isolated MySQL workspaces', async (t) => {
         assert.equal(after.deliveries.filter((x) => x.state === 'Scheduled').length, 1)
         await post('/reminders/' + rem.id + '/cancel', {}, 200)
         assert.equal((await get()).reminders.length, 0)
+      },
+    )
+    await t.test(
+      'WhatsApp Cloud API connect, disconnect, reconnect, test send, Meta error surfacing, and safe failure retry',
+      async () => {
+        const origFetch = globalThis.fetch
+        let failMode = false
+        const calls = []
+        globalThis.fetch = async (url, opts = {}) => {
+          const u = String(url)
+          if (!u.startsWith('https://graph.facebook.com/')) return origFetch(url, opts)
+          calls.push({ url: u, method: opts.method || 'GET', body: opts.body ? JSON.parse(opts.body) : null })
+          if ((opts.method || 'GET') === 'GET') {
+            if (failMode) {
+              return new Response(
+                JSON.stringify({ error: { message: 'Invalid OAuth access token.', code: 190 } }),
+                { status: 401, headers: { 'Content-Type': 'application/json' } },
+              )
+            }
+            return new Response(
+              JSON.stringify({
+                display_phone_number: '+91 98765 00000',
+                verified_name: 'QA Business WhatsApp',
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            )
+          }
+          if (failMode) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  message: 'Recipient phone number not in allowed list',
+                  code: 131030,
+                  error_data: { details: 'Add recipient under Meta API Setup' },
+                },
+              }),
+              { status: 400, headers: { 'Content-Type': 'application/json' } },
+            )
+          }
+          return new Response(
+            JSON.stringify({ messages: [{ id: 'wamid.test.' + calls.length }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        try {
+          failMode = true
+          const badConn = await a.call('post', '/whatsapp/connect').send({
+            phone_id: '555123456789',
+            token: 'EAA-invalid-secret-token',
+            version: 'v21.0',
+          })
+          assert.equal(badConn.status, 401)
+          const errState = await get()
+          assert.equal(errState.providers.cloud, false)
+          assert.match(errState.providers.whatsapp.lastError, /Meta #190/)
+
+          failMode = false
+          const goodConn = await post(
+            '/whatsapp/connect',
+            {
+              phone_id: '555123456789',
+              token: 'EAA-super-secret-token-9876',
+              version: 'v21.0',
+              template_prefix: 'duespilot_',
+              verify_token: 'qa-vtok-1',
+              app_secret: 'qa-ws-secret-1',
+            },
+            200,
+          )
+          assert.equal(goodConn.whatsapp.cloudConnected, true)
+          assert.equal(goodConn.whatsapp.displayNumber, '+91 98765 00000')
+          assert.equal(goodConn.whatsapp.tokenHint, '••••9876')
+          assert.equal(JSON.stringify(goodConn).includes('EAA-super-secret-token-9876'), false)
+          assert.equal(JSON.stringify(await get()).includes('EAA-super-secret-token-9876'), false)
+
+          const testSend = await post(
+            '/whatsapp/test',
+            { worker_id: w.id, template_name: 'hello_world', language_code: 'en_US' },
+            200,
+          )
+          assert.match(testSend.messageId, /^wamid\.test\./)
+
+          await post('/whatsapp/disconnect', { clearCredentials: false }, 200)
+          const discState = await get()
+          assert.equal(discState.providers.cloud, false)
+          assert.equal(discState.providers.whatsapp.disconnected, true)
+          assert.equal(discState.providers.whatsapp.cloudConfigured, true)
+          const blockedSend = await a
+            .call('post', '/notifications')
+            .send(compose([w.id], { channel: 'cloud', body: '' }))
+          assert.equal(blockedSend.status, 409)
+          assert.match(blockedSend.body.error, /disconnected/i)
+
+          await post('/whatsapp/reconnect', {}, 200)
+          assert.equal((await get()).providers.cloud, true)
+
+          failMode = true
+          const camp = await post('/notifications', compose([w.id], { channel: 'cloud', body: '' }))
+          await drain()
+          const afterFail = await get()
+          const failedRec = afterFail.campaigns.find((c) => c.id === camp.id).recipients[0]
+          assert.equal(failedRec.state, 'Failed')
+          assert.match(failedRec.detail, /Meta #131030/)
+          assert.equal(afterFail.campaigns.find((c) => c.id === camp.id).counts.failed, 1)
+
+          failMode = false
+          await post('/deliveries/' + failedRec.id + '/retry', {}, 200)
+          await drain()
+          const afterRetry = await get()
+          const retriedRec = afterRetry.campaigns.find((c) => c.id === camp.id).recipients[0]
+          assert.equal(retriedRec.state, 'Submitted')
+          assert.match(retriedRec.provider_id, /^wamid\.test\./)
+          assert.equal(
+            (await a.call('post', '/deliveries/' + failedRec.id + '/retry').send({})).status,
+            409,
+          )
+        } finally {
+          globalThis.fetch = origFetch
+        }
       },
     )
   } finally {

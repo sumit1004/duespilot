@@ -3,6 +3,12 @@ CREATE TABLE IF NOT EXISTS workforce_settings (
  welcome BOOLEAN NOT NULL DEFAULT 0, meeting BOOLEAN NOT NULL DEFAULT 1, deadline BOOLEAN NOT NULL DEFAULT 1,
  salary_notice BOOLEAN NOT NULL DEFAULT 1, owner_notice BOOLEAN NOT NULL DEFAULT 1,
  channel ENUM('email','manual','cloud') NOT NULL DEFAULT 'email', timezone VARCHAR(60) NOT NULL DEFAULT 'Asia/Kolkata',
+ wa_connected BOOLEAN NOT NULL DEFAULT 0, wa_disconnected BOOLEAN NOT NULL DEFAULT 0,
+ wa_business_account_id VARCHAR(64) NULL, wa_phone_id VARCHAR(64) NULL,
+ wa_display_number VARCHAR(32) NULL, wa_verified_name VARCHAR(120) NULL,
+ wa_version VARCHAR(16) NOT NULL DEFAULT 'v21.0', wa_template_prefix VARCHAR(48) NOT NULL DEFAULT 'duespilot_',
+ wa_token_enc TEXT NULL, wa_verify_token VARCHAR(128) NULL, wa_app_secret_enc TEXT NULL,
+ wa_last_checked_at DATETIME NULL, wa_last_error VARCHAR(300) NOT NULL DEFAULT '',
  FOREIGN KEY(business_id) REFERENCES businesses(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS workforce_workers (
@@ -27,14 +33,16 @@ CREATE TABLE IF NOT EXISTS workforce_salary_payments (
 CREATE TABLE IF NOT EXISTS workforce_notifications (
  id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,business_id INT UNSIGNED NOT NULL,request_key VARCHAR(150) NOT NULL,
  title VARCHAR(160) NOT NULL,template VARCHAR(32) NOT NULL,body TEXT NOT NULL,channel ENUM('email','manual','cloud') NOT NULL,
- rule_name VARCHAR(32) NOT NULL,run_at DATETIME NOT NULL, UNIQUE KEY(business_id,request_key), UNIQUE KEY(business_id,id),
+ rule_name VARCHAR(32) NOT NULL,run_at DATETIME NOT NULL,created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ UNIQUE KEY(business_id,request_key), UNIQUE KEY(business_id,id),
  FOREIGN KEY(business_id) REFERENCES businesses(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS workforce_notification_recipients (
  id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,business_id INT UNSIGNED NOT NULL,notification_id INT UNSIGNED NOT NULL,
  worker_id INT UNSIGNED, destination VARCHAR(254) NOT NULL, body TEXT NOT NULL,language VARCHAR(10) NOT NULL,
- state ENUM('Scheduled','Queued','Processing','Submitted','Sent','Delivered','Failed','Cancelled','Manual send required','Delivery uncertain') NOT NULL,
- next_at DATETIME NOT NULL, attempts INT NOT NULL DEFAULT 0,provider_id VARCHAR(255),detail VARCHAR(250),
+ state ENUM('Scheduled','Queued','Processing','Submitted','Sent','Delivered','Read','Failed','Cancelled','Manual send required','Delivery uncertain') NOT NULL,
+ next_at DATETIME NOT NULL, attempts INT NOT NULL DEFAULT 0,provider_id VARCHAR(255),detail VARCHAR(500),
+ submitted_at DATETIME NULL, delivered_at DATETIME NULL, read_at DATETIME NULL,
  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
  UNIQUE KEY(notification_id,worker_id), KEY(state,next_at),
  FOREIGN KEY(business_id,notification_id) REFERENCES workforce_notifications(business_id,id) ON DELETE CASCADE,

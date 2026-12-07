@@ -74,6 +74,8 @@ try {
   await page.getByLabel('Subject or reminder title').fill('Browser announcement')
   await page.getByRole('button',{name:'Prepare chats to 6'}).click()
   await page.getByRole('navigation',{name:'Workforce sections'}).getByRole('button',{name:'Notifications'}).click()
+  await page.getByText(/WhatsApp Business Platform \(Official Meta Cloud API\)/).waitFor()
+  await page.getByText(/Selected: 6/).waitFor()
   await page.getByText(/Browser worker 1 · Browser announcement/).waitFor()
   await page.setViewportSize({width:390,height:844})
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),JSON.stringify(await page.locator('body *').evaluateAll(nodes=>nodes.filter(n=>n.getBoundingClientRect().right>innerWidth+1).slice(0,12).map(n=>[n.tagName,n.className,Math.ceil(n.getBoundingClientRect().right)]))))

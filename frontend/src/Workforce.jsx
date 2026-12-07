@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { Upload, Send, Wallet, Plus, Power } from 'lucide-react'
 import {
   api,
@@ -247,12 +247,25 @@ function Importer({ d, close, save }) {
     </Modal>
   )
 }
-function Composer({ d, save, close, scheduled = false }) {
+function stateTone(state) {
+  if (['Delivered', 'Read'].includes(state)) return 'ok'
+  if (['Submitted', 'Sent'].includes(state)) return 'info'
+  if (['Failed'].includes(state)) return 'bad'
+  if (['Delivery uncertain', 'Manual send required', 'Scheduled', 'Queued', 'Processing'].includes(state))
+    return 'warn'
+  return ''
+}
+
+function Composer({ d, save, close, scheduled = false, onOpenConnections }) {
   const [v, set] = useState({
       title: '',
       template: 'general',
       body: '',
-      channel: d.providers[d.settings.channel] ? d.settings.channel : 'manual',
+      channel: d.providers[d.settings.channel]
+        ? d.settings.channel
+        : d.settings.channel === 'cloud'
+          ? 'cloud'
+          : 'manual',
       ids: [],
       at: '',
       frequency: 'once',
@@ -272,7 +285,9 @@ function Composer({ d, save, close, scheduled = false }) {
         ? v.ids.filter((id) => eligible.some((w) => w.id === id))
         : eligible
             .filter((w) => scope === 'all' || w.department === scope.slice(4))
-            .map((w) => w.id)
+            .map((w) => w.id),
+    providerReady = !!d.providers[v.channel],
+    waInfo = d.providers.whatsapp || {}
   return (
     <Modal title={later ? 'Schedule notification' : 'Send notification'} onClose={close}>
       <form
@@ -303,8 +318,9 @@ function Composer({ d, save, close, scheduled = false }) {
               }
             >
               {Object.entries(channels).map(([k, t]) => (
-                <option key={k} value={k} disabled={!d.providers[k]}>
+                <option key={k} value={k}>
                   {t}
+                  {!d.providers[k] ? ' (Not connected)' : ''}
                 </option>
               ))}
             </select>
@@ -321,6 +337,34 @@ function Composer({ d, save, close, scheduled = false }) {
             </select>
           </Field>
         </div>
+        {!providerReady && (
+          <Notice bad>
+            {v.channel === 'cloud'
+              ? waInfo.lastError ||
+                (waInfo.disconnected
+                  ? 'WhatsApp Business Platform is disconnected. Reconnect it in Notifications, or explicitly switch to WhatsApp click-to-chat / Gmail.'
+                  : 'WhatsApp Business Platform is not connected. Add your Meta Cloud API Phone Number ID and Access Token under Notifications → Messaging Connections, or explicitly select another channel.')
+              : 'Gmail is not connected to this workspace. Connect Gmail in Account → Settings or select another channel.'}{' '}
+            {onOpenConnections && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  close()
+                  onOpenConnections()
+                }}
+              >
+                Open connections
+              </button>
+            )}
+          </Notice>
+        )}
+        {v.channel === 'manual' && (
+          <Notice>
+            WhatsApp click-to-chat does not send automatically. It queues Open chat links so you can
+            send from Linked Devices on WhatsApp Web or WhatsApp App.
+          </Notice>
+        )}
         {scope === 'selected' && (
           <div className="wf-choices">
             {eligible.map((w) => (
@@ -335,9 +379,12 @@ function Composer({ d, save, close, scheduled = false }) {
                     )
                   }
                 />
-                {w.name} · {w.code}
+                {w.name} · {w.code} ({v.channel === 'email' ? w.email : w.mobile})
               </label>
             ))}
+            {!eligible.length && (
+              <small>No active, consenting workers have a {v.channel === 'email' ? 'valid email' : 'mobile number'}.</small>
+            )}
           </div>
         )}
         <p>{ids.length} eligible recipients</p>
@@ -399,9 +446,10 @@ function Composer({ d, save, close, scheduled = false }) {
         <Notice bad>{err}</Notice>
         <button
           className="btn primary"
-          disabled={busy || !ids.length || !d.providers[v.channel] || !!d.settings.paused}
+          disabled={busy || !ids.length || !providerReady || !!d.settings.paused}
         >
-          {later ? 'Schedule' : v.channel === 'manual' ? 'Prepare chats' : 'Send'} to {ids.length}
+          {later ? 'Schedule' : v.channel === 'manual' ? 'Prepare chats' : 'Send notification'} to{' '}
+          {ids.length}
         </button>
       </form>
     </Modal>
@@ -464,6 +512,373 @@ function Payment({ row, close, save, d }) {
     </Modal>
   )
 }
+function WhatsAppConnectionCard({ d, refresh, notify }) {
+  const wa = d.providers.whatsapp || {}
+  const [showSetup, setShowSetup] = useState(false)
+  const [showTest, setShowTest] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [formErr, setFormErr] = useState('')
+  const [testResult, setTestResult] = useState(null)
+  const [cfg, setCfg] = useState({
+    phone_id: wa.phoneId || '',
+    business_account_id: wa.businessAccountId || '',
+    token: '',
+    version: wa.apiVersion || 'v21.0',
+    template_prefix: wa.templatePrefix || 'duespilot_',
+    verify_token: '',
+    app_secret: '',
+  })
+  const eligibleWorkers = d.workers.filter((w) => w.active && w.consent && w.mobile)
+  const [testForm, setTestForm] = useState({
+    worker_id: eligibleWorkers[0]?.id ? String(eligibleWorkers[0].id) : '',
+    mobile: '',
+    template_name: 'hello_world',
+    language_code: 'en_US',
+  })
+
+  const statusLabel = wa.cloudConnected
+    ? 'Connected'
+    : wa.disconnected
+      ? 'Disconnected'
+      : wa.lastError
+        ? 'Configuration error'
+        : 'Not connected'
+  const statusClass = wa.cloudConnected ? 'ok' : wa.lastError ? 'bad' : 'warn'
+  const webhookUrl =
+    (typeof window !== 'undefined' ? window.location.origin : '') +
+    (wa.webhookPath || '/api/webhooks/workforce-whatsapp')
+
+  async function runAction(fn, msg) {
+    setBusy(true)
+    setFormErr('')
+    try {
+      const res = await fn()
+      await refresh()
+      if (msg) notify(msg)
+      return res
+    } catch (e) {
+      setFormErr(e.message)
+      notify(e.message, true)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="wf-conn-grid">
+      <div className="wf-conn-card">
+        <div className="wf-conn-head">
+          <div>
+            <strong>Gmail</strong>
+            <div>
+              <small>{d.providers.email ? d.providers.mailbox : 'Not connected to this workspace'}</small>
+            </div>
+          </div>
+          <span className={'wf-pill ' + (d.providers.email ? 'ok' : 'warn')}>
+            {d.providers.email ? 'Connected' : 'Not connected'}
+          </span>
+        </div>
+        {d.providers.email && (
+          <div className="buttons" style={{ marginTop: 10 }}>
+            <Button
+              disabled={busy}
+              onClick={async () => {
+                const r = await api('/settings/test-email', 'POST', {})
+                notify(
+                  'SMTP: ' + r.SMTP + ' · IMAP: ' + r.IMAP,
+                  r.SMTP !== 'Connected' || r.IMAP !== 'Connected',
+                )
+              }}
+            >
+              Check Gmail connection
+            </Button>
+          </div>
+        )}
+      </div>
+
+      <div className="wf-conn-card">
+        <div className="wf-conn-head">
+          <div>
+            <strong>WhatsApp Business Platform (Official Meta Cloud API)</strong>
+            <div>
+              <small>Used for unattended automatic sending & scheduled reminders</small>
+            </div>
+          </div>
+          <span className={'wf-pill ' + statusClass}>{statusLabel}</span>
+        </div>
+
+        <div className="wf-conn-meta">
+          <div>
+            <span>Provider type</span>
+            {wa.cloudConnected
+              ? 'Official Meta Cloud API (' + (wa.source === 'environment' ? 'Server env' : 'Workspace') + ')'
+              : 'Official Meta Cloud API (Disconnected)'}
+          </div>
+          <div>
+            <span>Connected business number</span>
+            {wa.displayNumber || (wa.cloudConnected ? 'Phone ID ' + wa.phoneId : 'Not verified')}
+            {wa.verifiedName ? ' · ' + wa.verifiedName : ''}
+          </div>
+          <div>
+            <span>Automatic sending</span>
+            {wa.automaticAvailable ? 'Available (approved templates)' : 'Unavailable'}
+          </div>
+          <div>
+            <span>Credentials</span>
+            {wa.phoneId ? `Phone ID ${wa.phoneId} · Token ${wa.tokenHint || 'saved'}` : 'None configured'}
+          </div>
+        </div>
+
+        {wa.lastError && <Notice bad>Provider error: {wa.lastError}</Notice>}
+
+        <div className="buttons">
+          <Button
+            onClick={() => {
+              setCfg({
+                phone_id: wa.phoneId || '',
+                business_account_id: wa.businessAccountId || '',
+                token: '',
+                version: wa.apiVersion || 'v21.0',
+                template_prefix: wa.templatePrefix || 'duespilot_',
+                verify_token: '',
+                app_secret: '',
+              })
+              setShowSetup((v) => !v)
+            }}
+          >
+            {wa.cloudConnected ? 'Update connection' : 'Connect WhatsApp API'}
+          </Button>
+          {wa.cloudConfigured && (
+            <Button
+              disabled={busy}
+              onClick={() =>
+                runAction(
+                  () => api('/workforce/whatsapp/reconnect', 'POST', {}),
+                  'Verified WhatsApp Cloud API connection.',
+                )
+              }
+            >
+              Reconnect / Verify
+            </Button>
+          )}
+          {wa.cloudConnected && (
+            <>
+              <Button disabled={busy} onClick={() => setShowTest((v) => !v)}>
+                Send test message
+              </Button>
+              <Button
+                disabled={busy}
+                onClick={() =>
+                  runAction(
+                    () => api('/workforce/whatsapp/disconnect', 'POST', { clearCredentials: false }),
+                    'Disconnected automatic WhatsApp sending.',
+                  )
+                }
+              >
+                Disconnect
+              </Button>
+            </>
+          )}
+        </div>
+
+        {showSetup && (
+          <form
+            className="wf-setup-box"
+            onSubmit={async (e) => {
+              e.preventDefault()
+              const res = await runAction(
+                () => api('/workforce/whatsapp/connect', 'POST', cfg),
+                'Connected WhatsApp Business Platform.',
+              )
+              if (res?.ok) setShowSetup(false)
+            }}
+          >
+            <ol className="wf-help-steps">
+              <li>
+                Open Meta for Developers → WhatsApp → API Setup to copy your{' '}
+                <strong>Phone Number ID</strong> and temporary or permanent System User{' '}
+                <strong>Access Token</strong>.
+              </li>
+              <li>
+                Approve templates named <code className="wf-code">{cfg.template_prefix}welcome</code>,{' '}
+                <code className="wf-code">{cfg.template_prefix}meeting</code>,{' '}
+                <code className="wf-code">{cfg.template_prefix}holiday</code>,{' '}
+                <code className="wf-code">{cfg.template_prefix}deadline</code>,{' '}
+                <code className="wf-code">{cfg.template_prefix}salary</code>,{' '}
+                <code className="wf-code">{cfg.template_prefix}confirmation</code>, and{' '}
+                <code className="wf-code">{cfg.template_prefix}general</code> (or test with Meta’s{' '}
+                <code className="wf-code">hello_world</code>).
+              </li>
+              <li>
+                For delivery receipts (<code className="wf-code">Sent</code> /{' '}
+                <code className="wf-code">Delivered</code> / <code className="wf-code">Read</code>),
+                configure webhook callback URL <code className="wf-code">{webhookUrl}</code> with HTTPS,
+                Verify Token, and App Secret.
+              </li>
+            </ol>
+            <div className="formgrid">
+              <Field
+                label="Meta Phone Number ID"
+                required
+                value={cfg.phone_id}
+                onChange={(e) => setCfg({ ...cfg, phone_id: e.target.value })}
+                placeholder="e.g. 521849201039481"
+              />
+              <Field
+                label="API version"
+                required
+                value={cfg.version}
+                onChange={(e) => setCfg({ ...cfg, version: e.target.value })}
+              />
+              <Field
+                label={wa.tokenHint ? `Access token (leave blank to keep ${wa.tokenHint})` : 'Access token'}
+                type="password"
+                required={!wa.tokenHint}
+                value={cfg.token}
+                onChange={(e) => setCfg({ ...cfg, token: e.target.value })}
+                placeholder="EAA..."
+              />
+              <Field
+                label="Template prefix"
+                value={cfg.template_prefix}
+                onChange={(e) => setCfg({ ...cfg, template_prefix: e.target.value })}
+              />
+              <Field
+                label="WABA ID (optional)"
+                value={cfg.business_account_id}
+                onChange={(e) => setCfg({ ...cfg, business_account_id: e.target.value })}
+              />
+              <Field
+                label={wa.hasVerifyToken ? 'Webhook verify token (saved)' : 'Webhook verify token (optional)'}
+                value={cfg.verify_token}
+                onChange={(e) => setCfg({ ...cfg, verify_token: e.target.value })}
+              />
+              <Field
+                label={wa.hasAppSecret ? 'Meta App Secret (saved)' : 'Meta App Secret (optional)'}
+                type="password"
+                value={cfg.app_secret}
+                onChange={(e) => setCfg({ ...cfg, app_secret: e.target.value })}
+              />
+            </div>
+            <Notice bad>{formErr}</Notice>
+            <div className="buttons">
+              <button className="btn primary" disabled={busy}>
+                Verify & Connect
+              </button>
+              <Button type="button" onClick={() => setShowSetup(false)}>
+                Close
+              </Button>
+            </div>
+          </form>
+        )}
+
+        {showTest && wa.cloudConnected && (
+          <form
+            className="wf-setup-box"
+            onSubmit={async (e) => {
+              e.preventDefault()
+              setTestResult(null)
+              const payload = {
+                template_name: testForm.template_name,
+                language_code: testForm.language_code,
+                ...(testForm.worker_id
+                  ? { worker_id: Number(testForm.worker_id) }
+                  : { mobile: testForm.mobile }),
+              }
+              const res = await runAction(
+                () => api('/workforce/whatsapp/test', 'POST', payload),
+                'WhatsApp test message accepted by Meta Graph API.',
+              )
+              if (res) setTestResult(res)
+            }}
+          >
+            <div className="formgrid">
+              <Field label="Authorized worker (consented)">
+                <select
+                  value={testForm.worker_id}
+                  onChange={(e) => setTestForm({ ...testForm, worker_id: e.target.value })}
+                >
+                  <option value="">Enter authorized test number manually</option>
+                  {eligibleWorkers.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name} ({w.mobile})
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              {!testForm.worker_id && (
+                <Field
+                  label="Authorized test mobile"
+                  required
+                  value={testForm.mobile}
+                  onChange={(e) => setTestForm({ ...testForm, mobile: e.target.value })}
+                  placeholder="+919876543210"
+                />
+              )}
+              <Field
+                label="Meta approved template name"
+                required
+                value={testForm.template_name}
+                onChange={(e) => setTestForm({ ...testForm, template_name: e.target.value })}
+              />
+              <Field
+                label="Template language code"
+                required
+                value={testForm.language_code}
+                onChange={(e) => setTestForm({ ...testForm, language_code: e.target.value })}
+              />
+            </div>
+            {testResult && (
+              <Notice>
+                Meta API accepted test send to {testResult.to} · Message ID:{' '}
+                <code className="wf-code">{testResult.messageId}</code>
+              </Notice>
+            )}
+            <Notice bad>{formErr}</Notice>
+            <div className="buttons">
+              <button className="btn primary" disabled={busy}>
+                Send real test
+              </button>
+              <Button type="button" onClick={() => setShowTest(false)}>
+                Close
+              </Button>
+            </div>
+          </form>
+        )}
+      </div>
+
+      <div className="wf-conn-card">
+        <div className="wf-conn-head">
+          <div>
+            <strong>WhatsApp Web / Click-to-Chat (Manual Linked Device)</strong>
+            <div>
+              <small>Official linked-device QR session · Sends manually one chat at a time</small>
+            </div>
+          </div>
+          <span className="wf-pill">Manual send only</span>
+        </div>
+        <ol className="wf-help-steps">
+          <li>
+            Open{' '}
+            <a target="_blank" rel="noreferrer" href="https://web.whatsapp.com/">
+              WhatsApp Web
+            </a>{' '}
+            in a browser tab on this device.
+          </li>
+          <li>
+            On your phone open WhatsApp → <strong>Linked devices</strong> →{' '}
+            <strong>Link a device</strong> and scan the official WhatsApp Web QR code once.
+          </li>
+          <li>
+            Use <strong>Send notification → WhatsApp click-to-chat</strong>, then press{' '}
+            <strong>Open chat</strong> in Notification History and click Send in WhatsApp Web.
+          </li>
+        </ol>
+      </div>
+    </div>
+  )
+}
+
 export function Workforce() {
   const { data: d, error, refresh } = useData(path, true),
     { notify } = useApp(),
@@ -472,6 +887,13 @@ export function Workforce() {
     [row, select] = useState(null),
     [find, search] = useState(''),
     [instruction, type] = useState('')
+  useEffect(() => {
+    if (!d?.deliveries?.some((x) => ['Queued', 'Processing'].includes(x.state))) return
+    const timer = setInterval(() => {
+      refresh().catch(() => {})
+    }, 2500)
+    return () => clearInterval(timer)
+  }, [d?.deliveries, refresh])
   if (!d) return <Load error={error} refresh={refresh} />
   const close = () => {
       set('')
@@ -488,6 +910,7 @@ export function Workforce() {
       set(name)
     }
   const toggle = (k, val) => save('/settings', 'PATCH', { [k]: val })
+  const campaigns = d.campaigns || []
   return (
     <div className="wf-page">
       <PageHead
@@ -503,19 +926,44 @@ export function Workforce() {
       </PageHead>
       <Notice bad>{error}</Notice>
       <div className="metrics wf-metrics">
-        {[
-          ['Workers', d.metrics.total],
-          ['Active workers', d.metrics.active],
-          ['Monthly salary expense', fmt(d.metrics.expense)],
-          ['Verified paid', fmt(d.metrics.paid)],
-          ['Pending payroll', fmt(d.metrics.pending)],
-          ['Scheduled reminders', d.metrics.scheduled],
-        ].map(([l, v]) => (
-          <div key={l}>
-            <span>{l}</span>
-            <strong>{v}</strong>
-          </div>
-        ))}
+        <div>
+          <span>Workers</span>
+          <strong>{d.metrics.total}</strong>
+          <small className="wf-metric-sub">Active workers: {d.metrics.active}</small>
+        </div>
+        <div>
+          <span>Configured monthly expense</span>
+          <strong>{fmt(d.metrics.expense)}</strong>
+          <small className="wf-metric-sub">Active worker salaries</small>
+        </div>
+        <div>
+          <span>Generated payroll ({d.period})</span>
+          <strong>{d.metrics.payrollGenerated ? fmt(d.metrics.generated) : 'Not generated'}</strong>
+          <small className="wf-metric-sub">
+            {d.metrics.payrollGenerated
+              ? `${d.metrics.generatedCount} record(s) created`
+              : `Upcoming ungenerated: ${fmt(d.metrics.upcoming)}`}
+          </small>
+        </div>
+        <div>
+          <span>Verified paid</span>
+          <strong>{fmt(d.metrics.paid)}</strong>
+          <small className="wf-metric-sub">Verified salary receipts</small>
+        </div>
+        <div>
+          <span>Pending generated payroll</span>
+          <strong>{fmt(d.metrics.pending)}</strong>
+          <small className="wf-metric-sub">
+            {d.metrics.payrollGenerated ? 'Generated balance unpaid' : 'Generate payroll to track dues'}
+          </small>
+        </div>
+        <div>
+          <span>Scheduled reminders</span>
+          <strong>{d.metrics.scheduled}</strong>
+          <small className="wf-metric-sub">
+            WhatsApp API: {d.providers.cloud ? 'Connected' : 'Disconnected'}
+          </small>
+        </div>
       </div>
       <div className="buttons">
         <Button onClick={() => open('import')}>
@@ -609,63 +1057,87 @@ export function Workforce() {
         <>
           <section className="card">
             <h2>Communication connections</h2>
-            <p>
-              Gmail · {d.providers.email ? d.providers.mailbox : 'Not connected to this workspace'}
-            </p>
-            {d.providers.email && (
-              <Button
-                onClick={async () => {
-                  const r = await api('/settings/test-email', 'POST', {})
-                  notify(
-                    'SMTP: ' + r.SMTP + ' · IMAP: ' + r.IMAP,
-                    r.SMTP !== 'Connected' || r.IMAP !== 'Connected',
-                  )
-                }}
-              >
-                Check Gmail connection
-              </Button>
-            )}
-            <p>
-              WhatsApp Web · Link your phone under Linked devices, then open each chat and press
-              Send.{' '}
-              <a target="_blank" rel="noreferrer" href="https://web.whatsapp.com/">
-                Open WhatsApp Web
-              </a>
-            </p>
-            <p>
-              WhatsApp Business Platform ·{' '}
-              {d.providers.cloud
-                ? 'Configured for approved templates'
-                : 'Automatic sending unavailable'}
-            </p>
+            <WhatsAppConnectionCard d={d} refresh={refresh} notify={notify} />
           </section>
           <section className="card">
             <h2>Notification history</h2>
-            {d.deliveries.length ? (
-              d.deliveries.map((j) => (
-                <div className="listrow" key={j.id}>
-                  <span>
-                    {j.name || 'Workspace owner'} · {j.title}
-                    <small>
-                      {channels[j.channel]} · {j.state} {j.detail}
-                    </small>
-                  </span>
-                  <div className="buttons">
-                    {j.state === 'Manual send required' && (
-                      <Button
-                        onClick={async () => {
-                          const r = await api(path + '/deliveries/' + j.id + '/manual', 'POST', {})
-                          window.location.assign(r.url)
-                        }}
-                      >
-                        Open chat
-                      </Button>
+            {campaigns.length ? (
+              campaigns.map((c) => (
+                <div className="wf-campaign" key={c.id}>
+                  <div className="wf-conn-head">
+                    <div>
+                      <strong>{c.title}</strong>
+                      <div>
+                        <small>
+                          {channels[c.channel]} · {String(c.created_at || c.run_at || '').slice(0, 19).replace('T', ' ')} UTC
+                          {c.rule_name && c.rule_name !== 'explicit' ? ` · Rule: ${c.rule_name}` : ''}
+                        </small>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="wf-campaign-msg">{c.body}</div>
+                  <div className="wf-count-row">
+                    <span className="wf-pill">Selected: {c.counts.selected}</span>
+                    {c.counts.submitted + c.counts.sent > 0 && (
+                      <span className="wf-pill info">
+                        Submitted: {c.counts.submitted + c.counts.sent}
+                      </span>
                     )}
-                    {['Manual send required', 'Queued', 'Scheduled'].includes(j.state) && (
-                      <Button onClick={() => save('/deliveries/' + j.id + '/cancel', 'POST', {})}>
-                        Cancel
-                      </Button>
+                    {c.counts.delivered + c.counts.read > 0 && (
+                      <span className="wf-pill ok">
+                        Delivered: {c.counts.delivered + c.counts.read}
+                        {c.counts.read > 0 ? ` (${c.counts.read} read)` : ''}
+                      </span>
                     )}
+                    {c.counts.failed > 0 && <span className="wf-pill bad">Failed: {c.counts.failed}</span>}
+                    {c.counts.uncertain > 0 && (
+                      <span className="wf-pill warn">Uncertain: {c.counts.uncertain}</span>
+                    )}
+                    {c.counts.manual > 0 && <span className="wf-pill warn">Manual: {c.counts.manual}</span>}
+                    {c.counts.queued + c.counts.scheduled + c.counts.processing > 0 && (
+                      <span className="wf-pill warn">
+                        Pending: {c.counts.queued + c.counts.scheduled + c.counts.processing}
+                      </span>
+                    )}
+                  </div>
+                  <div className="wf-recip-list">
+                    {c.recipients.map((j) => (
+                      <div className="wf-recip-row" key={j.id}>
+                        <div className="wf-recip-main">
+                          <strong>
+                            {j.name || 'Workspace owner'} · {c.title}
+                          </strong>
+                          <small>
+                            {j.destination}
+                            {j.provider_id ? ` · ID: ${j.provider_id}` : ''}
+                          </small>
+                          {j.detail && <small>{j.detail}</small>}
+                        </div>
+                        <div className="buttons">
+                          <span className={'wf-pill ' + stateTone(j.state)}>{j.state}</span>
+                          {j.state === 'Manual send required' && (
+                            <Button
+                              onClick={async () => {
+                                const r = await api(path + '/deliveries/' + j.id + '/manual', 'POST', {})
+                                window.location.assign(r.url)
+                              }}
+                            >
+                              Open chat
+                            </Button>
+                          )}
+                          {j.state === 'Failed' && (
+                            <Button onClick={() => save('/deliveries/' + j.id + '/retry', 'POST', {})}>
+                              Retry
+                            </Button>
+                          )}
+                          {['Manual send required', 'Queued', 'Scheduled'].includes(j.state) && (
+                            <Button onClick={() => save('/deliveries/' + j.id + '/cancel', 'POST', {})}>
+                              Cancel
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 </div>
               ))
@@ -678,9 +1150,24 @@ export function Workforce() {
       {tab === 'payments' && (
         <section className="card">
           <div className="split">
-            <h2>Monthly payroll</h2>
+            <h2>Monthly payroll ({d.period})</h2>
             <Button onClick={() => save('/payroll', 'POST', {})}>Generate this month</Button>
           </div>
+          {!d.metrics.payrollGenerated ? (
+            <Notice>
+              Payroll for {d.period} has not been generated yet. Configured active salaries total{' '}
+              {fmt(d.metrics.expense)}. Click <strong>Generate this month</strong> to create salary
+              records before recording verified payments.
+            </Notice>
+          ) : (
+            <Notice>
+              Generated: {fmt(d.metrics.generated)} · Verified paid: {fmt(d.metrics.paid)} ·
+              Outstanding: {fmt(d.metrics.pending)}
+              {BigInt(d.metrics.upcoming || 0) > 0n
+                ? ` · Additional upcoming ungenerated: ${fmt(d.metrics.upcoming)}`
+                : ''}
+            </Notice>
+          )}
           <div className="scrolltable">
             <table>
               <thead>
@@ -835,7 +1322,11 @@ export function Workforce() {
       {modal === 'worker' && <WorkerEditor {...{ d, row, save, close }} />}
       {modal === 'import' && <Importer {...{ d, save, close }} />}
       {['compose', 'schedule'].includes(modal) && (
-        <Composer {...{ d, save, close }} scheduled={modal === 'schedule'} />
+        <Composer
+          {...{ d, save, close }}
+          scheduled={modal === 'schedule'}
+          onOpenConnections={() => go('notifications')}
+        />
       )}{' '}
       {modal === 'payment' && <Payment {...{ d, row, save, close }} />}
     </div>

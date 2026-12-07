@@ -4,12 +4,13 @@ import { rateLimit } from 'express-rate-limit'
 import { z } from 'zod'
 import cron from 'node-cron'
 import { readInstruction, checkedInterpretation } from './instructions.js'
-import { tx, query, one, requireThat, exclusive } from '../db.js'
+import { env, tx, query, one, requireThat, exclusive } from '../db.js'
 import { callGeminiWithGuards } from '../ai.js'
 import {
   templates,
   headers,
   decimal,
+  phone,
   templateFile,
   parseSheet,
   preview,
@@ -27,8 +28,16 @@ import {
   log,
   tickRules,
   deliverOne,
+  retryFailedRecipient,
 } from './service.js'
-import { capabilities } from './providers.js'
+import {
+  capabilities,
+  sealSecret,
+  openSecret,
+  resolveCloudConfig,
+  verifyCloudConnection,
+  sendCloudTemplateMessage,
+} from './providers.js'
 const api = Router(),
   upload = multer({
     limits: { fileSize: 3 * 1024 * 1024, files: 1 },
@@ -60,7 +69,9 @@ api.get('/', async (req, res) => {
   const b = req.b,
     s = await settings(b),
     ws = await workers(b),
-    period = localMinute(s.timezone).slice(0, 7)
+    nowLocal = localMinute(s.timezone),
+    dayLocal = nowLocal.slice(0, 10),
+    period = nowLocal.slice(0, 7)
   const ledger = await query(
     'SELECT p.*,w.name FROM workforce_payroll p JOIN workforce_workers w ON w.id=p.worker_id WHERE p.business_id=? ORDER BY period DESC,due,name',
     [b],
@@ -70,12 +81,80 @@ api.get('/', async (req, res) => {
     [b],
   )
   const current = ledger.filter((p) => p.period === period),
+    currentWorkerIds = new Set(current.map((p) => p.worker_id)),
     sum = (list, k) => String(list.reduce((n, x) => n + BigInt(x[k]), 0n))
-  const paid = sum(current, 'paid')
+  const paid = sum(current, 'paid'),
+    generated = sum(current, 'amount'),
+    upcoming = sum(
+      ws.filter(
+        (w) =>
+          w.active &&
+          BigInt(w.salary_paise) > 0n &&
+          (!w.joined || String(w.joined).slice(0, 10) <= dayLocal) &&
+          !currentWorkerIds.has(w.id),
+      ),
+      'salary_paise',
+    )
   const deliveries = await query(
-    'SELECT r.id,r.state,r.detail,r.next_at,r.body,n.title,n.channel,n.rule_name,w.name FROM workforce_notification_recipients r JOIN workforce_notifications n ON n.id=r.notification_id LEFT JOIN workforce_workers w ON w.id=r.worker_id WHERE r.business_id=? ORDER BY r.id DESC LIMIT 200',
+    'SELECT r.id,r.notification_id,r.worker_id,r.destination,r.state,r.detail,r.provider_id,r.attempts,r.next_at,r.submitted_at,r.delivered_at,r.read_at,r.updated_at,r.body,n.title,n.template,n.body AS campaign_body,n.channel,n.rule_name,n.run_at,n.created_at,w.name FROM workforce_notification_recipients r JOIN workforce_notifications n ON n.id=r.notification_id LEFT JOIN workforce_workers w ON w.id=r.worker_id WHERE r.business_id=? ORDER BY n.id DESC,r.id ASC LIMIT 300',
     [b],
   )
+  const campaignMap = new Map()
+  for (const row of deliveries) {
+    let camp = campaignMap.get(row.notification_id)
+    if (!camp) {
+      camp = {
+        id: row.notification_id,
+        title: row.title,
+        template: row.template,
+        body: row.campaign_body || row.body,
+        channel: row.channel,
+        rule_name: row.rule_name,
+        run_at: row.run_at,
+        created_at: row.created_at || row.run_at,
+        counts: {
+          selected: 0,
+          scheduled: 0,
+          queued: 0,
+          processing: 0,
+          submitted: 0,
+          sent: 0,
+          delivered: 0,
+          read: 0,
+          failed: 0,
+          manual: 0,
+          uncertain: 0,
+          cancelled: 0,
+        },
+        recipients: [],
+      }
+      campaignMap.set(row.notification_id, camp)
+    }
+    camp.counts.selected++
+    const key =
+      row.state === 'Manual send required'
+        ? 'manual'
+        : row.state === 'Delivery uncertain'
+          ? 'uncertain'
+          : row.state.toLowerCase()
+    if (Object.hasOwn(camp.counts, key)) camp.counts[key]++
+    camp.recipients.push({
+      id: row.id,
+      worker_id: row.worker_id,
+      name: row.name || 'Workspace owner',
+      destination: row.destination,
+      body: row.body,
+      state: row.state,
+      detail: row.detail,
+      provider_id: row.provider_id,
+      attempts: row.attempts,
+      next_at: row.next_at,
+      submitted_at: row.submitted_at,
+      delivered_at: row.delivered_at,
+      read_at: row.read_at,
+      updated_at: row.updated_at,
+    })
+  }
   const reminders = await query(
     'SELECT id,spec,next_local,frequency,active FROM workforce_reminders WHERE business_id=? AND active=1 ORDER BY next_local',
     [b],
@@ -88,6 +167,7 @@ api.get('/', async (req, res) => {
     ledger,
     payments,
     deliveries,
+    campaigns: [...campaignMap.values()].slice(0, 50),
     reminders: reminders.map((r) => ({
       ...r,
       spec: typeof r.spec === 'string' ? JSON.parse(r.spec) : r.spec,
@@ -103,8 +183,12 @@ api.get('/', async (req, res) => {
         ws.filter((w) => w.active),
         'salary_paise',
       ),
+      generated,
+      generatedCount: current.length,
+      payrollGenerated: current.length > 0,
       paid,
-      pending: String(BigInt(sum(current, 'amount')) - BigInt(paid)),
+      pending: String(BigInt(generated) - BigInt(paid)),
+      upcoming,
       scheduled: reminders.length,
     },
     templates,
@@ -273,6 +357,195 @@ api.post('/deliveries/:id/manual', async (req, res) => {
     'Manual send is no longer eligible.',
   )
   res.json({ url: 'https://wa.me/' + r.mobile.slice(1) + '?text=' + encodeURIComponent(r.body) })
+})
+api.post('/deliveries/:id/retry', async (req, res) => {
+  const id = z.coerce.number().int().positive().parse(req.params.id)
+  const out = await retryFailedRecipient(req.b, id)
+  res.json({ ok: true, ...out })
+})
+api.post('/whatsapp/connect', async (req, res) => {
+  const body = z
+    .object({
+      phone_id: z.string().trim().regex(/^\d{5,32}$/, 'Enter a valid numeric Meta Phone Number ID.'),
+      business_account_id: z.string().trim().max(64).optional().default(''),
+      token: z.string().trim().max(2048).optional().default(''),
+      version: z.string().trim().regex(/^v\d+\.\d+$/, 'Enter an API version like v21.0.').default('v21.0'),
+      template_prefix: z.string().trim().regex(/^[a-z0-9_]{1,40}$/i, 'Use letters, numbers, or underscores.').default('duespilot_'),
+      verify_token: z.string().trim().max(128).optional().default(''),
+      app_secret: z.string().trim().max(256).optional().default(''),
+    })
+    .parse(req.body)
+  const existing = await settings(req.b)
+  const envMatches =
+    String(req.b) === String(env.WORKFORCE_WA_BUSINESS_ID || '') && env.WORKFORCE_WA_TOKEN
+  const token =
+    body.token ||
+    openSecret(existing.wa_token_enc) ||
+    (envMatches ? env.WORKFORCE_WA_TOKEN : '')
+  requireThat(token && token.length >= 10, 422, 'Enter a valid Meta Cloud API Access Token.')
+  try {
+    const verified = await verifyCloudConnection({
+      phoneId: body.phone_id,
+      token,
+      version: body.version,
+    })
+    const appSecretEnc = body.app_secret
+      ? sealSecret(body.app_secret)
+      : existing.wa_app_secret_enc || null
+    const verifyTok = body.verify_token || existing.wa_verify_token || null
+    await tx(async (db) => {
+      await query(
+        `UPDATE workforce_settings
+         SET wa_connected=1,wa_disconnected=0,wa_business_account_id=?,wa_phone_id=?,
+             wa_display_number=?,wa_verified_name=?,wa_version=?,wa_template_prefix=?,
+             wa_token_enc=?,wa_verify_token=?,wa_app_secret_enc=?,wa_last_checked_at=UTC_TIMESTAMP(),wa_last_error=''
+         WHERE business_id=?`,
+        [
+          body.business_account_id || null,
+          body.phone_id,
+          verified.displayNumber || null,
+          verified.verifiedName || null,
+          body.version,
+          body.template_prefix,
+          sealSecret(token),
+          verifyTok,
+          appSecretEnc,
+          req.b,
+        ],
+        db,
+      )
+      await log(
+        db,
+        req.b,
+        `Connected WhatsApp Business Platform (${verified.displayNumber || body.phone_id}).`,
+      )
+    })
+    const updated = await settings(req.b)
+    res.json({ ok: true, whatsapp: capabilities(updated).whatsapp, verified })
+  } catch (err) {
+    await query(
+      'UPDATE workforce_settings SET wa_last_checked_at=UTC_TIMESTAMP(),wa_last_error=? WHERE business_id=?',
+      [String(err.message || 'Verification failed').slice(0, 300), req.b],
+    ).catch(() => {})
+    throw err
+  }
+})
+api.post('/whatsapp/reconnect', async (req, res) => {
+  const existing = await settings(req.b)
+  const unblocked = { ...existing, wa_disconnected: 0, wa_connected: existing.wa_phone_id && existing.wa_token_enc ? 1 : existing.wa_connected }
+  const cfg = resolveCloudConfig(unblocked)
+  requireThat(
+    cfg,
+    409,
+    'No saved WhatsApp Business Platform configuration found. Enter Phone Number ID and Access Token to connect.',
+  )
+  try {
+    const verified = await verifyCloudConnection({
+      phoneId: cfg.phoneId,
+      token: cfg.token,
+      version: cfg.version,
+    })
+    await tx(async (db) => {
+      await query(
+        `UPDATE workforce_settings
+         SET wa_connected=?,wa_disconnected=0,wa_display_number=?,wa_verified_name=?,wa_last_checked_at=UTC_TIMESTAMP(),wa_last_error=''
+         WHERE business_id=?`,
+        [
+          cfg.source === 'workspace' ? 1 : existing.wa_connected ? 1 : 0,
+          verified.displayNumber || existing.wa_display_number || null,
+          verified.verifiedName || existing.wa_verified_name || null,
+          req.b,
+        ],
+        db,
+      )
+      await log(db, req.b, `Verified WhatsApp Business Platform (${verified.displayNumber || cfg.phoneId}).`)
+    })
+    const updated = await settings(req.b)
+    res.json({ ok: true, whatsapp: capabilities(updated).whatsapp, verified })
+  } catch (err) {
+    await query(
+      'UPDATE workforce_settings SET wa_last_checked_at=UTC_TIMESTAMP(),wa_last_error=? WHERE business_id=?',
+      [String(err.message || 'Verification failed').slice(0, 300), req.b],
+    ).catch(() => {})
+    throw err
+  }
+})
+api.post('/whatsapp/disconnect', async (req, res) => {
+  const { clearCredentials } = z
+    .object({ clearCredentials: z.boolean().optional().default(false) })
+    .parse(req.body || {})
+  await tx(async (db) => {
+    await settings(req.b, db, true)
+    if (clearCredentials) {
+      await query(
+        "UPDATE workforce_settings SET wa_connected=0,wa_disconnected=1,wa_token_enc=NULL,wa_app_secret_enc=NULL,wa_display_number=NULL,wa_verified_name=NULL,wa_last_error='' WHERE business_id=?",
+        [req.b],
+        db,
+      )
+    } else {
+      await query(
+        'UPDATE workforce_settings SET wa_connected=0,wa_disconnected=1 WHERE business_id=?',
+        [req.b],
+        db,
+      )
+    }
+    await log(db, req.b, 'Disconnected WhatsApp Business Platform automatic sender.')
+  })
+  const updated = await settings(req.b)
+  res.json({ ok: true, whatsapp: capabilities(updated).whatsapp })
+})
+api.post('/whatsapp/test', async (req, res) => {
+  const body = z
+    .object({
+      worker_id: z.coerce.number().int().positive().optional(),
+      mobile: z.string().trim().max(24).optional().default(''),
+      template_name: z.string().trim().regex(/^[a-z0-9_]{2,64}$/i, 'Invalid template name.').default('hello_world'),
+      language_code: z.string().trim().regex(/^[a-z]{2}(_[A-Z]{2})?$/).default('en_US'),
+    })
+    .parse(req.body || {})
+  const s = await settings(req.b)
+  const cfg = resolveCloudConfig(s)
+  requireThat(cfg, 409, 'Connect WhatsApp Business Platform before sending a test message.')
+  let targetMobile = ''
+  let targetName = 'Authorized contact'
+  let targetDept = 'General'
+  if (body.worker_id) {
+    const w = await one(
+      'SELECT id,name,department,mobile,active,consent FROM workforce_workers WHERE business_id=? AND id=?',
+      [req.b, body.worker_id],
+    )
+    requireThat(w && w.active && w.consent && w.mobile, 422, 'Selected worker must be active, consented, and have a valid mobile number.')
+    targetMobile = w.mobile
+    targetName = w.name
+    targetDept = w.department || 'General'
+  } else {
+    targetMobile = phone(body.mobile)
+    requireThat(
+      /^\+[1-9]\d{7,14}$/.test(targetMobile) && (!targetMobile.startsWith('+91') || /^\+91[6-9]\d{9}$/.test(targetMobile)),
+      422,
+      'Select an authorized worker or enter a valid E.164 mobile number.',
+    )
+  }
+  const tplBase = body.template_name
+  const isDefaultTpl = tplBase === 'hello_world'
+  const tplShort = tplBase.startsWith(cfg.prefix || 'duespilot_')
+    ? tplBase.slice((cfg.prefix || 'duespilot_').length)
+    : tplBase
+  const tplDef = !isDefaultTpl ? templates[tplShort]?.[body.language_code.startsWith('hi') ? 1 : 0] : null
+  const params = tplDef
+    ? [...tplDef.matchAll(/\{(name|department|company)\}/g)].map(([, k]) => ({
+        type: 'text',
+        text: k === 'company' ? s.company : k === 'department' ? targetDept : targetName,
+      }))
+    : []
+  const messageId = await sendCloudTemplateMessage(cfg, {
+    toMobile: targetMobile,
+    templateName: body.template_name,
+    languageCode: body.language_code,
+    parameters: params,
+  })
+  await log(undefined, req.b, `Sent WhatsApp Cloud test (${body.template_name}) -> ${messageId}.`).catch(() => {})
+  res.json({ ok: true, messageId, to: targetMobile, templateName: body.template_name, status: 'Submitted' })
 })
 api.post(
   '/assistant',

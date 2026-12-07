@@ -252,6 +252,61 @@ async function migrateExistingTables(dbName) {
     )
   }
   await pool.query('INSERT IGNORE INTO payment_settings(business_id) SELECT id FROM businesses')
+  await migrateWorkforceTables(dbName)
+}
+
+export async function migrateWorkforceTables(dbName) {
+  async function ensureWfColumns(tableName, defs) {
+    const [tCols] = await pool.query(
+      'SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?',
+      [dbName, tableName],
+    )
+    const have = new Set(tCols.map((c) => c.COLUMN_NAME))
+    for (const [col, ddl] of defs) {
+      if (!have.has(col)) await pool.query(ddl)
+    }
+  }
+
+  await ensureWfColumns('workforce_settings', [
+    ['wa_connected', 'ALTER TABLE workforce_settings ADD COLUMN wa_connected BOOLEAN NOT NULL DEFAULT 0 AFTER timezone'],
+    ['wa_disconnected', 'ALTER TABLE workforce_settings ADD COLUMN wa_disconnected BOOLEAN NOT NULL DEFAULT 0 AFTER wa_connected'],
+    ['wa_business_account_id', 'ALTER TABLE workforce_settings ADD COLUMN wa_business_account_id VARCHAR(64) NULL AFTER wa_disconnected'],
+    ['wa_phone_id', 'ALTER TABLE workforce_settings ADD COLUMN wa_phone_id VARCHAR(64) NULL AFTER wa_business_account_id'],
+    ['wa_display_number', 'ALTER TABLE workforce_settings ADD COLUMN wa_display_number VARCHAR(32) NULL AFTER wa_phone_id'],
+    ['wa_verified_name', 'ALTER TABLE workforce_settings ADD COLUMN wa_verified_name VARCHAR(120) NULL AFTER wa_display_number'],
+    ['wa_version', "ALTER TABLE workforce_settings ADD COLUMN wa_version VARCHAR(16) NOT NULL DEFAULT 'v21.0' AFTER wa_verified_name"],
+    ['wa_template_prefix', "ALTER TABLE workforce_settings ADD COLUMN wa_template_prefix VARCHAR(48) NOT NULL DEFAULT 'duespilot_' AFTER wa_version"],
+    ['wa_token_enc', 'ALTER TABLE workforce_settings ADD COLUMN wa_token_enc TEXT NULL AFTER wa_template_prefix'],
+    ['wa_verify_token', 'ALTER TABLE workforce_settings ADD COLUMN wa_verify_token VARCHAR(128) NULL AFTER wa_token_enc'],
+    ['wa_app_secret_enc', 'ALTER TABLE workforce_settings ADD COLUMN wa_app_secret_enc TEXT NULL AFTER wa_verify_token'],
+    ['wa_last_checked_at', 'ALTER TABLE workforce_settings ADD COLUMN wa_last_checked_at DATETIME NULL AFTER wa_app_secret_enc'],
+    ['wa_last_error', "ALTER TABLE workforce_settings ADD COLUMN wa_last_error VARCHAR(300) NOT NULL DEFAULT '' AFTER wa_last_checked_at"],
+  ])
+
+  await ensureWfColumns('workforce_notifications', [
+    ['created_at', 'ALTER TABLE workforce_notifications ADD COLUMN created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP AFTER run_at'],
+  ])
+
+  await ensureWfColumns('workforce_notification_recipients', [
+    ['submitted_at', 'ALTER TABLE workforce_notification_recipients ADD COLUMN submitted_at DATETIME NULL AFTER detail'],
+    ['delivered_at', 'ALTER TABLE workforce_notification_recipients ADD COLUMN delivered_at DATETIME NULL AFTER submitted_at'],
+    ['read_at', 'ALTER TABLE workforce_notification_recipients ADD COLUMN read_at DATETIME NULL AFTER delivered_at'],
+  ])
+
+  const [recStateCols] = await pool.query(
+    `SELECT COLUMN_TYPE, CHARACTER_MAXIMUM_LENGTH FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'workforce_notification_recipients' AND COLUMN_NAME IN ('state','detail')`,
+    [dbName],
+  )
+  const stateCol = recStateCols.find((c) => String(c.COLUMN_TYPE).startsWith('enum'))
+  if (stateCol && !String(stateCol.COLUMN_TYPE).includes("'Read'")) {
+    await pool.query(
+      "ALTER TABLE workforce_notification_recipients MODIFY COLUMN state ENUM('Scheduled','Queued','Processing','Submitted','Sent','Delivered','Read','Failed','Cancelled','Manual send required','Delivery uncertain') NOT NULL",
+    )
+  }
+  const detailCol = recStateCols.find((c) => String(c.COLUMN_TYPE).startsWith('varchar'))
+  if (detailCol && Number(detailCol.CHARACTER_MAXIMUM_LENGTH || 0) < 500) {
+    await pool.query('ALTER TABLE workforce_notification_recipients MODIFY COLUMN detail VARCHAR(500)')
+  }
 }
 
 export async function initialize() {

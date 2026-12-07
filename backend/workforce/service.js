@@ -134,7 +134,15 @@ export async function campaign(db, s, v, rule = 'explicit', optional = false) {
     'No active, consenting workers with a contact for this channel.',
   )
   if (!optional) {
-    requireThat(capabilities(s)[v.channel], 409, 'Connect the selected provider first.')
+    if (!capabilities(s)[v.channel]) {
+      const msg =
+        v.channel === 'cloud'
+          ? s.wa_disconnected
+            ? 'WhatsApp Business Platform is disconnected for this workspace. Reconnect it in Notifications or explicitly select Gmail / Click-to-Chat.'
+            : 'WhatsApp Business Platform is not connected. Add your Meta Cloud API Phone Number ID and Access Token in Notifications, or explicitly choose another channel.'
+          : 'Gmail is not connected to this workspace. Connect Gmail in Account Settings or choose another channel.'
+      requireThat(false, 409, msg)
+    }
     requireThat(!s.paused, 409, 'Emergency pause is on.')
   }
   requireThat(
@@ -339,7 +347,7 @@ export async function tickRules(b) {
 }
 async function limitReached(db, b, channel) {
   const usage = await one(
-    "SELECT COUNT(*) total,COALESCE(SUM(r.updated_at>=UTC_TIMESTAMP()-INTERVAL 1 MINUTE),0) recent FROM workforce_notification_recipients r JOIN workforce_notifications n ON n.id=r.notification_id WHERE r.business_id=? AND n.channel=? AND r.state IN ('Submitted','Sent','Delivered','Delivery uncertain') AND r.updated_at>=UTC_TIMESTAMP()-INTERVAL 1 DAY",
+    "SELECT COUNT(*) total,COALESCE(SUM(r.updated_at>=UTC_TIMESTAMP()-INTERVAL 1 MINUTE),0) recent FROM workforce_notification_recipients r JOIN workforce_notifications n ON n.id=r.notification_id WHERE r.business_id=? AND n.channel=? AND r.state IN ('Submitted','Sent','Delivered','Read','Delivery uncertain') AND r.updated_at>=UTC_TIMESTAMP()-INTERVAL 1 DAY",
     [b, channel],
     db,
   )
@@ -380,7 +388,12 @@ export async function deliverOne(send = submit, businessId = null) {
     else if (j.channel === 'manual') state = 'Manual send required'
     else if (!capabilities(s)[j.channel]) {
       state = 'Failed'
-      detail = 'Provider disconnected.'
+      detail =
+        j.channel === 'cloud'
+          ? s.wa_disconnected
+            ? 'WhatsApp Business Platform disconnected before sending.'
+            : 'WhatsApp Business Platform credentials missing or invalid.'
+          : 'Provider disconnected.'
     } else if (await limitReached(db, b, j.channel)) {
       state = 'Queued'
       detail = 'Waiting for channel sending capacity.'
@@ -391,22 +404,60 @@ export async function deliverOne(send = submit, businessId = null) {
         state = 'Submitted'
       } catch (e) {
         const code = Number(e.responseCode)
+        const rawDetail = String(e.providerDetail || e.message || '').trim()
         if (code >= 400 && code < 500 && j.attempts < 3) {
           state = 'Queued'
-          detail = 'Temporary rejection. Retry scheduled.'
+          detail = rawDetail
+            ? ('Temporary rejection: ' + rawDetail).slice(0, 480)
+            : 'Temporary rejection. Retry scheduled.'
         } else if (code >= 400 || e.code === 'EAUTH') {
           state = 'Failed'
-          detail = 'Provider rejected submission.'
+          detail = rawDetail ? rawDetail.slice(0, 480) : 'Provider rejected submission.'
         } else {
           state = 'Delivery uncertain'
-          detail = 'Check provider records before contacting this worker again.'
+          detail = (
+            (rawDetail ? rawDetail.slice(0, 320) + ' — ' : '') +
+            'Check provider records before contacting this worker again.'
+          ).slice(0, 480)
         }
       }
     await query(
-      'UPDATE workforce_notification_recipients SET state=?,detail=?,provider_id=?,attempts=?,next_at=DATE_ADD(UTC_TIMESTAMP(),INTERVAL 2 MINUTE) WHERE business_id=? AND id=?',
-      [state, detail, providerId, j.attempts, b, id],
+      "UPDATE workforce_notification_recipients SET state=?,detail=?,provider_id=?,attempts=?,submitted_at=IF(?='Submitted',UTC_TIMESTAMP(),submitted_at),next_at=DATE_ADD(UTC_TIMESTAMP(),INTERVAL 2 MINUTE) WHERE business_id=? AND id=?",
+      [state, detail, providerId, j.attempts, state, b, id],
       db,
     )
   })
   return true
+}
+
+export async function retryFailedRecipient(b, recipientId) {
+  return tx(async (db) => {
+    const s = await settings(b, db, true)
+    const j = await one(
+      "SELECT r.*,n.channel,n.title,n.body custom_body,w.active,w.consent,w.mobile,w.email FROM workforce_notification_recipients r JOIN workforce_notifications n ON n.id=r.notification_id LEFT JOIN workforce_workers w ON w.id=r.worker_id WHERE r.business_id=? AND r.id=? FOR UPDATE",
+      [b, recipientId],
+      db,
+    )
+    requireThat(j, 404, 'Notification delivery record not found.')
+    requireThat(
+      j.state === 'Failed',
+      409,
+      j.state === 'Delivery uncertain'
+        ? 'Delivery uncertain cannot be automatically retried; verify provider logs first.'
+        : `Only confirmed Failed deliveries can be retried (current state: ${j.state}).`,
+    )
+    requireThat(!s.paused, 409, 'Emergency pause is on.')
+    requireThat(capabilities(s)[j.channel], 409, 'Selected provider is disconnected or not configured.')
+    if (j.worker_id) {
+      const currentDest = j.channel === 'email' ? j.email : j.mobile
+      requireThat(j.active && j.consent && currentDest === j.destination, 409, 'Worker is inactive, unconsented, or contact changed.')
+    }
+    await query(
+      "UPDATE workforce_notification_recipients SET state='Queued',detail='Retry requested by owner.',attempts=0,provider_id=NULL,next_at=UTC_TIMESTAMP() WHERE business_id=? AND id=?",
+      [b, recipientId],
+      db,
+    )
+    await log(db, b, `Queued manual retry for failed notification (${j.title}).`)
+    return { id: recipientId, state: 'Queued' }
+  })
 }

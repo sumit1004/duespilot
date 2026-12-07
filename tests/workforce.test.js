@@ -86,3 +86,37 @@ test('owner instructions bind specific recipients and resolve local times withou
     checkedInterpretation({ template: 'general', body: 'Invented salary' }, 'requested phrase'),
   )
 })
+test('WhatsApp secret sealing round-trip, masking, and disconnect capabilities isolation', async () => {
+  const { sealSecret, openSecret, maskSecret, capabilities } = await import('../backend/workforce/providers.js')
+  const sealed = sealSecret('EAA-test-secret-token-4321')
+  assert.ok(sealed && !sealed.includes('EAA-test-secret-token-4321'))
+  assert.equal(openSecret(sealed), 'EAA-test-secret-token-4321')
+  assert.equal(maskSecret('EAA-test-secret-token-4321'), '••••4321')
+  const connected = capabilities({
+    business_id: 99,
+    demo: 0,
+    wa_connected: 1,
+    wa_disconnected: 0,
+    wa_phone_id: '1234567890',
+    wa_token_enc: sealed,
+    wa_version: 'v21.0',
+    wa_template_prefix: 'duespilot_',
+    wa_display_number: '+91 98765 43210',
+  })
+  assert.equal(connected.cloud, true)
+  assert.equal(connected.whatsapp.automaticAvailable, true)
+  assert.equal(connected.whatsapp.tokenHint, '••••4321')
+  assert.equal(JSON.stringify(connected).includes('EAA-test-secret-token-4321'), false)
+  const disconnected = capabilities({
+    business_id: 99,
+    demo: 0,
+    wa_connected: 0,
+    wa_disconnected: 1,
+    wa_phone_id: '1234567890',
+    wa_token_enc: sealed,
+    wa_version: 'v21.0',
+  })
+  assert.equal(disconnected.cloud, false)
+  assert.equal(disconnected.whatsapp.disconnected, true)
+  assert.equal(disconnected.whatsapp.cloudConfigured, true)
+})
