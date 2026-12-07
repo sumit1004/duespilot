@@ -256,7 +256,7 @@ async function migrateExistingTables(dbName) {
 
 export async function initialize() {
   const info = await ensureDatabase()
-  const schema = await readFile(new URL('../schema.sql', import.meta.url), 'utf8')
+  const schema = (await readFile(new URL('../schema.sql', import.meta.url), 'utf8'))+'\n'+(await readFile(new URL('../workforce/schema.sql', import.meta.url), 'utf8'))
   const statements = schema
     .split(';')
     .map((s) => s.trim())

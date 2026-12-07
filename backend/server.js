@@ -7,6 +7,8 @@ import { existsSync } from 'node:fs'
 import { env, query, pool, describeDatabaseError } from './db.js'
 import { auth } from './auth.js'
 import routes from './routes.js'
+import workforce, {startWorkforceJobs} from './workforce/routes.js'
+import {callbacks} from './workforce/providers.js'
 import { startJobs } from './jobs.js'
 import { ingestWebhookEvent, verifyAndRecordCallback, getReceiptStatusByToken } from './razorpay.js'
 export function createApp() {
@@ -67,6 +69,8 @@ export function createApp() {
       next(err)
     }
   })
+  app.use('/api/webhooks/workforce-whatsapp', express.raw({type:'application/json',limit:'128kb'}))
+  callbacks(app)
   app.use(express.json({ limit: '2mb' }))
   app.get('/health/live', (req, res) => res.json({ status: 'up' }))
   app.get(['/health', '/health/ready'], async (req, res) => {
@@ -74,6 +78,7 @@ export function createApp() {
     res.json({ status: 'ready', database: 'connected' })
   })
   auth(app)
+  app.use('/api/workforce',workforce)
   app.use('/api', routes)
   app.use('/api', (req, res) => res.status(404).json({ error: 'Resource not found.' }))
   const dist = fileURLToPath(new URL('../frontend/dist/', import.meta.url))
@@ -114,14 +119,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     process.exit(1)
   }
   const app=createApp()
+  let workforceJobs
   let jobs
   const server=app.listen(Number(env.PORT)||5000,env.HOST||'127.0.0.1',async err=>{
     if(err){console.error('HTTP startup failed:',err.code||'listen error');await pool.end();process.exit(1)}
     jobs=startJobs()
+    workforceJobs=startWorkforceJobs()
     console.log('DuesPilot API listening on port '+(env.PORT||5000))
   })
   const stop = () => {
-    const drained = jobs?.stop()
+    const drained = Promise.all([jobs?.stop(),workforceJobs?.stop()])
     server.close(async () => {
       await drained
       await pool.end()

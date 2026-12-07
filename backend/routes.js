@@ -935,8 +935,9 @@ api.post('/invoices/import', file, async (req, res) => {
 })
 api.delete('/invoices', async (req, res) => {
   const result = await tx(async (db) => {
+    await query('SELECT id FROM invoices WHERE business_id=? ORDER BY id FOR UPDATE', [req.b], db)
     const rows = await query(
-      'SELECT id, buyer_id FROM live_invoice_balances WHERE business_id=? FOR UPDATE',
+      'SELECT id FROM live_invoice_balances WHERE business_id=?',
       [req.b],
       db,
     )
@@ -947,11 +948,14 @@ api.delete('/invoices', async (req, res) => {
       db,
     )
     requireThat(!blocked, 409, 'Resolve uncertain email submissions before deleting invoices.')
-    await query(
-      'DELETE FROM invoices WHERE business_id=? AND id IN (SELECT live.id FROM (SELECT id FROM live_invoice_balances LIMIT 18446744073709551615) live)',
-      [req.b],
-      db,
-    )
+    for (let offset = 0; offset < rows.length; offset += 500) {
+      const ids = rows.slice(offset, offset + 500).map((row) => row.id)
+      await query(
+        `DELETE FROM invoices WHERE business_id=? AND id IN (${ids.map(() => '?').join(',')})`,
+        [req.b, ...ids],
+        db,
+      )
+    }
     await query(
       'DELETE FROM buyers WHERE business_id=? AND NOT EXISTS (SELECT 1 FROM invoices WHERE business_id=? AND buyer_id=buyers.id)',
       [req.b, req.b],

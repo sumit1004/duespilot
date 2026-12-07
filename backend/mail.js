@@ -23,6 +23,7 @@ const smtp = () =>
     disableFileAccess: true,
     disableUrlAccess: true,
   })
+export { smtp as gmailTransport }
 const imap = () =>
   new ImapFlow({
     host: 'imap.gmail.com',

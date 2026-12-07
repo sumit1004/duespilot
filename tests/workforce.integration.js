@@ -1,0 +1,353 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { randomUUID, createHmac } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
+import request from 'supertest'
+import * as XLSX from 'xlsx'
+import { createApp } from '../backend/server.js'
+import { query, one, pool, env } from '../backend/db.js'
+import { localMinute } from '../backend/workforce/domain.js'
+import { deliverOne, tickRules } from '../backend/workforce/service.js'
+
+if (!/_(qa|test)$/.test(process.env.DB_NAME || '')) throw Error('Select a dedicated QA database.')
+env.LIVE_EMAIL_ENABLED = 'false'
+env.GEMINI_API_KEY = ''
+delete env.WORKFORCE_WA_TOKEN
+const app = createApp()
+async function owner() {
+  const client = request.agent(app)
+  const {
+    body: { csrf },
+  } = await client.get('/api/auth/me')
+  const user = await client
+    .post('/api/auth/signup')
+    .set('X-CSRF-Token', csrf)
+    .send({
+      name: 'Workforce QA',
+      business: 'QA Workforce',
+      email: randomUUID() + '@example.invalid',
+      password: 'StrongPassword99!',
+      confirm: 'StrongPassword99!',
+    })
+  assert.equal(user.status, 201, user.text)
+  const call = (method, path) =>
+    client[method]('/api/workforce' + path).set('X-CSRF-Token', user.body.csrf)
+  return { call, b: user.body.user.business_id, id: user.body.user.id }
+}
+test('Workforce owner workflows in isolated MySQL workspaces', async (t) => {
+  let a, other, ids, w, summary
+  try {
+    a = await owner()
+    other = await owner()
+    const get = async () => {
+      const r = await a.call('get', '/')
+      assert.equal(r.status, 200, r.text)
+      return r.body
+    }
+    const post = async (p, v, status = 201) => {
+      const r = await a.call('post', p).send(v)
+      assert.equal(r.status, status, r.text)
+      return r.body
+    }
+    const patch = async (p, v) => {
+      const r = await a.call('patch', p).send(v)
+      assert.equal(r.status, 200, r.text)
+    }
+    const states = async (id) =>
+      query(
+        'SELECT state,body FROM workforce_notification_recipients WHERE business_id=? AND notification_id=? ORDER BY id',
+        [a.b, id],
+      )
+    const compose = (ids, more = {}) => ({
+      title: 'QA meeting',
+      template: 'meeting',
+      body: 'Hello {name} at {company}',
+      ids,
+      channel: 'manual',
+      key: randomUUID(),
+      ...more,
+    })
+    const policy = async (updates) => {
+      const s = (await get()).settings
+      for (const k of [
+        'autopilot',
+        'paused',
+        'welcome',
+        'meeting',
+        'deadline',
+        'salary_notice',
+        'owner_notice',
+      ])
+        s[k] = !!s[k]
+      await patch('/settings', { ...s, ...updates })
+    }
+    const drain = async () => {
+      for (let i = 0; i < 100; i++) if (!(await deliverOne(undefined, a.b))) return
+      assert.fail('Queue did not drain')
+    }
+    await t.test(
+      'six-row Excel import, manual worker, atomic duplicates and tenant isolation',
+      async () => {
+        assert.equal((await request(app).get('/api/workforce')).status, 401)
+        const book = XLSX.utils.book_new()
+        XLSX.utils.book_append_sheet(
+          book,
+          XLSX.utils.aoa_to_sheet([
+            [
+              'Full name',
+              'Worker ID',
+              'Mobile number',
+              'Email address',
+              'Department',
+              'Monthly salary',
+              'Notification consent',
+            ],
+            ...Array.from({ length: 6 }, (_, i) => [
+              'QA Worker ' + i,
+              'QA0' + i,
+              '+1202555010' + i,
+              'qa' + i + '@example.invalid',
+              'Design',
+              '100.11',
+              'Yes',
+            ]),
+          ]),
+          'Team',
+        )
+        const r = await a
+          .call('post', '/preview')
+          .attach('file', XLSX.write(book, { type: 'buffer', bookType: 'xlsx' }), 'team.xlsx')
+        assert.equal(r.status, 200, r.text)
+        assert.equal(r.body.rows.length, 6)
+        assert.ok(r.body.rows.every((v) => !v.error))
+        const rows = r.body.rows.map((v) => v.row)
+        await post('/import', { rows })
+        await post('/import', { rows: [{ name: 'Rollback only' }, rows[2]] }, 422)
+        await post('/workers', { name: 'Manual QA' })
+        summary = await get()
+        assert.equal(summary.workers.length, 7)
+        w = summary.workers.find((w) => w.code === 'QA00')
+        ids = summary.workers.filter((w) => w.consent).map((w) => w.id)
+        assert.equal((await other.call('get', '/')).body.workers.length, 0)
+        assert.equal(
+          (await other.call('patch', '/workers/' + w.id).send({ ...w, active: false })).status,
+          404,
+        )
+        await patch('/workers/' + w.id, { ...w, designation: 'Lead', active: false })
+        assert.equal((await get()).metrics.active, 6)
+        await patch('/workers/' + w.id, { ...w, active: true })
+      },
+    )
+    await t.test(
+      'per-recipient queues, single/selected/all, idempotency, revocation, pause and manual handoff',
+      async () => {
+        const v = compose([w.id])
+        const r = await post('/notifications', v)
+        assert.equal(r.count, 1)
+        assert.ok((await post('/notifications', v)).duplicate)
+        const some = await post('/notifications', compose(ids.slice(0, 2)))
+        assert.equal(some.count, 2)
+        const all = await post('/notifications', compose(ids))
+        assert.equal(all.count, 6)
+        await policy({ paused: true })
+        assert.equal(await deliverOne(undefined, a.b), false)
+        await policy({ paused: false })
+        await patch('/workers/' + w.id, { ...w, consent: false })
+        await drain()
+        assert.equal((await states(r.id))[0].state, 'Cancelled')
+        assert.equal(
+          (await states(all.id)).filter((x) => x.state === 'Manual send required').length,
+          5,
+        )
+        const ready = (await get()).deliveries.find((x) => x.state === 'Manual send required')
+        assert.match(
+          (await post('/deliveries/' + ready.id + '/manual', {}, 200)).url,
+          /^https:\/\/wa\.me\/120255501/,
+        )
+        assert.equal(
+          (await other.call('post', '/deliveries/' + ready.id + '/manual').send({})).status,
+          409,
+        )
+        await patch('/workers/' + w.id, { ...w, consent: true })
+      },
+    )
+    await t.test(
+      'monthly snapshots, exact partial/full verified amounts, references and individual confirmation',
+      async () => {
+        await policy({ autopilot: true, channel: 'manual', owner_notice: false })
+        assert.equal((await post('/payroll', {}, 200)).count, 6)
+        assert.equal((await post('/payroll', {}, 200)).count, 0)
+        const p = (await get()).ledger.find((x) => x.worker_id === w.id)
+        assert.equal(String(p.amount), '10011')
+        await patch('/workers/' + w.id, { ...w, salary: '101.22' })
+        await post('/payroll', {}, 200)
+        const v = {
+          date: localMinute('Asia/Kolkata').slice(0, 10),
+          reference: 'QA-VERIFIED-A',
+          amount: '30.09',
+          verified: true,
+        }
+        const path = '/payroll/' + p.id + '/payment'
+        await post(path, { ...v, verified: false }, 422)
+        await post(path, v)
+        await post(path, v, 409)
+        await post(path, { ...v, reference: 'QA-OVER', amount: '70.03' }, 422)
+        await post(path, { ...v, reference: 'QA-VERIFIED-B', amount: '70.02' })
+        const s = await get()
+        assert.equal(s.metrics.paid, '10011')
+        assert.equal(s.metrics.pending, '50055')
+        assert.equal(
+          s.deliveries.filter((x) => x.title === 'Salary payment confirmation' && x.name === w.name)
+            .length,
+          2,
+        )
+        const ai = await post(
+          '/assistant',
+          { instruction: "Show this month's pending salaries", key: randomUUID() },
+          200,
+        )
+        assert.match(ai.summary, /500\.55/)
+        await drain()
+      },
+    )
+    await t.test(
+      'provider acknowledgements, uncertain SMTP, safe retries and signed WhatsApp receipts',
+      async () => {
+        // Test-only transports. All addresses are reserved fixtures and no network send is made.
+        env.LIVE_EMAIL_ENABLED = 'true'
+        const prior = [env.EMAIL_USER, env.EMAIL_APP_PASSWORD]
+        env.EMAIL_USER = 'qa-workforce@example.invalid'
+        env.EMAIL_APP_PASSWORD = 'qa-only'
+        await query('UPDATE businesses SET mailbox=? WHERE id=?', [env.EMAIL_USER, a.b])
+        try {
+          const sent = await post('/notifications', compose([w.id], { channel: 'email' }))
+          let calls = 0
+          await Promise.all(
+            [1, 2].map(() =>
+              deliverOne(async () => {
+                calls++
+                return 'qa-smtp-message-id'
+              }, a.b),
+            ),
+          )
+          assert.equal(calls, 1)
+          assert.equal((await states(sent.id))[0].state, 'Submitted')
+          const unclear = await post('/notifications', compose([w.id], { channel: 'email' }))
+          await deliverOne(async () => {
+            throw Error('connection lost')
+          }, a.b)
+          assert.equal((await states(unclear.id))[0].state, 'Delivery uncertain')
+          assert.equal(await deliverOne(undefined, a.b), false)
+          const retry = await post('/notifications', compose([w.id], { channel: 'email' }))
+          await deliverOne(async () => {
+            throw Object.assign(Error('temporary rejection'), { responseCode: 450 })
+          }, a.b)
+          assert.equal((await states(retry.id))[0].state, 'Queued')
+          assert.equal(await deliverOne(undefined, a.b), false)
+          await query(
+            'UPDATE workforce_notification_recipients SET next_at=UTC_TIMESTAMP() WHERE notification_id=?',
+            [retry.id],
+          )
+          await deliverOne(async () => {
+            throw Object.assign(Error('recipient rejected'), { responseCode: 550 })
+          }, a.b)
+          assert.equal((await states(retry.id))[0].state, 'Failed')
+          Object.assign(env, {
+            WORKFORCE_WA_BUSINESS_ID: String(a.b),
+            WORKFORCE_WA_TOKEN: 'qa',
+            WORKFORCE_WA_PHONE_ID: '12345',
+            WORKFORCE_WA_VERSION: 'v1.0',
+            WORKFORCE_WA_APP_SECRET: 'qa-signing-only',
+          })
+          const wa = await post('/notifications', compose([w.id], { channel: 'cloud', body: '' }))
+          await deliverOne(async () => 'qa-cloud-message-id', a.b)
+          const callback = async (status, signed = true) => {
+            const data = JSON.stringify({
+              entry: [
+                {
+                  changes: [
+                    {
+                      value: {
+                        metadata: { phone_number_id: '12345' },
+                        statuses: [{ id: 'qa-cloud-message-id', status }],
+                      },
+                    },
+                  ],
+                },
+              ],
+            })
+            return request(app)
+              .post('/api/webhooks/workforce-whatsapp')
+              .set('Content-Type', 'application/json')
+              .set(
+                'X-Hub-Signature-256',
+                signed
+                  ? 'sha256=' + createHmac('sha256', 'qa-signing-only').update(data).digest('hex')
+                  : 'invalid',
+              )
+              .send(data)
+          }
+          assert.equal((await callback('delivered', false)).status, 403)
+          assert.equal((await callback('sent')).status, 200)
+          assert.equal((await states(wa.id))[0].state, 'Sent')
+          await callback('delivered')
+          await callback('sent')
+          assert.equal((await states(wa.id))[0].state, 'Delivered')
+        } finally {
+          env.LIVE_EMAIL_ENABLED = 'false'
+          ;[env.EMAIL_USER, env.EMAIL_APP_PASSWORD] = prior
+          delete env.WORKFORCE_WA_TOKEN
+        }
+      },
+    )
+    await t.test(
+      'scheduled occurrence survives fresh process, pauses at due time and releases only once',
+      async () => {
+        const at = localMinute('Asia/Kolkata', new Date(Date.now() + 120000))
+        const v = compose([w.id], { at, frequency: 'daily' })
+        await post('/notifications', v)
+        assert.ok((await post('/notifications', v)).duplicate)
+        await policy({ autopilot: false })
+        const before = await get()
+        assert.equal(before.reminders.length, 1)
+        const future = before.deliveries.find((x) => x.state === 'Scheduled')
+        assert.ok(future)
+        // Advance the due clock without changing the source schedule or sending a live message.
+        const rem = before.reminders[0],
+          now = localMinute('Asia/Kolkata')
+        await query('UPDATE workforce_reminders SET next_local=? WHERE business_id=? AND id=?', [
+          now,
+          a.b,
+          rem.id,
+        ])
+        await query(
+          'UPDATE workforce_notifications SET request_key=? WHERE business_id=? AND request_key=?',
+          ['reminder:' + rem.id + ':' + now, a.b, 'reminder:' + rem.id + ':' + at],
+        )
+        await tickRules(a.b)
+        assert.equal((await get()).deliveries.find((x) => x.id === future.id).state, 'Scheduled')
+        await policy({ autopilot: true })
+        execFileSync(
+          process.execPath,
+          [
+            '--input-type=module',
+            '-e',
+            "import {tickRules,deliverOne} from './backend/workforce/service.js';import {pool} from './backend/db.js';const b=Number(process.argv[1]);await tickRules(b);await deliverOne(undefined,b);await pool.end()",
+            String(a.b),
+          ],
+          { windowsHide: true, timeout: 30000 },
+        )
+        await tickRules(a.b)
+        assert.equal(await deliverOne(undefined, a.b), false)
+        const after = await get()
+        assert.equal(after.deliveries.find((x) => x.id === future.id).state, 'Manual send required')
+        assert.equal(after.deliveries.filter((x) => x.state === 'Scheduled').length, 1)
+        await post('/reminders/' + rem.id + '/cancel', {}, 200)
+        assert.equal((await get()).reminders.length, 0)
+      },
+    )
+  } finally {
+    for (const o of [a, other]) if (o) await query('DELETE FROM users WHERE id=?', [o.id])
+    await pool.end()
+  }
+})

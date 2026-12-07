@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom'
 import {
+  Users,
   Layers,
   LayoutDashboard,
   FileText,
@@ -62,6 +63,7 @@ export function Layout() {
             [LayoutDashboard, 'Overview', 'overview'],
             [FileText, 'Invoices', 'invoices'],
             [Inbox, 'Inbox', 'inbox'],
+            [Users,'Workforce','workforce'],
           ].map(([Icon, label, path]) => (
             <NavLink key={path} to={'/app/' + path}>
               <Icon size={19} />

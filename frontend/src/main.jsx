@@ -6,6 +6,7 @@ import { AppContext, api, Load } from './common'
 import { Landing, AuthPage } from './Public'
 import { Layout, Overview, Invoices } from './Workspace'
 import { Detail, InboxPage } from './Detail'
+import { Workforce } from './Workforce'
 import { Settings } from './Settings'
 import { PaymentStatus } from './PaymentStatus'
 import './styles.css'
@@ -57,6 +58,7 @@ function App() {
           <Route path="invoices" element={<Invoices />} />
           <Route path="invoices/:id" element={<Detail />} />
           <Route path="inbox" element={<InboxPage />} />
+          <Route path="workforce" element={<Workforce/>}/>
           <Route path="settings" element={<Settings />} />
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />

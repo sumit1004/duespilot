@@ -1,0 +1,48 @@
+@media (max-width: 480px) {
+  .side nav[aria-label="Workspace navigation"] a {
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+    font-size: 12px;
+  }
+}
+.wf-metrics {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.wf-tabs {
+  margin: 20px 0;
+}
+.wf-preview {
+  max-height: 45vh;
+  margin: 16px 0;
+}
+.wf-preview input,
+.wf-preview select {
+  min-width: 130px;
+}
+.wf-choices {
+  max-height: 170px;
+  overflow: auto;
+  display: grid;
+  gap: 8px;
+}
+.wf-choices label {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.wf-page td small {
+  display: block;
+}
+.wf-tabs button {
+  min-width: 0;
+}
+@media (max-width: 760px) {
+  .wf-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .wf-tabs button {
+    font-size: 12px;
+    padding: 7px 3px;
+  }
+}

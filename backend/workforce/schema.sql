@@ -1,0 +1,51 @@
+CREATE TABLE IF NOT EXISTS workforce_settings (
+ business_id INT UNSIGNED PRIMARY KEY, autopilot BOOLEAN NOT NULL DEFAULT 0, paused BOOLEAN NOT NULL DEFAULT 0,
+ welcome BOOLEAN NOT NULL DEFAULT 0, meeting BOOLEAN NOT NULL DEFAULT 1, deadline BOOLEAN NOT NULL DEFAULT 1,
+ salary_notice BOOLEAN NOT NULL DEFAULT 1, owner_notice BOOLEAN NOT NULL DEFAULT 1,
+ channel ENUM('email','manual','cloud') NOT NULL DEFAULT 'email', timezone VARCHAR(60) NOT NULL DEFAULT 'Asia/Kolkata',
+ FOREIGN KEY(business_id) REFERENCES businesses(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS workforce_workers (
+ id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT, business_id INT UNSIGNED NOT NULL, code VARCHAR(64) NOT NULL,
+ name VARCHAR(120) NOT NULL, mobile VARCHAR(18), email VARCHAR(254), department VARCHAR(100) NOT NULL, designation VARCHAR(100) NOT NULL,
+ joined DATE, salary_paise BIGINT UNSIGNED NOT NULL DEFAULT 0, pay_day TINYINT UNSIGNED NOT NULL DEFAULT 1,
+ language ENUM('English','Hindi') NOT NULL, consent BOOLEAN NOT NULL, active BOOLEAN NOT NULL,
+ UNIQUE KEY(business_id,code), UNIQUE KEY(business_id,email), UNIQUE KEY(business_id,mobile), UNIQUE KEY(business_id,id),
+ FOREIGN KEY(business_id) REFERENCES businesses(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS workforce_payroll (
+ id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,business_id INT UNSIGNED NOT NULL, worker_id INT UNSIGNED NOT NULL,
+ period CHAR(7) NOT NULL, amount BIGINT UNSIGNED NOT NULL, paid BIGINT UNSIGNED NOT NULL DEFAULT 0, due DATE NOT NULL,
+ UNIQUE KEY(business_id,worker_id,period), UNIQUE KEY(business_id,id),CHECK(paid<=amount),
+ FOREIGN KEY(business_id,worker_id) REFERENCES workforce_workers(business_id,id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS workforce_salary_payments (
+ id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,business_id INT UNSIGNED NOT NULL,payroll_id INT UNSIGNED NOT NULL,
+ amount BIGINT UNSIGNED NOT NULL,reference VARCHAR(128) NOT NULL, received DATE NOT NULL,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+ UNIQUE KEY(business_id,reference), FOREIGN KEY(business_id,payroll_id) REFERENCES workforce_payroll(business_id,id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS workforce_notifications (
+ id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,business_id INT UNSIGNED NOT NULL,request_key VARCHAR(150) NOT NULL,
+ title VARCHAR(160) NOT NULL,template VARCHAR(32) NOT NULL,body TEXT NOT NULL,channel ENUM('email','manual','cloud') NOT NULL,
+ rule_name VARCHAR(32) NOT NULL,run_at DATETIME NOT NULL, UNIQUE KEY(business_id,request_key), UNIQUE KEY(business_id,id),
+ FOREIGN KEY(business_id) REFERENCES businesses(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS workforce_notification_recipients (
+ id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,business_id INT UNSIGNED NOT NULL,notification_id INT UNSIGNED NOT NULL,
+ worker_id INT UNSIGNED, destination VARCHAR(254) NOT NULL, body TEXT NOT NULL,language VARCHAR(10) NOT NULL,
+ state ENUM('Scheduled','Queued','Processing','Submitted','Sent','Delivered','Failed','Cancelled','Manual send required','Delivery uncertain') NOT NULL,
+ next_at DATETIME NOT NULL, attempts INT NOT NULL DEFAULT 0,provider_id VARCHAR(255),detail VARCHAR(250),
+ updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+ UNIQUE KEY(notification_id,worker_id), KEY(state,next_at),
+ FOREIGN KEY(business_id,notification_id) REFERENCES workforce_notifications(business_id,id) ON DELETE CASCADE,
+ FOREIGN KEY(business_id,worker_id) REFERENCES workforce_workers(business_id,id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS workforce_reminders (
+ id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,business_id INT UNSIGNED NOT NULL,request_key VARCHAR(100) NOT NULL,
+ spec JSON NOT NULL, next_local CHAR(16) NOT NULL,anchor_day TINYINT NOT NULL,frequency ENUM('once','daily','weekly','monthly') NOT NULL,
+ active BOOLEAN NOT NULL DEFAULT 1, UNIQUE KEY(business_id,request_key),FOREIGN KEY(business_id) REFERENCES businesses(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS workforce_activity (
+ id INT UNSIGNED PRIMARY KEY AUTO_INCREMENT,business_id INT UNSIGNED NOT NULL,description VARCHAR(350) NOT NULL,
+ created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,KEY(business_id,id),FOREIGN KEY(business_id) REFERENCES businesses(id) ON DELETE CASCADE
+);
