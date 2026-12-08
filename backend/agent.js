@@ -166,7 +166,7 @@ function resolveDraftChannel(invoiceRow, trigger, incomingEmailRow = null) {
   return selectResponseChannel(invoiceRow, latestMsg)
 }
 
-function classifyDeterministicAction(i, s, trigger, emailId) {
+function classifyDeterministicAction(i, s, trigger, emailId, demo = false) {
   if (trigger === 'PaymentReceived') {
     const hasVerifiedCredit = cents(i.verified || 0) > 0n || cents(i.test_verified || 0) > 0n
     if (cents(i.outstanding) === 0n || hasVerifiedCredit) {
@@ -211,7 +211,7 @@ function classifyDeterministicAction(i, s, trigger, emailId) {
     }
     if (wantsLink && !wantsResend) {
       const cfg = readRazorpayConfig()
-      if (cfg.enabled && isWorkspaceAuthorized(i.business_id, cfg)) {
+      if (demo || (cfg.enabled && isWorkspaceAuthorized(i.business_id, cfg))) {
         return { intent: 'payment_link_share' }
       }
     }
@@ -252,7 +252,7 @@ async function maybeDispatchAutomatic(businessId, approvalId, policyDecision) {
   }))
 }
 
-async function executeDeterministicRun(b, id, s, i, trigger, emailId, det, paymentContext) {
+async function executeDeterministicRun(b, id, s, i, trigger, emailId, det, paymentContext, demo = false) {
   const r = await query(
     "INSERT INTO agent_runs(business_id,invoice_id,trigger_name,email_id,processing_source,model) VALUES(?,?,?,?,'Deterministic','rule-template')",
     [b, id, trigger, emailId || null],
@@ -290,7 +290,14 @@ async function executeDeterministicRun(b, id, s, i, trigger, emailId, det, payme
       Boolean(ps?.auto_attach_payment_link ?? true)) ||
     (det.intent === 'partial_payment_ack' && cents(i.outstanding) > 0n && Boolean(ps?.auto_attach_payment_link ?? true))
 
-  if (shouldAttachLink && cents(i.outstanding) > 0n && cfg.enabled && isWorkspaceAuthorized(b, cfg)) {
+  if (demo && shouldAttachLink && cents(i.outstanding) > 0n) {
+    preloadedLink = {
+      demo: true,
+      short_url: `https://demo.duespilot.invalid/pay/${b}/${id}`,
+      amount: i.outstanding,
+      is_test: true,
+    }
+  } else if (shouldAttachLink && cents(i.outstanding) > 0n && cfg.enabled && isWorkspaceAuthorized(b, cfg)) {
     try {
       const linkRes = await getOrCreatePaymentLink(b, id, { runId: run })
       if (!linkRes.alreadyPaid) preloadedLink = linkRes.link
@@ -381,7 +388,7 @@ async function executeDeterministicRun(b, id, s, i, trigger, emailId, det, payme
         : null
 
     const draftChannel = resolveDraftChannel(lockedInv, trigger, incomingEmail)
-    const draftTransport = draftChannel === 'whatsapp' ? 'WhatsApp' : 'Gmail'
+    const draftTransport = demo ? 'Simulated' : draftChannel === 'whatsapp' ? 'WhatsApp' : 'Gmail'
     const draftAddress = draftChannel === 'whatsapp' ? lockedInv.buyer_phone || lockedInv.email : lockedInv.email
     const draftPhone = draftChannel === 'whatsapp' ? lockedInv.buyer_phone || null : null
 
@@ -496,7 +503,7 @@ async function executeDeterministicRun(b, id, s, i, trigger, emailId, det, payme
 
   await recordDeterministicOp(b, id, det.intent, 'Deterministic')
 
-  if (!outcome.skipped && outcome.policy?.decision === 'auto_send') {
+  if (!demo && !outcome.skipped && outcome.policy?.decision === 'auto_send') {
     const dispatchRes = await maybeDispatchAutomatic(b, outcome.draftId, outcome.policy.decision)
     if (dispatchRes?.state === 'Accepted') {
       return {
@@ -988,7 +995,7 @@ async function upsertAiJob({ businessId, invoiceId, emailId, trigger, jobKey, st
   ).catch(() => {})
 }
 
-export async function runAgent(b, id, trigger = 'Manual', emailId = null, explicitRetry = false, paymentContext = null) {
+export async function runAgent(b, id, trigger = 'Manual', emailId = null, explicitRetry = false, paymentContext = null, demo = false) {
   return exclusive('duespilot:agent:' + id, async () => {
     const s = await settings(b),
       i = await details(b, id)
@@ -1017,13 +1024,15 @@ export async function runAgent(b, id, trigger = 'Manual', emailId = null, explic
     }
 
     // 1. Hybrid Deterministic Check — executes without Gemini tokens when intent & ledger truth are unambiguous
-    const det = classifyDeterministicAction(i, s, trigger, emailId)
+    const det = classifyDeterministicAction(i, s, trigger, emailId, demo)
     if (det) {
       if (previous?.id) {
         await query('DELETE FROM agent_runs WHERE id=? AND business_id=?', [previous.id, b]).catch(() => {})
       }
-      return executeDeterministicRun(b, id, s, i, trigger, emailId, det, paymentContext)
+      return executeDeterministicRun(b, id, s, i, trigger, emailId, det, paymentContext, demo)
     }
+
+    if (demo) throw fail(403, 'This Demo action is not available without a connected workspace.')
 
     // 2. Gemini Reasoning Path for complex / ambiguous / dispute / promise / multilingual cases
     const paymentLinkRequested = isPaymentLinkRequest(i, trigger, emailId)

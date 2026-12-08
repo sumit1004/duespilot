@@ -143,6 +143,29 @@ const activityList = (b) =>
   )
 async function settingsView(b) {
   const s = await settings(b)
+  if (s.demo) {
+    return {
+      business_id: b,
+      name: s.name,
+      demo: true,
+      active: true,
+      language: s.language,
+      tone: s.tone,
+      recovery_mode: 'manual',
+      autopilot_paused: true,
+      transport: 'Demo Mode',
+      mailbox: null,
+      interval_days: s.interval_days,
+      max_reminders: s.max_reminders,
+      last_submission: null,
+      ai: false,
+      model: null,
+      aiEngine: { provider: 'demo', connected: false, status: 'Disabled in Demo Mode' },
+      sync: null,
+      payment: { provider: 'Razorpay', connected: false, status: 'Disabled in Demo Mode', mode: 'demo', keyHint: '' },
+      whatsapp: { connected: false, status: 'Disabled in Demo Mode', sessionState: 'Disabled in Demo Mode', qr: null },
+    }
+  }
   const { primaryModel } = await resolveModelsForWorkspace(b)
   return {
     business_id: b,
@@ -309,9 +332,12 @@ api.post('/settings/send-test', async (req, res) => {
 api.post('/settings/test-email', async (req, res) =>
   res.json(await testMailbox(await settings(req.b))),
 )
-api.get('/settings/payments', async (req, res) =>
-  res.json(await getPaymentSettingsView(req.b)),
-)
+api.get('/settings/payments', async (req, res) => {
+  const s = await settings(req.b)
+  if (s.demo)
+    return res.json({ provider: 'Razorpay', connected: false, status: 'Disabled in Demo Mode', mode: 'demo', keyHint: '' })
+  return res.json(await getPaymentSettingsView(req.b))
+})
 api.patch('/settings/payments', async (req, res) => {
   const v = z
     .object({

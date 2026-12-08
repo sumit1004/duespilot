@@ -392,7 +392,7 @@ async function limitReached(db, b, channel) {
 }
 export async function deliverOne(send = submit, businessId = null) {
   const candidate = await one(
-    `SELECT r.id,r.business_id FROM workforce_notification_recipients r JOIN workforce_notifications n ON n.id=r.notification_id JOIN workforce_settings s ON s.business_id=r.business_id WHERE r.state='Queued' AND r.next_at<=UTC_TIMESTAMP() AND s.paused=0 AND (n.rule_name='explicit' OR s.autopilot=1) AND (? IS NULL OR r.business_id=?) ORDER BY r.next_at,r.id LIMIT 1`,
+    `SELECT r.id,r.business_id FROM workforce_notification_recipients r JOIN workforce_notifications n ON n.id=r.notification_id JOIN workforce_settings s ON s.business_id=r.business_id JOIN businesses b ON b.id=r.business_id WHERE r.state='Queued' AND r.next_at<=UTC_TIMESTAMP() AND s.paused=0 AND b.demo=0 AND (n.rule_name='explicit' OR s.autopilot=1) AND (? IS NULL OR r.business_id=?) ORDER BY r.next_at,r.id LIMIT 1`,
     [businessId, businessId],
   )
   if (!candidate) return false

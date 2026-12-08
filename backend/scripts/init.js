@@ -99,6 +99,19 @@ const PAYMENT_COLUMN_MIGRATIONS = [
 ]
 
 async function migrateExistingTables(dbName) {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS demo_sessions (
+      token_hash CHAR(64) COLLATE utf8mb4_bin PRIMARY KEY,
+      business_id INT UNSIGNED NOT NULL UNIQUE,
+      csrf CHAR(64) COLLATE utf8mb4_bin NOT NULL,
+      request_count INT UNSIGNED NOT NULL DEFAULT 0,
+      expires_at DATETIME NOT NULL,
+      last_seen_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_demo_sessions_expiry (expires_at),
+      FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  `)
   const [cols] = await pool.query(
     `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'payments'`,
     [dbName],

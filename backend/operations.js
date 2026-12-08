@@ -728,7 +728,8 @@ api.post('/report', async (req, res) => {
   })
   res.json({ summary: 'Report queued for delivery.' })
 })
-async function copilot(db, s, raw, k) {
+const DEMO_COPILOT_RE = /^(?:show pending invoices|pending invoices dikhao|show today's attendance|show attendance|aaj ki attendance batao|show pending salaries|pending salary|show open tasks|show business summary|generate business report)$/i
+async function copilot(db, s, raw, k, demo = false) {
   const b = s.business_id,
     text = z.string().trim().min(2).max(600).parse(raw)
   const assignment = /^assign (.+?) to (.+?) by (\d{4}-\d\d-\d\dT\d\d:\d\d)$/i.exec(text)
@@ -823,10 +824,12 @@ async function copilot(db, s, raw, k) {
         .join('\n') || 'No active workers.'
     )
   if (reportInstruction.test(text))
-    return report(b, db)
+    return demo ? 'Synthetic business report prepared from Demo Mode records. No provider delivery was queued.' : report(b, db)
   return interpret(db, s, text, k)
 }
 api.post('/copilot', copilotRateLimit, async (req, res) => {
+  if (req.demo && !DEMO_COPILOT_RE.test(String(req.body.instruction || '').trim()))
+    return res.status(403).json({ error: 'Demo Copilot supports the listed read-only sample instructions.' })
   const k = z.uuid().parse(req.body.key)
   const summary = await tx(async (db) => {
     const s = await settings(req.b, db, true)
@@ -836,7 +839,7 @@ api.post('/copilot', copilotRateLimit, async (req, res) => {
       db,
     )
     if (previous) return previous.detail
-    const result = await copilot(db, s, req.body.instruction, k)
+    const result = await copilot(db, s, req.body.instruction, k, Boolean(req.demo))
     await event(db, req.b, 'copilot:' + k, 'Copilot result', result)
     return result
   })

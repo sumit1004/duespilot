@@ -30,7 +30,13 @@ export function renderEmailTemplate(templateKey, ctx = {}) {
   const linkLines = linkUrl
     ? [
         '',
-        hi ? 'ऑनलाइन भुगतान लिंक:' : 'Secure Razorpay payment link:',
+        link?.demo
+          ? hi
+            ? 'डेमो भुगतान लिंक (सिम्युलेटेड):'
+            : 'Demo payment link (simulated):'
+          : hi
+            ? 'ऑनलाइन भुगतान लिंक:'
+            : 'Secure Razorpay payment link:',
         linkUrl,
         ...(isTranche
           ? [
@@ -42,7 +48,7 @@ export function renderEmailTemplate(templateKey, ctx = {}) {
       ]
     : []
 
-  const testLine = testDisclosure(isTest, hi)
+  const testLine = link?.demo ? '' : testDisclosure(isTest, hi)
   const signOff = hi ? ['सादर,', biz] : ['Sincerely,', biz]
 
   switch (templateKey) {

@@ -17,7 +17,22 @@ import {
 } from 'lucide-react'
 import { Brand, Field, Notice, Button, api, useApp } from './common'
 export function Landing() {
-  const [menu, setMenu] = useState(false)
+  const nav = useNavigate(),
+    [menu, setMenu] = useState(false),
+    [demoBusy, setDemoBusy] = useState(false),
+    [demoError, setDemoError] = useState('')
+  async function enterDemo() {
+    setDemoBusy(true)
+    setDemoError('')
+    try {
+      await api('/demo/enter', 'POST', {})
+      nav('/app/overview')
+    } catch (e) {
+      setDemoError(e.message)
+    } finally {
+      setDemoBusy(false)
+    }
+  }
   return (
     <div className="public">
       <header className="topnav">
@@ -33,6 +48,9 @@ export function Landing() {
           </nav>
           <div className="navright">
             <Link to="/login">Log in</Link>
+            <button className="btn" type="button" onClick={enterDemo} disabled={demoBusy}>
+              {demoBusy ? 'Opening demo…' : 'Explore Demo'}
+            </button>
             <Link className="btn primary" to="/signup">
               Get started <ArrowUpRight size={16} />
             </Link>
@@ -68,10 +86,14 @@ export function Landing() {
               <Link className="btn primary" to="/signup">
                 Get Started Free <ArrowRight size={17} />
               </Link>
+              <button className="btn" type="button" onClick={enterDemo} disabled={demoBusy}>
+                {demoBusy ? 'Opening demo…' : 'Explore Demo'} <ArrowRight size={17} />
+              </button>
               <a className="btn" href="#how">
                 How it works
               </a>
             </div>
+            {demoError && <p className="notice bad" role="alert">{demoError}</p>}
           </div>
         </section>
         <section id="how" className="public-section">

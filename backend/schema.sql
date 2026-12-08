@@ -271,6 +271,18 @@ CREATE TABLE IF NOT EXISTS sessions (
   INDEX(expires)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS demo_sessions (
+  token_hash CHAR(64) COLLATE utf8mb4_bin PRIMARY KEY,
+  business_id INT UNSIGNED NOT NULL UNIQUE,
+  csrf CHAR(64) COLLATE utf8mb4_bin NOT NULL,
+  request_count INT UNSIGNED NOT NULL DEFAULT 0,
+  expires_at DATETIME NOT NULL,
+  last_seen_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_demo_sessions_expiry (expires_at),
+  FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS upload_batches (
   id VARCHAR(36) PRIMARY KEY,
   business_id INT UNSIGNED NOT NULL,
@@ -437,11 +449,12 @@ SELECT i.*, b.name buyer, b.email, b.phone buyer_phone, b.whatsapp_consent, b.pr
  COALESCE(r.test_refunded,0.00) test_refunded,
  COALESCE(p.test_verified,0.00)-COALESCE(r.test_refunded,0.00) test_recovered,
  GREATEST(0.00, i.total-i.opening_paid-COALESCE(p.verified,0.00)+COALESCE(r.refunded,0.00)-COALESCE(p.test_verified,0.00)+COALESCE(r.test_refunded,0.00)) test_outstanding,
- CASE WHEN i.is_test=1
+ CASE WHEN i.is_test=1 OR biz.demo=1
   THEN GREATEST(0.00, i.total-i.opening_paid-COALESCE(p.verified,0.00)+COALESCE(r.refunded,0.00)-COALESCE(p.test_verified,0.00)+COALESCE(r.test_refunded,0.00))
   ELSE GREATEST(0.00, i.total-i.opening_paid-COALESCE(p.verified,0.00)+COALESCE(r.refunded,0.00))
  END outstanding
 FROM invoices i JOIN buyers b ON b.id=i.buyer_id AND b.business_id=i.business_id
+JOIN businesses biz ON biz.id=i.business_id
 LEFT JOIN (
  SELECT invoice_id,
   SUM(CASE WHEN is_test=0 AND COALESCE(provider_mode,'live')<>'test' THEN amount ELSE 0.00 END) verified,
@@ -458,9 +471,10 @@ LEFT JOIN (
 ) r ON r.invoice_id=i.id;
 
 CREATE OR REPLACE VIEW live_invoice_balances AS
-SELECT v.* FROM invoice_balances v JOIN businesses b ON b.id=v.business_id WHERE b.demo=0
-AND NOT EXISTS (SELECT 1 FROM emails e WHERE e.invoice_id=v.id AND e.transport='Simulated')
-AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.invoice_id=v.id AND a.transport='Simulated');
+SELECT v.* FROM invoice_balances v JOIN businesses b ON b.id=v.business_id
+WHERE b.demo=1
+OR (NOT EXISTS (SELECT 1 FROM emails e WHERE e.invoice_id=v.id AND e.transport='Simulated')
+AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.invoice_id=v.id AND a.transport='Simulated'));
 
 CREATE TABLE IF NOT EXISTS mail_diagnostics (
   business_id INT UNSIGNED NOT NULL,

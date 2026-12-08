@@ -63,7 +63,7 @@ const modules=[
 ]
 const titles={'cash-flow':'Cash Flow',settings:'General','settings/owner':'Owner Access'}
 export function Layout(){
- const {user}=useApp(),location=useLocation(),[visible,setVisible]=useState(false)
+ const {user,notify,setUser}=useApp(),location=useLocation(),nav=useNavigate(),[visible,setVisible]=useState(false)
  const path=location.pathname.replace(/^\/app\//,'').replace(/\/$/,'')
  const current=path.startsWith('invoices/')?'invoices':path==='business'?'copilot':path==='workforce'?'workforce/workers':path
  const active=modules.find(m=>m[2].includes(current))||modules[0]
@@ -71,10 +71,18 @@ export function Layout(){
  const drawer=React.useRef()
  React.useEffect(()=>{setVisible(false);drawer.current?.close()},[location])
  const links=<><Brand/><div className="dp-workspace"><b>{user.business.slice(0,1)}</b><strong>{user.business}</strong></div><nav className="dp-nav" aria-label="Workspace navigation">{modules.map(([Icon,name,paths])=><Link key={name} to={'/app/'+paths[0]} aria-current={name===active[1]?'page':undefined}><Icon size={19}/>{name}</Link>)}</nav><Link className="dp-account" to="/app/settings/account"><b>{user.name.slice(0,1)}</b><span>{user.name}<small>Account</small></span><ChevronRight size={16}/></Link></>
+ async function demoAction(path) {
+  try { const r=await api(path,'POST',{}); notify(r.summary||'Demo state updated.'); window.location.reload() }
+  catch(e){notify(e.message,true)}
+ }
+ async function exitDemo() {
+  try { await api('/demo/exit','POST',{}); const r=await api('/auth/me'); setUser(r.user); nav(r.user?'/app/overview':'/') }
+  catch(e){notify(e.message,true)}
+ }
  return <div className="dp-shell"><aside className="dp-rail">{links}</aside>
  <dialog className="dp-drawer" ref={drawer} onClose={()=>setVisible(false)} aria-label="Workspace menu">{visible&&<><button className="icon dp-dismiss" aria-label="Close navigation" onClick={()=>drawer.current.close()}><X size={20}/></button>{links}</>}</dialog>
  <main className="dp-main"><header className="dp-bar"><button className="icon dp-menu" aria-label="Open navigation" aria-expanded={visible} onClick={()=>{setVisible(true);drawer.current.showModal()}}><Menu size={21}/></button><span>{active[1]}</span>{active[2].length>1&&<><ChevronRight size={14}/><strong>{title(current)}</strong></>}{path.startsWith('invoices/')&&<><ChevronRight size={14}/>Details</>}<Link to="/app/copilot" className="dp-ask"><Bot size={17}/>Ask Copilot</Link></header>
- <div className="appbody dp-content">{active[2].length>1&&<nav className="dp-tabs" aria-label={active[1]+' sections'}>{active[2].map(p=><Link key={p} aria-current={current===p?'page':undefined} to={'/app/'+p}>{title(p)}</Link>)}</nav>}<Outlet/></div></main></div>
+ <div className="appbody dp-content">{user.demo&&<div className="demo-banner" role="status"><span>Demo Mode — Sample data. No real messages or payments.</span><div className="buttons"><button className="btn quiet" type="button" onClick={()=>demoAction('/demo/workflow')}>Run Demo Workflow</button><button className="btn quiet" type="button" onClick={()=>demoAction('/demo/reply')}>Simulate Buyer Reply</button><button className="btn quiet" type="button" onClick={()=>demoAction('/demo/reset')}>Reset Demo</button><button className="btn quiet danger" type="button" onClick={exitDemo}>Exit Demo</button></div></div>}{active[2].length>1&&<nav className="dp-tabs" aria-label={active[1]+' sections'}>{active[2].map(p=><Link key={p} aria-current={current===p?'page':undefined} to={'/app/'+p}>{title(p)}</Link>)}</nav>}<Outlet/></div></main></div>
 }
 const fmtPaise = (p) => {
   const n = BigInt(p || 0)

@@ -37,6 +37,7 @@ const imap = () =>
   })
 export async function sendConnectionTest(b, address, key) {
   const s = await settings(b)
+  requireThat(!s.demo, 403, 'External email is disabled in Demo Mode.')
   checkLive(s, address)
   const saved = await one(
     'SELECT id FROM live_invoice_balances WHERE business_id=? AND email=? AND archived=0 LIMIT 1',
@@ -118,6 +119,7 @@ export async function probeCredentials() {
 async function validateDraft(db, b, d) {
   const i = await invoice(b, d.invoice_id, db, true),
     s = await settings(b, db)
+  requireThat(!s.demo, 403, 'External messages are disabled in Demo Mode.')
   if (d.kind === 'Acknowledgement') {
     const hasVerifiedCredit = cents(i.verified || 0) > 0n || cents(i.test_verified || 0) > 0n
     requireThat(
@@ -455,6 +457,7 @@ export async function sendManualEmail(
   },
 ) {
   const s = await settings(b)
+  requireThat(!s.demo, 403, 'External messages are disabled in Demo Mode.')
   const i = await invoice(b, invoiceId)
   requireThat(!i.archived, 409, 'Invoice is archived.')
   const isWa = channel === 'whatsapp'

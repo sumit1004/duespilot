@@ -254,6 +254,7 @@ export async function sendCloudTemplateMessage(cfg, { toMobile, templateName, la
 }
 
 export async function submit(s, j) {
+  requireThat(!s.demo, 403, 'External worker notifications are disabled in Demo Mode.')
   if (j.channel === 'email') {
     checkLive(s)
     const sent = await gmailTransport().sendMail({

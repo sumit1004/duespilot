@@ -663,6 +663,8 @@ api.post(
         .parse(req.body),
       b = req.b,
       s = await settings(b)
+    if (req.demo && !/^(?:show|list) (?:open )?tasks$|^(?:show pending salaries|pending salary|payroll status|show workers)$/i.test(instruction.trim()))
+      return res.status(403).json({ error: 'Demo Copilot supports read-only sample instructions only.' })
     if (/^(show|list|what).*pending salar/i.test(instruction)) {
       const r = await one(
         'SELECT COALESCE(SUM(amount-paid),0) pending FROM workforce_payroll WHERE business_id=? AND period=?',
@@ -731,7 +733,7 @@ export function startWorkforceJobs() {
       await cleanupExpiredWorkforceAttachments()
       await maintainOperations().catch(e=>console.error('Operations maintenance failed',e.code||e.name))
       for (const { business_id: b } of await query(
-        'SELECT business_id FROM workforce_settings WHERE autopilot=1 AND paused=0',
+        'SELECT s.business_id FROM workforce_settings s JOIN businesses b ON b.id=s.business_id WHERE s.autopilot=1 AND s.paused=0 AND b.demo=0',
       )) {
         try {
           await tickRules(b)
@@ -741,7 +743,7 @@ export function startWorkforceJobs() {
         }
       }
       for (const { business_id: b } of await query(
-        "SELECT DISTINCT business_id FROM workforce_notification_recipients WHERE state='Paused'",
+        "SELECT DISTINCT r.business_id FROM workforce_notification_recipients r JOIN businesses b ON b.id=r.business_id WHERE r.state='Paused' AND b.demo=0",
       )) {
         await reconcilePausedWhatsAppJobs(b).catch(() => {})
       }

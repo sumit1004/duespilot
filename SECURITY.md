@@ -15,6 +15,7 @@ The browser, uploaded documents, buyer email and WhatsApp messages, provider cal
 - Uploads have size, count, archive expansion, worksheet and formula-injection safeguards. Downloaded attachments are workspace-scoped and expire or are retained only while referenced.
 - Public-resource controls bound AI requests per workspace, provider usage, concurrent AI work, Chromium sessions, upload/document processing and queued jobs. Puppeteer browser installation and archive-processing inputs are owner-controlled; the application does not expose a browser service or proxy configuration to anonymous users.
 - WhatsApp Web profiles are workspace-scoped and excluded from Git. Tests use a separate `qa-whatsapp-sessions` directory and never remove real profiles.
+- Demo Mode uses a separate hashed-cookie session and `demo_sessions` record, creates a new `businesses.demo=1` workspace per visitor, and never reuses owner credentials or session IDs. Server middleware allowlists only synthetic recovery actions and read-only Copilot commands; provider sends, uploads, settings mutations, payment links, attendance confirmation and browser initialization are denied.
 
 ## Dependency status
 

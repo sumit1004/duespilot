@@ -15,6 +15,7 @@ This project addresses the Autonomous Systems challenge. Its recovery loop obser
 - Razorpay Test or Live payment links, signed callbacks, polling, refunds and chargeback reconciliation.
 - Worker import and management, tasks, progress review, mobile attendance, payroll records and notifications.
 - AI Copilot, business reports, cash-flow intelligence and activity history.
+- One-click isolated Demo Mode with synthetic records and simulated provider events.
 
 ## Architecture
 
@@ -38,7 +39,7 @@ The server derives business scope from the session, validates requests with Zod,
 
 ## Evidence and limitations
 
-The latest isolated report records 41/41 unit tests, 50/50 serial MySQL integration subtests, combined backend coverage of 78.57% lines, 69.99% branches and 78.30% functions, browser regression, zero confirmed axe violations, full lint and a passing production build. A fresh database rerun in this environment is currently blocked by MySQL connection timeout; fixture results do not prove live Gmail, WhatsApp, Razorpay settlement, hosted deployment or public evaluator access.
+The latest isolated report records 41/41 unit tests, 50/50 serial MySQL integration subtests, combined backend coverage of 78.59% lines, 69.99% branches and 78.30% functions, browser regression, zero confirmed axe violations, full lint and a passing production build. A fresh database rerun in this environment is currently blocked by MySQL connection timeout; fixture results do not prove live Gmail, WhatsApp, Razorpay settlement, hosted deployment or public evaluator access.
 
 ## Local setup
 
@@ -74,11 +75,11 @@ Use only a fresh local schema ending in `_qa` or `_test` for integration and bro
 
 ## Documentation
 
-[Requirements](docs/REQUIREMENTS.md) · [Architecture](docs/ARCHITECTURE.md) · [Agent design](docs/AGENT_DESIGN.md) · [Database](docs/DATABASE.md) · [API reference](docs/API_REFERENCE.md) · [Testing](docs/TESTING.md) · [Traceability](docs/TRACEABILITY.md) · [Deployment assessment](DEPLOYMENT.md) · [Security](SECURITY.md)
+[Requirements](docs/REQUIREMENTS.md) · [Architecture](docs/ARCHITECTURE.md) · [Agent design](docs/AGENT_DESIGN.md) · [Database](docs/DATABASE.md) · [API reference](docs/API_REFERENCE.md) · [Testing](docs/TESTING.md) · [Demo walkthrough](docs/DEMO.md) · [Traceability](docs/TRACEABILITY.md) · [Deployment assessment](DEPLOYMENT.md) · [Security](SECURITY.md)
 
 ## Deployment and submission
 
-The latest isolated serial report passed 50/50 integration subtests and 41/41 unit tests; combined backend coverage was 78.57% lines, 69.99% branches and 78.30% functions. Full and production-only npm audits now report zero vulnerabilities after compatible overrides for Puppeteer browser metadata, Chromium BiDi and glob; WhatsApp remains on 1.34.8. Browser/accessibility and provider acceptance remain separately bounded by the isolated database and owner-authorized services. Cloud Run is a possible next target only after private MySQL connectivity, Secret Manager configuration, durable WhatsApp session storage, a single scheduler and stable HTTPS are authorized and verified. See [DEPLOYMENT.md](DEPLOYMENT.md). No external submission or public post was made by this audit.
+The latest isolated serial report passed 50/50 integration subtests and 41/41 unit tests; combined backend coverage was 78.59% lines, 69.99% branches and 78.30% functions. Full and production-only npm audits now report zero vulnerabilities after compatible overrides for Puppeteer browser metadata, Chromium BiDi and glob; WhatsApp remains on 1.34.8. Browser/accessibility and provider acceptance remain separately bounded by the isolated database and owner-authorized services. Cloud Run is a possible next target only after private MySQL connectivity, Secret Manager configuration, durable WhatsApp session storage, a single scheduler and stable HTTPS are authorized and verified. See [DEPLOYMENT.md](DEPLOYMENT.md). No external submission or public post was made by this audit.
 
 ## License
 

@@ -27,7 +27,7 @@ export function Settings({category}) {
   const { data: s, error, refresh } = useData('/settings', true),
     { data: wf, refresh: refreshWf } = useData(['general','integrations','automation'].includes(category)?'/workforce':null),
     { data: ops, refresh: refreshOps } = useData(['attendance','owner','reports'].includes(category)?'/operations':null),
-    { setUser, notify } = useApp(),
+    { user, setUser, notify } = useApp(),
     nav = useNavigate(),
     [test, setTest] = useState(null),
     [diagnostic, setDiagnostic] = useState(null),
@@ -50,6 +50,16 @@ export function Settings({category}) {
    return ()=>{document.removeEventListener('change',change);document.removeEventListener('submit',submitted,true);window.removeEventListener('beforeunload',leave);document.removeEventListener('click',navigate,true)}
   },[])
   if (!s) return <Load error={error} refresh={refresh} />
+  if (category === 'integrations' && user?.demo)
+    return (
+      <div className="dp-settings">
+        <PageHead title="Integrations" />
+        <section className="card">
+          <h2>External integrations are disabled in Demo Mode.</h2>
+          <p>Gmail, WhatsApp, Gemini and Razorpay are not connected here. All messages, payments and attendance shown in this workspace are synthetic sample records.</p>
+        </section>
+      </div>
+    )
 
   async function refreshAll() {
     await Promise.all([refresh(), refreshWf(), refreshOps()])

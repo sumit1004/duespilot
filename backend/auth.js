@@ -6,6 +6,7 @@ import { rateLimit } from 'express-rate-limit'
 import { query, one, env, requireThat, tx } from './db.js'
 import { email, password } from './domain.js'
 import { workspace } from './workspace.js'
+import { demoApi, demoSessionMiddleware, demoProfileForBusiness } from './demo.js'
 const lifetime = 7 * 86400000
 class SessionStore extends session.Store {
   get(id, cb) {
@@ -36,6 +37,7 @@ async function signIn(req, owner) {
   return profile(req)
 }
 async function profile(req) {
+  if (req.demo) return demoProfileForBusiness(req.b, req.session.csrf)
   if (!req.session.user) return { user: null, csrf: req.session.csrf }
   const u = await one(
     'SELECT u.id,u.name,u.email,b.id business_id,b.name business,b.demo,w.timezone FROM users u JOIN businesses b ON b.user_id=u.id LEFT JOIN workforce_settings w ON w.business_id=b.id WHERE u.id=? AND b.id=? AND b.demo=0',
@@ -66,6 +68,10 @@ export function auth(app) {
     env.SESSION_SECRET?.length >= 32,
     500,
     'Set a random SESSION_SECRET of at least 32 characters.',
+  )
+  app.use(
+    '/api',
+    demoSessionMiddleware,
   )
   app.use(
     '/api',
@@ -101,11 +107,13 @@ export function auth(app) {
       return res.status(403).json({ error: 'Origin not allowed.' })
     if (
       !['GET', 'HEAD', 'OPTIONS'].includes(req.method) &&
+      req.path !== '/demo/enter' &&
       (!req.session.csrf || req.get('X-CSRF-Token') !== req.session.csrf)
     )
       return res.status(403).json({ error: 'Session expired. Reload the page.' })
     next()
   })
+  app.use('/api/demo', demoApi)
   app.get('/api/auth/me', async (req, res) => {
     req.session.csrf ||= csrf()
     res.json(await profile(req))
@@ -118,6 +126,7 @@ export function auth(app) {
     message: { error: 'Too many attempts. Try again later.' },
   })
   app.post('/api/auth/signup', limit, async (req, res) => {
+    requireThat(!req.demo, 403, 'Create a normal account after exiting Demo Mode.')
     const v = z
       .object({
         name: z.string().trim().min(1).max(100),
@@ -133,6 +142,7 @@ export function auth(app) {
     res.status(201).json(await signIn(req, owner))
   })
   app.post('/api/auth/login', limit, async (req, res) => {
+    requireThat(!req.demo, 403, 'Log in after exiting Demo Mode.')
     const v = z.object({ email, password: z.string().max(128) }).parse(req.body)
     const u = await one(
       'SELECT u.*,b.id b FROM users u JOIN businesses b ON b.user_id=u.id WHERE u.email=? AND b.demo=0',
@@ -146,6 +156,11 @@ export function auth(app) {
     res.json(await signIn(req, { user: u.id, b: u.b }))
   })
   app.use('/api', async (req, res, next) => {
+    if (req.demo) {
+      const row = await one('SELECT id FROM businesses WHERE id=? AND demo=1', [req.b])
+      if (!row) return res.status(401).json({ error: 'Demo session expired.' })
+      return next()
+    }
     if (!req.session.user) return res.status(401).json({ error: 'Please sign in.' })
     if (
       !(await one('SELECT id FROM businesses WHERE id=? AND user_id=? AND demo=0', [
@@ -157,10 +172,24 @@ export function auth(app) {
     req.b = req.session.b
     next()
   })
+  app.use('/api', (req, res, next) => {
+    if (
+      req.demo &&
+      req.method !== 'GET' &&
+      req.method !== 'HEAD' &&
+      !req.path.startsWith('/demo/') &&
+      !['/auth/logout', '/operations/copilot', '/workforce/assistant'].includes(req.path)
+    )
+      return res.status(403).json({ error: 'This action is disabled in Demo Mode.' })
+    next()
+  })
   app.post('/api/auth/logout', (req, res, next) =>
-    req.session.destroy((e) => (e ? next(e) : res.clearCookie('duespilot.sid').json({ ok: true }))),
+    req.demo
+      ? res.clearCookie('duespilot.demo.sid').json({ ok: true, demoMode: false })
+      : req.session.destroy((e) => (e ? next(e) : res.clearCookie('duespilot.sid').json({ ok: true }))),
   )
   app.post('/api/auth/change-password', limit, async (req, res) => {
+    requireThat(!req.demo, 403, 'Password changes are disabled in Demo Mode.')
     const v = z.object({ current: z.string().max(128), password }).parse(req.body)
     const u = await one('SELECT * FROM users WHERE id=?', [req.session.user])
     requireThat(
