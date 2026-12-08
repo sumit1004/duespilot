@@ -30,7 +30,7 @@ flowchart LR
   GW --> API
 ```
 
-The frontend is React and CSS. The backend is Node.js, Express and MySQL. Google technology used is Gemini for bounded interpretation. Cloudflare Quick Tunnel is an independent optional transport for local attendance links. No production deployment URL is claimed here because none was verified in this audit.
+The frontend is React and CSS. The backend is Node.js, Express and MySQL. Gemini is used for bounded interpretation; an optional Cloudflare Quick Tunnel is only a transport for local attendance links. No production deployment URL is claimed here because none was verified in this audit.
 
 ## Security and financial safeguards
 
@@ -38,7 +38,7 @@ The server derives business scope from the session, validates requests with Zod,
 
 ## Evidence and limitations
 
-The checked baseline had 36 unit tests passing and the production Vite build passed. Two integration suites initially failed when run in parallel because of shared mutable provider fixtures. A serial rerun passed those suites. The final verification commands are in [docs/TESTING.md](docs/TESTING.md), and results are recorded only after execution on the final commit. No live Gmail, WhatsApp, Razorpay settlement, hosted deployment or public evaluator access is implied by fixture-based tests.
+The latest isolated report records 41/41 unit tests, 50/50 serial MySQL integration subtests, combined backend coverage of 78.57% lines, 69.99% branches and 78.30% functions, browser regression, zero confirmed axe violations, full lint and a passing production build. A fresh database rerun in this environment is currently blocked by MySQL connection timeout; fixture results do not prove live Gmail, WhatsApp, Razorpay settlement, hosted deployment or public evaluator access.
 
 ## Local setup
 
@@ -59,10 +59,14 @@ npm test
 $env:DB_NAME='duespilot_audit_1209_test'
 npm run db:qa
 npm run test:integration
+npm run test:coverage
 npm run test:browser
 npm run test:accessibility
 npm run lint
+npm run lint:all
 npm run format:check
+npm audit
+npm audit --omit=dev
 npm run build
 ```
 
@@ -74,7 +78,7 @@ Use only a fresh local schema ending in `_qa` or `_test` for integration and bro
 
 ## Deployment and submission
 
-The latest isolated serial integration run passed 50/50 subtests, with 36/36 unit tests, browser regression, accessibility checks, build, focused lint, formatting and synthetic benchmarks also passing. Cloud Run is a possible next target for the Express service, subject to private MySQL connectivity, Secret Manager configuration, durable WhatsApp session storage, a single scheduler and stable HTTPS. See [DEPLOYMENT.md](DEPLOYMENT.md). Repository branch count, size, eligibility, organizer authorization, public deployment and external posts require owner and organizer action. No external submission or public post was made by this audit.
+The latest isolated serial report passed 50/50 integration subtests and 41/41 unit tests; combined backend coverage was 78.57% lines, 69.99% branches and 78.30% functions. Full and production-only npm audits now report zero vulnerabilities after compatible overrides for Puppeteer browser metadata, Chromium BiDi and glob; WhatsApp remains on 1.34.8. Browser/accessibility and provider acceptance remain separately bounded by the isolated database and owner-authorized services. Cloud Run is a possible next target only after private MySQL connectivity, Secret Manager configuration, durable WhatsApp session storage, a single scheduler and stable HTTPS are authorized and verified. See [DEPLOYMENT.md](DEPLOYMENT.md). No external submission or public post was made by this audit.
 
 ## License
 

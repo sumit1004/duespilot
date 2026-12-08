@@ -13,7 +13,12 @@ The browser, uploaded documents, buyer email and WhatsApp messages, provider cal
 - Money uses integer paise and transactional updates. Razorpay callbacks require signatures and configured merchant, mode, currency, link and payment identity. Test Mode rows stay marked as test data.
 - Agent tool arguments are schema-validated and server-authorized. Incoming content cannot select a workspace, issue SQL or run a shell command. Free-form outbound content remains review-bound under policy.
 - Uploads have size, count, archive expansion, worksheet and formula-injection safeguards. Downloaded attachments are workspace-scoped and expire or are retained only while referenced.
+- Public-resource controls bound AI requests per workspace, provider usage, concurrent AI work, Chromium sessions, upload/document processing and queued jobs. Puppeteer browser installation and archive-processing inputs are owner-controlled; the application does not expose a browser service or proxy configuration to anonymous users.
 - WhatsApp Web profiles are workspace-scoped and excluded from Git. Tests use a separate `qa-whatsapp-sessions` directory and never remove real profiles.
+
+## Dependency status
+
+The December 2026 remediation reports zero vulnerabilities from both full and production-only npm audits. WhatsApp remains on `1.34.8`; compatible overrides update `@puppeteer/browsers`, `chromium-bidi` and `glob`. The vulnerable install/archive paths are not reachable from anonymous application input, but live provider acceptance and a public deployment still require owner-authorized verification.
 
 ## Known limitations
 

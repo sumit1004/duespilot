@@ -583,7 +583,7 @@ function RazorpaySettingsCard({ p, busy, setBusy, setErr, refresh, notify, onOpe
               />
               <Field label="Default environment for new invoices & imports">
                 <select
-                  aria-label="Default environment for new invoices and imports"
+                  aria-label="Default environment for new invoices & imports"
                   name="defaultInvoiceEnvironment"
                   defaultValue={p.mode === 'test' && p.defaultInvoiceEnvironment === 'test' ? 'test' : 'live'}
                   key={p.defaultInvoiceEnvironment || 'live'}

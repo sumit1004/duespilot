@@ -597,6 +597,7 @@ export function Workforce({ section = 'workers' }) {
 const campaigns=d.campaigns||[]
  const period=month||d.period
  const ledger=d.ledger.filter(p=>p.period===period),payments=d.payments.filter(p=>p.period===period)
+ const visibleWorkers=d.workers.filter(w=>active==='all'||!!w.active===(active==='active')).filter(w=>(w.code+' '+w.name+' '+w.department).toLowerCase().includes(find.toLowerCase()))
  const total=k=>ledger.reduce((n,p)=>n+BigInt(p[k]),0n)
  return (<div className="wf-page"><Notice bad>{error}</Notice>
  {tab==='workers'&&<><PageHead title="Workers" action={<div className="buttons"><Button onClick={()=>open('import')}><Upload size={16}/>Import Excel</Button><Button kind="primary" onClick={()=>open('worker')}><Plus size={16}/>Add worker</Button></div>}>{d.metrics.active} active · {d.metrics.total} total</PageHead></>}
@@ -614,21 +615,16 @@ const campaigns=d.campaigns||[]
           </div>
           <div className="scrolltable">
             <table>
+              <caption className="sr-only">Workspace workers</caption>
               <thead>
                 <tr>
                   {['Worker', 'Department', 'Contact', 'Salary', 'Status', 'Actions'].map((k) => (
-                    <th key={k}>{k}</th>
+                    <th key={k} scope="col">{k}</th>
                   ))}
                 </tr>
               </thead>
               <tbody>
-                {d.workers.filter(w=>active==='all'||!!w.active===(active==='active'))
-                  .filter((w) =>
-                    (w.code + ' ' + w.name + ' ' + w.department)
-                      .toLowerCase()
-                      .includes(find.toLowerCase()),
-                  )
-                  .map((w) => (
+                {visibleWorkers.map((w) => (
                     <tr key={w.id}>
                       <td>
                         {w.name}
@@ -669,6 +665,7 @@ const campaigns=d.campaigns||[]
             </table>
           </div>
           {!d.workers.length && <Empty>Add your first worker or import a spreadsheet.</Empty>}
+          {d.workers.length > 0 && !visibleWorkers.length && <Empty>No workers match the current filters.</Empty>}
         </section>
       )}
 
@@ -776,11 +773,12 @@ const campaigns=d.campaigns||[]
           )}
           <div className="scrolltable">
             <table>
+              <caption className="sr-only">Payroll records for {period}</caption>
               <thead>
                 <tr>
                   {['Worker', 'Period', 'Salary', 'Paid', 'Pending', 'Due', 'Status', ''].map(
                     (k) => (
-                      <th key={k}>{k}</th>
+                      <th key={k} scope="col">{k || 'Actions'}</th>
                     ),
                   )}
                 </tr>
