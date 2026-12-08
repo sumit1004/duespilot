@@ -164,7 +164,27 @@ export function isWorkspaceAuthorized(b, cfg = readRazorpayConfig()) {
   return Number(b) === cfg.workspaceId
 }
 
+let defaultEnvColReady = false
+
+async function ensureDefaultEnvColumn() {
+  if (defaultEnvColReady) return
+  try {
+    const dbName = env.DB_NAME || 'duespilot'
+    const row = await one(
+      "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME='payment_settings' AND COLUMN_NAME='default_invoice_environment'",
+      [dbName],
+    )
+    if (!row) {
+      await query(
+        "ALTER TABLE payment_settings ADD COLUMN default_invoice_environment VARCHAR(16) NOT NULL DEFAULT 'live' AFTER auto_acknowledge_payment",
+      ).catch(() => {})
+    }
+    defaultEnvColReady = true
+  } catch {}
+}
+
 async function ensurePaymentSettingsRow(b, db = undefined) {
+  if (!db) await ensureDefaultEnvColumn()
   const cfg = readRazorpayConfig()
   await query(
     'INSERT IGNORE INTO payment_settings(business_id,allow_partial_payments,link_expiry_days) VALUES(?,?,?)',
@@ -172,6 +192,13 @@ async function ensurePaymentSettingsRow(b, db = undefined) {
     db,
   )
   return one('SELECT * FROM payment_settings WHERE business_id=?', [b], db)
+}
+
+export async function resolveDefaultInvoiceIsTest(b, db = undefined) {
+  const cfg = readRazorpayConfig()
+  if (!cfg.enabled || cfg.mode !== 'test' || !isWorkspaceAuthorized(b, cfg)) return false
+  const row = await ensurePaymentSettingsRow(b, db).catch(() => null)
+  return row?.default_invoice_environment === 'test'
 }
 
 export async function assertWorkspaceAuthorized(b) {
@@ -188,7 +215,7 @@ export function assertConfiguredAndReady(cfg) {
   if (!cfg.enabled) {
     throw fail(
       400,
-      'Razorpay online collection is not enabled yet. Set RAZORPAY_ENABLED=true and add live credentials in backend/.env.',
+      'Razorpay online collection is not enabled yet. Set RAZORPAY_ENABLED=true and add Razorpay API credentials in backend/.env.',
     )
   }
   if (!cfg.keyId || !cfg.keySecret) {
@@ -207,13 +234,13 @@ export function assertInvoiceEligibleForMode(inv, cfg) {
   if (cfg.mode === 'live' && invTest) {
     throw fail(
       403,
-      `Invoice ${inv.number} is marked as a fictional/test invoice and cannot be used for real live Razorpay collection.`,
+      `This invoice (${inv.number}) is classified as a Test Mode invoice, while Razorpay is configured in Live Mode. Create a live business invoice before collecting real funds.`,
     )
   }
   if (cfg.mode === 'test' && !invTest) {
     throw fail(
       403,
-      `Invoice ${inv.number} is a production invoice and cannot generate Razorpay Test Mode links. Mark it as a test invoice or switch RAZORPAY_MODE=live.`,
+      `This invoice (${inv.number}) is classified as a live business invoice, while Razorpay is configured in Test Mode. Create a test invoice, create a Test Mode copy, or review its classification before generating a test payment link.`,
     )
   }
 }
@@ -252,6 +279,7 @@ export async function getPaymentSettingsView(b) {
       linkExpiryDays: 7,
       autoAttachPaymentLink: false,
       autoAcknowledgePayment: false,
+      defaultInvoiceEnvironment: 'live',
       lastVerifiedAt: null,
       lastWebhookAt: null,
       lastPollAttemptAt: null,
@@ -333,6 +361,8 @@ export async function getPaymentSettingsView(b) {
     liveAndVerified: status === 'Live & verified' && cfg.mode === 'live',
     status,
     mode: cfg.mode,
+    keyMode: cfg.keyMode,
+    modeMismatch: cfg.modeMismatch,
     environmentLabel: cfg.mode === 'test' ? 'Test' : 'Live',
     keyHint: maskKeyId(cfg.keyId),
     webhookEnabled: cfg.webhookEnabled,
@@ -353,6 +383,8 @@ export async function getPaymentSettingsView(b) {
     linkExpiryDays: Number(row?.link_expiry_days || cfg.defaultExpiryDays),
     autoAttachPaymentLink: Boolean(row?.auto_attach_payment_link),
     autoAcknowledgePayment: Boolean(row?.auto_acknowledge_payment),
+    defaultInvoiceEnvironment:
+      cfg.mode === 'test' && row?.default_invoice_environment === 'test' ? 'test' : 'live',
     lastVerifiedAt: row?.last_verified_at || null,
     lastWebhookAt: row?.last_webhook_at || null,
     lastPollAttemptAt: row?.last_poll_attempt_at || pollingWorkerState.lastTickAt || null,
@@ -421,9 +453,21 @@ export async function updatePaymentSettings(b, patch = {}) {
       : patch.autoAcknowledgePayment
         ? 1
         : 0
+  let defaultEnv = existing.default_invoice_environment === 'test' ? 'test' : 'live'
+  if (patch.defaultInvoiceEnvironment !== undefined) {
+    const cfg = readRazorpayConfig()
+    const nextEnv = patch.defaultInvoiceEnvironment === 'test' ? 'test' : 'live'
+    if (nextEnv === 'test' && cfg.mode !== 'test') {
+      throw fail(
+        409,
+        'Default new invoice environment can only be set to Test Mode when RAZORPAY_MODE=test.',
+      )
+    }
+    defaultEnv = nextEnv
+  }
   await query(
-    'UPDATE payment_settings SET allow_partial_payments=?,link_expiry_days=?,auto_attach_payment_link=?,auto_acknowledge_payment=? WHERE business_id=?',
-    [allowPartial, linkExpiryDays, autoAttach, autoAck, b],
+    'UPDATE payment_settings SET allow_partial_payments=?,link_expiry_days=?,auto_attach_payment_link=?,auto_acknowledge_payment=?,default_invoice_environment=? WHERE business_id=?',
+    [allowPartial, linkExpiryDays, autoAttach, autoAck, defaultEnv, b],
   )
   return getPaymentSettingsView(b)
 }

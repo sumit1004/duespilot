@@ -615,7 +615,7 @@ export async function executeTool(db, b, id, run, name, raw, trigger, meta = {})
           draftBody = `${draftBody.trim()}\n\nNote: This Razorpay link collects an installment of INR ${attachedLink.amount} toward the total remaining balance of INR ${i.outstanding} due to gateway per-transaction limits.`
         }
         if ((cfg.mode === 'test' || i.is_test || attachedLink.is_test) && !/test mode|no real money/i.test(draftBody)) {
-          draftBody = `${draftBody.trim()}\n\nThis is a Razorpay Test Mode transaction. No real money will be deducted.`
+          draftBody = `${draftBody.trim()}\n\nRazorpay Test Mode — No real money will be deducted.`
         }
       }
       draftBody = draftBody.slice(0, 6000)

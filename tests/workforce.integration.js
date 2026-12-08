@@ -489,7 +489,7 @@ test('Workforce owner workflows in isolated MySQL workspaces', async (t) => {
       'WhatsApp Web QR session lifecycle, attachments, individual/multi send, ack statuses, pause/resume & isolation',
       async () => {
         const { EventEmitter } = await import('node:events')
-        const { setWhatsAppWebFactory, getSessionStatus } = await import(
+        const { setWhatsAppWebFactory, getSessionStatus, setRetryDelaysForTest, initSession } = await import(
           '../backend/workforce/whatsappWeb.js'
         )
         const { reconcilePausedWhatsAppJobs } = await import('../backend/workforce/service.js')
@@ -642,11 +642,127 @@ test('Workforce owner workflows in isolated MySQL workspaces', async (t) => {
           await post('/whatsapp/disconnect', {}, 200)
           assert.equal((await getSessionStatus(a.b)).connected, false)
           await cleanupExpiredWorkforceAttachments()
+
+          // 8. Concurrent init deduplication, timeout cleanup + bounded retry -> ready recovery & explicit reset
+          setRetryDelaysForTest([25, 50, 100])
+          let createdCount = 0
+          let destroyedClients = 0
+          setWhatsAppWebFactory((bid) => {
+            createdCount++
+            const attemptNum = createdCount
+            const c = new EventEmitter()
+            c.info = { pushname: 'Recovered Phone', wid: { user: '919876543210' } }
+            c.initialize = async () => {
+              if (attemptNum === 1) {
+                throw new Error('Waiting failed: 120000ms exceeded')
+              }
+              await new Promise((r) => setTimeout(r, 30))
+              c.emit('authenticated')
+              c.emit('ready')
+            }
+            c.logout = async () => {}
+            c.destroy = async () => {
+              destroyedClients++
+            }
+            clients.set(bid, c)
+            return c
+          })
+
+          // Concurrent double-click triggers only ONE client creation, destroys failed attempt #1, schedules bounded retry, then reaches ready -> Connected
+          const [r1, r2] = await Promise.all([initSession(a.b), initSession(a.b)])
+          assert.equal(createdCount, 1)
+          assert.equal(destroyedClients, 1)
+          assert.equal(r1.status, 'reconnecting')
+          assert.equal(r2.status, 'reconnecting')
+          assert.equal(r1.statusLabel, 'Reconnecting')
+
+          let recoveredSt = null
+          for (let i = 0; i < 30; i++) {
+            recoveredSt = await getSessionStatus(a.b)
+            if (recoveredSt.connected) break
+            await new Promise((r) => setTimeout(r, 25))
+          }
+          assert.equal(recoveredSt.connected, true)
+          assert.equal(recoveredSt.statusLabel, 'Connected')
+          assert.equal(createdCount, 2)
+
+          // Explicit POST /whatsapp/reset cleans current client & resets cleanly
+          const resetRes = await post('/whatsapp/reset', {}, 200)
+          assert.equal(resetRes.ok, true)
+          assert.equal(resetRes.whatsapp.connected, true)
+          assert.ok(destroyedClients >= 2)
+          await post('/whatsapp/disconnect', {}, 200)
+
+          // 9. Non-blocking POST /whatsapp/connect surfaces exact lifecycle states during slow load
+          let releaseSlowInit
+          setWhatsAppWebFactory((bid) => {
+            const c = new EventEmitter()
+            c.info = { pushname: 'Lifecycle Phone', wid: { user: '919876543211' } }
+            c.initialize = () =>
+              new Promise((resolve) => {
+                releaseSlowInit = resolve
+              })
+            c.logout = async () => {}
+            c.destroy = async () => {
+              releaseSlowInit?.()
+            }
+            clients.set(bid, c)
+            return c
+          })
+          const t0 = Date.now()
+          const slowStart = await post('/whatsapp/connect', {}, 200)
+          assert.ok(Date.now() - t0 < 1500, 'POST /whatsapp/connect must return without blocking UI')
+          assert.equal(slowStart.whatsapp.status, 'initializing')
+          assert.equal(slowStart.whatsapp.statusLabel, 'Starting browser')
+
+          const slowCli = clients.get(a.b)
+          slowCli.emit('loading_screen', 65, 'Loading chats')
+          let st = await a.call('get', '/whatsapp/status')
+          assert.equal(st.body.status, 'loading')
+          assert.equal(st.body.statusLabel, 'Loading WhatsApp Web')
+
+          slowCli.emit('change_state', 'UNPAIRED')
+          st = await a.call('get', '/whatsapp/status')
+          assert.equal(st.body.status, 'waiting_qr')
+          assert.equal(st.body.statusLabel, 'Waiting for QR')
+
+          slowCli.emit('qr', 'mock-qr-payload-slow-lifecycle')
+          await new Promise((r) => setTimeout(r, 40))
+          st = await a.call('get', '/whatsapp/status')
+          assert.equal(st.body.status, 'qr_ready')
+          assert.equal(st.body.statusLabel, 'Scan QR')
+          assert.match(st.body.qrDataUrl, /^data:image\/png;base64,/)
+
+          releaseSlowInit?.()
+          await post('/whatsapp/disconnect', {}, 200)
         } finally {
+          setRetryDelaysForTest(null)
           setWhatsAppWebFactory(null)
         }
       },
     )
+    await t.test('worker deletion is scoped by business and removes worker cleanly', async () => {
+      await post('/workers', {
+        code: 'DEL-1',
+        name: 'Temp Worker',
+        mobile: '+919876540099',
+        department: 'Ops',
+        designation: 'Helper',
+        salary: '12000',
+        pay_day: 5,
+        language: 'English',
+        consent: true,
+        active: true,
+      })
+      const created = (await get()).workers.find((x) => x.code === 'DEL-1')
+      assert.ok(created)
+      assert.equal((await other.call('delete', '/workers/' + created.id)).status, 404)
+      const res = await a.call('delete', '/workers/' + created.id)
+      assert.equal(res.status, 200)
+      assert.equal(res.body.deleted, true)
+      assert.equal((await get()).workers.some((x) => x.id === created.id), false)
+      assert.equal((await a.call('delete', '/workers/' + created.id)).status, 404)
+    })
   } finally {
     for (const o of [a, other]) if (o) await query('DELETE FROM users WHERE id=?', [o.id])
     await pool.end()

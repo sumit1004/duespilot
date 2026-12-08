@@ -1102,6 +1102,196 @@ test('Razorpay end-to-end payment links, webhooks, refunds, disputes, mail, and 
         registerSettlementListener(null)
       }
     })
+
+    await t.test('upload/confirm environment selection, targeted safe reclassification, test copy isolation, and live-payment lock guard', async () => {
+      // 1. Live invoice without payment can safely create an isolated Test Mode copy without modifying the original
+      const liveSrcRes = await call(cAuth, 'post', '/invoices', {
+        ...sampleRow(0),
+        number: 'LIVE-SRC-ENV-1',
+        total: '1000.00',
+        opening_paid: '0.00',
+        issued: shiftDate(today(), -10),
+        due: shiftDate(today(), -2),
+        is_test: false,
+      })
+      assert.equal(liveSrcRes.status, 201)
+      const liveSrcId = liveSrcRes.body.id
+
+      // Blocked in Test Mode with readable business message
+      const blockedLink = await call(cAuth, 'post', `/invoices/${liveSrcId}/payment-link`, {})
+      assert.equal(blockedLink.status, 403)
+      assert.match(blockedLink.body.error, /classified as a live business invoice/i)
+
+      // Create Test Mode Copy -> original remains is_test=false with full ₹1,000 balance
+      const copyRes = await call(cAuth, 'post', `/invoices/${liveSrcId}/test-copy`, { confirmed: true })
+      assert.equal(copyRes.status, 201)
+      assert.equal(copyRes.body.invoice.is_test, true)
+      assert.equal(copyRes.body.invoice.number, 'LIVE-SRC-ENV-1-TEST')
+      const origAfterCopy = (await call(cAuth, 'get', `/invoices/${liveSrcId}`)).body
+      assert.equal(origAfterCopy.is_test, false)
+      assert.equal(origAfterCopy.outstanding, '1000.00')
+
+      // Test copy can generate a Razorpay Test Mode link cleanly
+      const copyLinkRes = await call(cAuth, 'post', `/invoices/${copyRes.body.id}/payment-link`, {})
+      assert.equal(copyLinkRes.status, 201)
+      assert.equal(copyLinkRes.body.link.is_test, 1)
+
+      // 2. Targeted reclassification works when live payment history is absent, and is strictly blocked (409) when live payments exist
+      const reclassOk = await call(cAuth, 'post', `/invoices/${liveSrcId}/environment`, {
+        is_test: true,
+        confirmed: true,
+        reason: 'QA confirmed test invoice',
+      })
+      assert.equal(reclassOk.status, 200)
+      assert.equal(reclassOk.body.invoice.is_test, true)
+
+      const livePaidRes = await call(cAuth, 'post', '/invoices', {
+        ...sampleRow(0),
+        number: 'LIVE-PAID-LOCK-1',
+        total: '2000.00',
+        opening_paid: '0.00',
+        issued: shiftDate(today(), -10),
+        due: shiftDate(today(), -2),
+        is_test: false,
+      })
+      assert.equal(livePaidRes.status, 201)
+      const livePaidId = livePaidRes.body.id
+      const manPay = await cAuth.http
+        .post(`/api/invoices/${livePaidId}/payments`)
+        .set('X-CSRF-Token', cAuth.csrf)
+        .field('amount', '500.00')
+        .field('paid_on', today())
+        .field('method', 'UPI')
+        .field('confirmed', 'true')
+        .field('request_key', randomUUID())
+      assert.equal(manPay.status, 201)
+
+      const blockedReclass = await call(cAuth, 'post', `/invoices/${livePaidId}/environment`, {
+        is_test: true,
+        confirmed: true,
+      })
+      assert.equal(blockedReclass.status, 409)
+      assert.match(blockedReclass.body.error, /verified live payment history/i)
+
+      // 3. Batch CSV upload/confirm supports batch & row is_test=true cleanly without affecting defaults
+      const csvUpload = Buffer.from(
+        'invoice_number,buyer_name,buyer_email,invoice_date,due_date,total_amount,paid_amount\n' +
+          `CSV-TEST-${Date.now()},Test Upload Buyer,uploadtest@example.invalid,${shiftDate(today(), -5)},${today()},1000,0\n`,
+      )
+      const prev = await cAuth.http
+        .post('/api/invoices/upload/preview')
+        .set('X-CSRF-Token', cAuth.csrf)
+        .attach('files', csvUpload, 'test-mode.csv')
+      assert.equal(prev.status, 200)
+      const row0 = prev.body.records[0]
+      assert.equal(row0.is_test, false)
+
+      const confTest = await call(cAuth, 'post', '/invoices/upload/confirm', {
+        batch_id: prev.body.batch_id,
+        confirmed: true,
+        is_test: true,
+        rows: [{ ...row0, confirmed: true }],
+      })
+      assert.equal(confTest.status, 201)
+      const uploadedInv = (await call(cAuth, 'get', `/invoices/${confTest.body.imported_ids[0]}`)).body
+      assert.equal(uploadedInv.is_test, true)
+      const uploadedLink = await call(cAuth, 'post', `/invoices/${uploadedInv.id}/payment-link`, {})
+      assert.equal(uploadedLink.status, 201)
+      assert.equal(uploadedLink.body.link.is_test, 1)
+
+      // 4. Centralized defaultInvoiceEnvironment in Settings & Payment Review Retry Workflow
+      const setTestDefault = await call(cAuth, 'patch', '/settings/payments', {
+        defaultInvoiceEnvironment: 'test',
+      })
+      assert.equal(setTestDefault.status, 200)
+      assert.equal(setTestDefault.body.defaultInvoiceEnvironment, 'test')
+
+      // Manual POST /invoices omitting is_test inherits Test Mode when workspace configured for testing
+      const baseRow = { ...sampleRow(0), number: `DEF-TEST-${Date.now()}`, total: '1000.00', opening_paid: '0.00', issued: shiftDate(today(), -5), due: today() }
+      delete baseRow.is_test
+      const inheritedManual = await call(cAuth, 'post', '/invoices', baseRow)
+      assert.equal(inheritedManual.status, 201)
+      assert.equal((await call(cAuth, 'get', `/invoices/${inheritedManual.body.id}`)).body.is_test, true)
+
+      // PDF/CSV upload omitting is_test inherits default_invoice_environment = 'test'
+      const csvDefaultBuf = Buffer.from(
+        'invoice_number,buyer_name,buyer_email,invoice_date,due_date,total_amount,paid_amount\n' +
+          `CSV-DEF-${Date.now()},Default Env Buyer,defenv@example.invalid,${shiftDate(today(), -4)},${today()},1200,0\n`,
+      )
+      const prevDef = await cAuth.http
+        .post('/api/invoices/upload/preview')
+        .set('X-CSRF-Token', cAuth.csrf)
+        .attach('files', csvDefaultBuf, 'default-env.csv')
+      assert.equal(prevDef.status, 200)
+      assert.equal(prevDef.body.default_invoice_environment, 'test')
+      const { is_test: _omitted, ...rowWithoutIsTest } = prevDef.body.records[0]
+      const confDef = await call(cAuth, 'post', '/invoices/upload/confirm', {
+        batch_id: prevDef.body.batch_id,
+        confirmed: true,
+        rows: [{ ...rowWithoutIsTest, confirmed: true }],
+      })
+      assert.equal(confDef.status, 201)
+      assert.equal((await call(cAuth, 'get', `/invoices/${confDef.body.imported_ids[0]}`)).body.is_test, true)
+
+      // Live Mode strictly refuses setting defaultInvoiceEnvironment = 'test'
+      env.RAZORPAY_MODE = 'live'
+      assert.equal(
+        (await call(cAuth, 'patch', '/settings/payments', { defaultInvoiceEnvironment: 'test' })).status,
+        409,
+      )
+      env.RAZORPAY_MODE = 'test'
+      await call(cAuth, 'patch', '/settings/payments', { defaultInvoiceEnvironment: 'live' })
+
+      // 5. Payment Review + Clarification retry blocks until environment fixed, then generates once & prevents duplicate sends
+      const blockedRevInv = (
+        await call(cAuth, 'post', '/invoices', {
+          ...sampleRow(0),
+          number: `REV-RETRY-${Date.now()}`,
+          total: '1000.00',
+          opening_paid: '0.00',
+          issued: shiftDate(today(), -5),
+          due: today(),
+          is_test: false,
+        })
+      ).body.id
+      await query(
+        "INSERT INTO emails(business_id,invoice_id,direction,transport,address,subject,body,message_id,processing_status,analysis) VALUES(?,?,'Incoming','Gmail','buyer@example.invalid','Re: Invoice','Please send me the payment link so I can pay right now.',?,'Processed','Done')",
+        [bAuth, blockedRevInv, `<retry-msg-${Date.now()}@example.invalid>`],
+      )
+      await query(
+        "INSERT INTO followup_tasks(business_id,invoice_id,kind,due,detail,state,task_key) VALUES(?,?,'Payment Review',?,'Payment link generation failed: live business invoice in Test Mode.','Pending',?),(?,?,'Clarification',?,'Buyer requested a payment link, but Razorpay is in test mode while the invoice is classified as live production.','Pending',?)",
+        [bAuth, blockedRevInv, today(), `plink_err:${Date.now()}`, bAuth, blockedRevInv, today(), `clar:${Date.now()}`],
+      )
+
+      // Retry while still live -> must fail 403 and keep BOTH review tasks Pending
+      const earlyRetry = await call(cAuth, 'post', `/invoices/${blockedRevInv}/payment-link/retry-generation`, {})
+      assert.equal(earlyRetry.status, 403)
+      const stillPending = await query(
+        "SELECT id FROM followup_tasks WHERE business_id=? AND invoice_id=? AND state='Pending' AND kind IN ('Payment Review','Clarification')",
+        [bAuth, blockedRevInv],
+      )
+      assert.equal(stillPending.length, 2)
+
+      // Owner fixes environment -> retry creates real link, resolves both tasks, creates 1 PaymentLink draft
+      await call(cAuth, 'post', `/invoices/${blockedRevInv}/environment`, { is_test: true, confirmed: true })
+      const okRetry = await call(cAuth, 'post', `/invoices/${blockedRevInv}/payment-link/retry-generation`, {})
+      assert.equal(okRetry.status, 200)
+      assert.equal(okRetry.body.ok, true)
+      assert.equal(okRetry.body.resolvedTasks, 2)
+      assert.equal(okRetry.body.duplicatePrevented, false)
+      assert.ok(okRetry.body.draftId)
+      const remainingRev = await query(
+        "SELECT id FROM followup_tasks WHERE business_id=? AND invoice_id=? AND state='Pending' AND kind IN ('Payment Review','Clarification')",
+        [bAuth, blockedRevInv],
+      )
+      assert.equal(remainingRev.length, 0)
+
+      // Second retry must NOT prepare duplicate payment link draft
+      const secondRetry = await call(cAuth, 'post', `/invoices/${blockedRevInv}/payment-link/retry-generation`, {})
+      assert.equal(secondRetry.status, 200)
+      assert.equal(secondRetry.body.duplicatePrevented, true)
+      assert.equal(secondRetry.body.draftId, null)
+    })
   } finally {
     setRazorpayClientFactory(null)
     Object.assign(env, savedEnv)

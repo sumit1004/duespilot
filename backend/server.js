@@ -8,9 +8,10 @@ import { env, query, pool, describeDatabaseError } from './db.js'
 import { auth } from './auth.js'
 import routes from './routes.js'
 import operations,{locate,attendanceContext} from './operations.js'
+import { applyAttendanceRuntimeIpc } from './attendanceRuntime.js'
 import workforce, {startWorkforceJobs} from './workforce/routes.js'
 import {callbacks} from './workforce/providers.js'
-import { restoreWorkforceWhatsAppSessions, shutdownWhatsAppSessions } from './workforce/whatsappWeb.js'
+import { restoreWorkforceWhatsAppSessions, shutdownWhatsAppSessions, getSessionStatus } from './workforce/whatsappWeb.js'
 import { registerWhatsAppBuyerListeners } from './whatsappRecovery.js'
 import { startJobs } from './jobs.js'
 import { ingestWebhookEvent, verifyAndRecordCallback, getReceiptStatusByToken } from './razorpay.js'
@@ -133,16 +134,31 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     workforceJobs=startWorkforceJobs()
     registerWhatsAppBuyerListeners()
     restoreWorkforceWhatsAppSessions()
+    if (typeof process.send === 'function') {
+      const wsId = Math.max(1, Number(env.WORKFORCE_WA_BUSINESS_ID || 1))
+      getSessionStatus(wsId)
+        .then((st) => process.send({ type: 'whatsapp_status', status: st.status, statusLabel: st.statusLabel }))
+        .catch(() => {})
+    }
     console.log('DuesPilot API listening on port '+(env.PORT||5000))
   })
+  let stopping = false
   const stop = () => {
+    if (stopping) return
+    stopping = true
     const drained = Promise.all([jobs?.stop(),workforceJobs?.stop(),shutdownWhatsAppSessions()])
     server.close(async () => {
       await drained
-      await pool.end()
+      await pool.end().catch(() => {})
       process.exit(0)
     })
   }
   process.on('SIGTERM', stop)
   process.on('SIGINT', stop)
+  process.on('message', (msg) => {
+    if (msg === 'shutdown') stop()
+    else if (msg && typeof msg === 'object' && msg.type === 'attendance_runtime') {
+      applyAttendanceRuntimeIpc(msg)
+    }
+  })
 }

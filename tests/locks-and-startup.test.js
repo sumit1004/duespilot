@@ -1,8 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { boundedLockKey, getWhatsAppLockName } from '../backend/db.js'
-import { resolveIncomingSenderPhone } from '../backend/workforce/whatsappWeb.js'
+import { boundedLockKey, getWhatsAppLockName, env } from '../backend/db.js'
+import { resolveIncomingSenderPhone, getAuthTimeoutMs } from '../backend/workforce/whatsappWeb.js'
 import { waitForBackendReady } from '../scripts/dev.js'
+import { parseCloudflaredUrl, waitForHealthCheck } from '../scripts/dev-attendance.js'
+import {
+  normalizeHttpsOrigin,
+  applyAttendanceRuntimeIpc,
+  refreshAttendanceRuntime,
+  setAttendanceHealthProbeForTest,
+  resetAttendanceRuntimeForTest,
+} from '../backend/attendanceRuntime.js'
 
 test('WhatsApp lock names are deterministic, workspace-scoped, and <= 64 chars even for failing @lid IDs', () => {
   const failingId = 'false_134347365552361@lid_ACE03A729884B824F47AEBE43192C95D'
@@ -86,4 +94,96 @@ test('waitForBackendReady polls until backend responds ready, and aborts on earl
     }),
     /Timed out/i,
   )
+})
+
+test('getAuthTimeoutMs honors defaults and valid WA_AUTH_TIMEOUT_MS overrides cleanly', () => {
+  const saved = env.WA_AUTH_TIMEOUT_MS
+  try {
+    delete env.WA_AUTH_TIMEOUT_MS
+    assert.equal(getAuthTimeoutMs(), 120000)
+    env.WA_AUTH_TIMEOUT_MS = '90000'
+    assert.equal(getAuthTimeoutMs(), 90000)
+    env.WA_AUTH_TIMEOUT_MS = 'invalid'
+    assert.equal(getAuthTimeoutMs(), 120000)
+  } finally {
+    if (saved === undefined) delete env.WA_AUTH_TIMEOUT_MS
+    else env.WA_AUTH_TIMEOUT_MS = saved
+  }
+})
+
+test('parseCloudflaredUrl, waitForHealthCheck, and attendanceRuntime IPC/disconnect tracking work cleanly', async () => {
+  const savedOrigin = env.ATTENDANCE_PUBLIC_ORIGIN
+  try {
+    assert.equal(parseCloudflaredUrl('Connecting to https://api.trycloudflare.com'), '')
+    assert.equal(
+      parseCloudflaredUrl('INF |  https://alpha-beta-123.trycloudflare.com  |'),
+      'https://alpha-beta-123.trycloudflare.com',
+    )
+    assert.equal(parseCloudflaredUrl('no url here'), '')
+
+    assert.equal(
+      normalizeHttpsOrigin('https://example-abc.trycloudflare.com/health/attendance'),
+      'https://example-abc.trycloudflare.com',
+    )
+    assert.equal(normalizeHttpsOrigin('http://insecure.local:5080'), '')
+
+    let probeCalls = 0
+    const healthy = await waitForHealthCheck({
+      url: 'https://tunnel-1.trycloudflare.com/health/attendance',
+      timeoutMs: 500,
+      intervalMs: 10,
+      probe: async () => (++probeCalls >= 3 ? { ok: true, error: '' } : { ok: false, error: 'DNS pending' }),
+    })
+    assert.equal(healthy, true)
+    assert.equal(probeCalls, 3)
+
+    resetAttendanceRuntimeForTest()
+    applyAttendanceRuntimeIpc({
+      type: 'attendance_runtime',
+      publicOrigin: 'https://live-tunnel-1.trycloudflare.com',
+      gatewayHealthy: true,
+      tunnelConnected: true,
+      lastHealthyAt: '2026-12-08T10:00:00.000Z',
+      lastError: '',
+    })
+    let st = await refreshAttendanceRuntime()
+    assert.equal(st.mobileReady, true)
+    assert.equal(st.tunnelStatus, 'connected')
+    assert.equal(st.publicOrigin, 'https://live-tunnel-1.trycloudflare.com')
+
+    applyAttendanceRuntimeIpc({
+      type: 'attendance_runtime',
+      publicOrigin: 'https://live-tunnel-1.trycloudflare.com',
+      gatewayHealthy: true,
+      tunnelConnected: false,
+      lastError: 'Tunnel disconnected',
+    })
+    st = await refreshAttendanceRuntime()
+    assert.equal(st.mobileReady, false)
+    assert.equal(st.tunnelStatus, 'disconnected')
+
+    applyAttendanceRuntimeIpc({
+      type: 'attendance_runtime',
+      publicOrigin: '',
+      gatewayHealthy: true,
+      tunnelConnected: false,
+      lastError: 'Exhausted retry limit',
+    })
+    st = await refreshAttendanceRuntime()
+    assert.equal(st.publicOrigin, '')
+    assert.equal(st.mobileReady, false)
+
+    setAttendanceHealthProbeForTest(async () => ({ ok: true, error: '', checkedAt: new Date().toISOString() }))
+    env.ATTENDANCE_PUBLIC_ORIGIN = 'https://attendance.company.example'
+    resetAttendanceRuntimeForTest()
+    setAttendanceHealthProbeForTest(async () => ({ ok: true, error: '', checkedAt: new Date().toISOString() }))
+    st = await refreshAttendanceRuntime({ force: true })
+    assert.equal(st.mode, 'static-https')
+    assert.equal(st.tunnelStatus, 'not_required')
+    assert.equal(st.mobileReady, true)
+  } finally {
+    resetAttendanceRuntimeForTest()
+    if (savedOrigin === undefined) delete env.ATTENDANCE_PUBLIC_ORIGIN
+    else env.ATTENDANCE_PUBLIC_ORIGIN = savedOrigin
+  }
 })

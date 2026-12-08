@@ -12,6 +12,11 @@ import { setWhatsAppWebFactory } from '../backend/workforce/whatsappWeb.js'
 import { deliverOne } from '../backend/workforce/service.js'
 import { registerWhatsAppBuyerListeners } from '../backend/whatsappRecovery.js'
 import { routeOperations, operationsTick } from '../backend/operations.js'
+import {
+  applyAttendanceRuntimeIpc,
+  setAttendanceHealthProbeForTest,
+  resetAttendanceRuntimeForTest,
+} from '../backend/attendanceRuntime.js'
 import { today, shiftDate } from '../backend/domain.js'
 
 if (!/_(qa|test)$/.test(process.env.DB_NAME || '')) {
@@ -572,7 +577,83 @@ test('Business operations end-to-end: tasks, smart attendance, copilot, owner co
     await query('UPDATE ops_attendance SET expires=UTC_TIMESTAMP()-INTERVAL 1 MINUTE WHERE business_id=? AND worker_id=? AND confirmed IS NULL', [b, priyaId])
     assert.equal((await gw.post('/api/attendance/context').send({ token: expToken })).status, 410)
     assert.equal((await gw.post('/api/attendance/location').send({ token: expToken, lat: 28.61395, lng: 77.20905, accuracy: 15, timestamp: Date.now() })).status, 410)
+
+    // Tunnel disconnect blocks sending links; URL rotation adopts new URL & invalidates prior Quick Tunnel tokens
+    await query(
+      'UPDATE workforce_notification_recipients SET updated_at=DATE_SUB(updated_at,INTERVAL 2 MINUTE) WHERE business_id=?',
+      [b],
+    )
+    let probeHealthy = true
+    setAttendanceHealthProbeForTest(async () => ({
+      ok: probeHealthy,
+      error: probeHealthy ? '' : 'DNS lookup failed',
+      checkedAt: new Date().toISOString(),
+    }))
+    applyAttendanceRuntimeIpc({
+      type: 'attendance_runtime',
+      publicOrigin: 'https://old-tunnel-a.trycloudflare.com',
+      gatewayHealthy: true,
+      tunnelConnected: true,
+      lastHealthyAt: new Date().toISOString(),
+      lastError: '',
+    })
+    await routeOperations({
+      businessId: b,
+      senderPhone: '+919811122244',
+      msg: { id: { _serialized: 'tun_old_in' }, body: 'Check in' },
+    })
+    await drain()
+    const oldTunMsg = sent
+      .filter((m) => m.chatId === '919811122244@c.us' && /old-tunnel-a\.trycloudflare\.com\/attendance#([a-f0-9]{64})/.test(m.text))
+      .pop()
+    assert.ok(oldTunMsg, 'Expected link with verified old-tunnel-a Quick Tunnel URL')
+    const oldTunToken = oldTunMsg.text.match(/\/attendance#([a-f0-9]{64})/)[1]
+
+    // Disconnected tunnel refuses to send new attendance links
+    probeHealthy = false
+    applyAttendanceRuntimeIpc({
+      type: 'attendance_runtime',
+      publicOrigin: 'https://old-tunnel-a.trycloudflare.com',
+      gatewayHealthy: true,
+      tunnelConnected: false,
+      lastError: 'Cloudflare Quick Tunnel disconnected.',
+    })
+    await routeOperations({
+      businessId: b,
+      senderPhone: '+919811122244',
+      msg: { id: { _serialized: 'tun_down_in' }, body: 'Check in' },
+    })
+    await drain()
+    const downMsg = sent.filter((m) => m.chatId === '919811122244@c.us').pop()
+    assert.match(downMsg.text, /unavailable right now/i)
+
+    // Reconnected new tunnel URL -> newly generated link uses new hostname & old-origin token returns 410
+    probeHealthy = true
+    applyAttendanceRuntimeIpc({
+      type: 'attendance_runtime',
+      publicOrigin: 'https://new-tunnel-b.trycloudflare.com',
+      gatewayHealthy: true,
+      tunnelConnected: true,
+      lastHealthyAt: new Date().toISOString(),
+      lastError: '',
+    })
+    assert.equal((await gw.post('/api/attendance/context').send({ token: oldTunToken })).status, 410)
+    await routeOperations({
+      businessId: b,
+      senderPhone: '+919811122244',
+      msg: { id: { _serialized: 'tun_new_in' }, body: 'Check in' },
+    })
+    await drain()
+    const newTunMsg = sent
+      .filter((m) => m.chatId === '919811122244@c.us' && /new-tunnel-b\.trycloudflare\.com\/attendance#([a-f0-9]{64})/.test(m.text))
+      .pop()
+    assert.ok(newTunMsg, 'Expected newly generated WhatsApp link to use new-tunnel-b hostname')
+    const newTunToken = newTunMsg.text.match(/\/attendance#([a-f0-9]{64})/)[1]
+    const ctxNew = await gw.post('/api/attendance/context').send({ token: newTunToken })
+    assert.equal(ctxNew.status, 200)
+    assert.equal(ctxNew.body.action, 'in')
   } finally {
+    resetAttendanceRuntimeForTest()
     setWhatsAppWebFactory(null)
     setAiClientFactory(null)
     Object.assign(env, savedEnv)

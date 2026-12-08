@@ -723,25 +723,164 @@ export function Conversation({ i, s, closed, refresh }) {
   )
 }
 
-function Reviews({ i, refresh }) {
+function Reviews({ i, paymentSettings, closed, refresh }) {
+  const nav = useNavigate()
+  const { notify } = useApp()
+  const [busyId, setBusyId] = useState(null)
+  const [confirmEnvId, setConfirmEnvId] = useState(null)
+  const [revErr, setRevErr] = useState('')
   const rows = i.followup_tasks.filter(
     (t) => t.state === 'Pending' && !['Reminder', 'Commitment'].includes(t.kind),
   )
+  const isEnvOrLinkTask = (t) =>
+    t.kind === 'Payment Review' ||
+    /payment link|test mode|live production|environment|classification/i.test(t.detail || '')
+  const canSafeReclassifyToTest =
+    paymentSettings?.mode === 'test' &&
+    !i.is_test &&
+    Number(i.verified || 0) === 0 &&
+    !(i.payment_links || []).some(
+      (l) => l.provider_mode === 'live' && (Number(l.amount_paid_paise || 0) > 0 || l.status === 'paid'),
+    )
+  const hasMismatch =
+    Boolean(paymentSettings?.enabled && !closed) &&
+    ((paymentSettings.mode === 'test' && !i.is_test) || (paymentSettings.mode === 'live' && i.is_test))
+
   return rows.length ? (
-    rows.map((t) => (
-      <div key={t.id} className="review">
-        <strong>{t.kind}</strong>
-        <p>{t.detail}</p>
-        <Button
-          onClick={async () => {
-            await api('/tasks/' + t.id + '/resolve', 'POST', {})
-            await refresh()
-          }}
-        >
-          Mark reviewed
-        </Button>
-      </div>
-    ))
+    <>
+      <Notice bad>{revErr}</Notice>
+      {rows.map((t) => {
+        const showEnvActions = isEnvOrLinkTask(t) && !closed
+        const busy = busyId === t.id
+        return (
+          <div key={t.id} className="review">
+            <div className="split">
+              <strong>{t.kind}</strong>
+              {showEnvActions && (
+                <Badge>{i.is_test ? 'Test Mode Invoice' : 'Live Business Invoice'}</Badge>
+              )}
+            </div>
+            <p>{t.detail}</p>
+            {showEnvActions && (
+              <div className="buttons" style={{ marginBottom: 8 }}>
+                {hasMismatch && paymentSettings?.mode === 'test' && !i.is_test && (
+                  <>
+                    {canSafeReclassifyToTest &&
+                      (confirmEnvId !== t.id ? (
+                        <Button
+                          disabled={busy}
+                          onClick={() => setConfirmEnvId(t.id)}
+                        >
+                          Mark as Test Mode Invoice
+                        </Button>
+                      ) : (
+                        <>
+                          <Button
+                            kind="primary"
+                            disabled={busy}
+                            onClick={async () => {
+                              setBusyId(t.id)
+                              setRevErr('')
+                              try {
+                                await api('/invoices/' + i.id + '/environment', 'POST', {
+                                  is_test: true,
+                                  confirmed: true,
+                                  reason: 'Owner resolved environment review task.',
+                                })
+                                setConfirmEnvId(null)
+                                await refresh()
+                                notify(`Invoice ${i.number} reclassified as Test Mode. You can now retry payment link generation.`)
+                              } catch (e) {
+                                setRevErr(e.message)
+                              } finally {
+                                setBusyId(null)
+                              }
+                            }}
+                          >
+                            Confirm Test Mode
+                          </Button>
+                          <Button kind="quiet" disabled={busy} onClick={() => setConfirmEnvId(null)}>
+                            Cancel
+                          </Button>
+                        </>
+                      ))}
+                    <Button
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusyId(t.id)
+                        setRevErr('')
+                        try {
+                          const res = await api('/invoices/' + i.id + '/test-copy', 'POST', {
+                            confirmed: true,
+                          })
+                          notify(`Created isolated Test Mode copy (${res.invoice?.number || 'Test copy'}).`)
+                          if (res.id) nav('/app/invoices/' + res.id)
+                          else await refresh()
+                        } catch (e) {
+                          setRevErr(e.message)
+                        } finally {
+                          setBusyId(null)
+                        }
+                      }}
+                    >
+                      Create Test Mode Copy
+                    </Button>
+                  </>
+                )}
+                <Button
+                  kind={hasMismatch ? 'quiet' : 'primary'}
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusyId(t.id)
+                    setRevErr('')
+                    try {
+                      const res = await api('/invoices/' + i.id + '/payment-link/retry-generation', 'POST', {
+                        prepareReply: true,
+                      })
+                      await refresh()
+                      notify(
+                        res.duplicatePrevented
+                          ? 'Active Razorpay payment link verified (duplicate send prevented).'
+                          : res.draftId
+                            ? 'Razorpay payment link generated and reply draft prepared.'
+                            : 'Razorpay payment link verified and review resolved.',
+                      )
+                    } catch (e) {
+                      setRevErr(e.message)
+                    } finally {
+                      setBusyId(null)
+                    }
+                  }}
+                >
+                  <RefreshCw size={14} /> Retry Payment Link Generation
+                </Button>
+                <Link className="btn quiet" to="/app/settings?category=integrations">
+                  Open Payment Settings
+                </Link>
+              </div>
+            )}
+            <Button
+              kind={showEnvActions ? 'quiet' : undefined}
+              disabled={busy}
+              onClick={async () => {
+                setBusyId(t.id)
+                setRevErr('')
+                try {
+                  await api('/tasks/' + t.id + '/resolve', 'POST', {})
+                  await refresh()
+                } catch (e) {
+                  setRevErr(e.message)
+                } finally {
+                  setBusyId(null)
+                }
+              }}
+            >
+              Mark reviewed
+            </Button>
+          </div>
+        )
+      })}
+    </>
   ) : (
     <Empty>No open reviews.</Empty>
   )
@@ -941,7 +1080,7 @@ function RecoveryContextPanel({ i, s, closed, mutate, refresh }) {
 
       <section className="card rail-card">
         <h2>Owner reviews</h2>
-        <Reviews i={i} refresh={refresh} />
+        <Reviews i={i} paymentSettings={s?.payment} closed={closed} refresh={refresh} />
       </section>
 
       <section className="card rail-card">
@@ -1484,7 +1623,7 @@ function Thread({ id, s, onDeleted }) {
         <summary>
           Reviews & recent actions {reviewCount > 0 ? <small>({reviewCount})</small> : null}
         </summary>
-        <Reviews i={i} refresh={refresh} />
+        <Reviews i={i} paymentSettings={s?.payment} closed={closed} refresh={refresh} />
         <ActivityList rows={i.agent_actions.slice(0, 4)} />
       </details>
       {confirmClear && (
@@ -1713,8 +1852,10 @@ export function InboxPage() {
 }
 
 function PaymentCollectionCard({ i, paymentSettings, closed, mutate, notify, refresh }) {
+  const nav = useNavigate()
   const [busy, setBusy] = useState(false)
   const [payErr, setPayErr] = useState('')
+  const [confirmReclassify, setConfirmReclassify] = useState(false)
   const totalNum = Number(i.total || 0)
   const settledNum = Math.max(0, totalNum - Number(i.outstanding || 0))
   const pct = totalNum > 0 ? Math.min(100, Math.round((settledNum / totalNum) * 100)) : 0
@@ -1722,6 +1863,16 @@ function PaymentCollectionCard({ i, paymentSettings, closed, mutate, notify, ref
     ['created', 'partially_paid'].includes(l.status),
   )
   const latestRzpPay = (i.payments || []).find((p) => p.payment_source === 'Razorpay')
+  const modeMismatch =
+    Boolean(paymentSettings?.authorized && paymentSettings?.enabled && !closed) &&
+    ((paymentSettings.mode === 'test' && !i.is_test) || (paymentSettings.mode === 'live' && i.is_test))
+  const canSafeReclassifyToTest =
+    paymentSettings?.mode === 'test' &&
+    !i.is_test &&
+    Number(i.verified || 0) === 0 &&
+    !(i.payment_links || []).some(
+      (l) => l.provider_mode === 'live' && (Number(l.amount_paid_paise || 0) > 0 || l.status === 'paid'),
+    )
 
   async function runAction(path, data = {}, msg) {
     setBusy(true)
@@ -1773,8 +1924,12 @@ function PaymentCollectionCard({ i, paymentSettings, closed, mutate, notify, ref
       {paymentSettings?.authorized && (
         <div className="factgrid">
           <div>
-            <small>Environment</small>
+            <small>Gateway mode</small>
             {paymentSettings.mode === 'test' ? 'Razorpay Test Mode' : 'Razorpay Live Mode'}
+          </div>
+          <div>
+            <small>Invoice classification</small>
+            {i.is_test ? 'Test Mode Invoice' : 'Live Business Invoice'}
           </div>
           <div>
             <small>API connection</small>
@@ -1801,6 +1956,93 @@ function PaymentCollectionCard({ i, paymentSettings, closed, mutate, notify, ref
             {paymentSettings.nextPollAt || 'Pending'}
           </div>
         </div>
+      )}
+      {modeMismatch && (
+        <Notice bad>
+          <div>
+            <strong>Environment mismatch:</strong>{' '}
+            {paymentSettings.mode === 'test' && !i.is_test
+              ? `This invoice (${i.number}) is classified as a live business invoice, while Razorpay is configured in Test Mode. Create a Test Mode copy or reclassify it if it was created only for testing.`
+              : `This invoice (${i.number}) is classified as a Test Mode invoice, while Razorpay is configured in Live Mode.`}
+          </div>
+          <div className="buttons" style={{ marginTop: 8 }}>
+            {paymentSettings.mode === 'test' && !i.is_test && (
+              <>
+                <Button
+                  type="button"
+                  kind="primary"
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true)
+                    setPayErr('')
+                    try {
+                      const res = await api('/invoices/' + i.id + '/test-copy', 'POST', {
+                        confirmed: true,
+                      })
+                      notify(`Created isolated Test Mode copy (${res.invoice?.number || 'Test copy'}).`)
+                      if (res.id) nav('/app/invoices/' + res.id)
+                      else await refresh()
+                    } catch (e) {
+                      setPayErr(e.message)
+                    } finally {
+                      setBusy(false)
+                    }
+                  }}
+                >
+                  Create Test Mode Copy
+                </Button>
+                {canSafeReclassifyToTest &&
+                  (!confirmReclassify ? (
+                    <Button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setConfirmReclassify(true)}
+                    >
+                      Mark as Test Mode Invoice
+                    </Button>
+                  ) : (
+                    <>
+                      <Button
+                        type="button"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true)
+                          setPayErr('')
+                          try {
+                            await api('/invoices/' + i.id + '/environment', 'POST', {
+                              is_test: true,
+                              confirmed: true,
+                              reason: 'Confirmed by owner in Online payment collection panel.',
+                            })
+                            setConfirmReclassify(false)
+                            await refresh()
+                            notify(`Invoice ${i.number} reclassified as a Test Mode invoice.`)
+                          } catch (e) {
+                            setPayErr(e.message)
+                          } finally {
+                            setBusy(false)
+                          }
+                        }}
+                      >
+                        Confirm Test Mode Classification
+                      </Button>
+                      <Button
+                        type="button"
+                        kind="quiet"
+                        disabled={busy}
+                        onClick={() => setConfirmReclassify(false)}
+                      >
+                        Cancel
+                      </Button>
+                    </>
+                  ))}
+              </>
+            )}
+            <Link className="btn quiet" to="/app/settings?category=integrations">
+              Razorpay Settings
+            </Link>
+          </div>
+        </Notice>
       )}
       <Notice bad>{payErr || paymentSettings?.lastError}</Notice>
 
@@ -1837,6 +2079,11 @@ function PaymentCollectionCard({ i, paymentSettings, closed, mutate, notify, ref
                 </span>
                 <Badge>{activeLink.status}</Badge>
               </div>
+              {(Boolean(activeLink.is_test) || activeLink.provider_mode === 'test' || i.is_test) && (
+                <div className="poll-banner">
+                  Razorpay Test Mode — No real money will be deducted.
+                </div>
+              )}
               <div className="copyline">
                 <span>
                   <small>

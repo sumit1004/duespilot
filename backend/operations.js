@@ -13,6 +13,12 @@ import { money, cents, decimal } from './domain.js'
 import { callGeminiWithGuards } from './ai.js'
 import { processDue } from './jobs.js'
 import { makePDF } from './files.js'
+import {
+  getAttendancePublicOrigin,
+  isQuickTunnelOrigin,
+  refreshAttendanceRuntime,
+  verifyAttendanceReadyForLink,
+} from './attendanceRuntime.js'
 const hash = (v) => createHash('sha256').update(v).digest('hex')
 const api = Router(),
   key = () => randomUUID()
@@ -237,6 +243,12 @@ export async function locate(req, res) {
       r && (await attendancePolicy(r.business_id, db)).enabled,
       410,
       'Request expired, disabled or already used.',
+    )
+    const activeOrigin = getAttendancePublicOrigin()
+    requireThat(
+      !r.origin || !isQuickTunnelOrigin(r.origin) || (activeOrigin && r.origin === activeOrigin),
+      410,
+      'This attendance link belongs to a previous tunnel URL session. Request a fresh Check in / Check out link via WhatsApp.',
     )
     requireThat(
       Date.now() - v.timestamp < 90000 && v.timestamp <= Date.now() + 5000,
@@ -523,8 +535,7 @@ api.get('/', async (req, res) => {
   const b = req.b,
     c = await config(b),
     s = await settings(b)
-  const rawOrigin = String(env.ATTENDANCE_PUBLIC_ORIGIN || '').trim()
-  const attendancePublicOriginConfigured = Boolean(rawOrigin && /^https:\/\//i.test(rawOrigin))
+  const attendanceRuntime = await refreshAttendanceRuntime()
   const cash = await financial(b)
   const tasks = await taskRows(b)
   const attendance = await query(
@@ -547,8 +558,10 @@ api.get('/', async (req, res) => {
   const todayExceptions = exceptions.filter((e) => e.day === cash.day)
   res.json({
     attendancePolicy: await attendancePolicy(b),
-    attendancePublicOriginConfigured,
-    attendancePublicOriginHint: attendancePublicOriginConfigured ? new URL(rawOrigin).origin : '',
+    attendanceRuntime,
+    attendancePublicOriginConfigured: attendanceRuntime.configured,
+    attendancePublicOriginHint: attendanceRuntime.publicOrigin,
+    attendanceMobileReady: attendanceRuntime.mobileReady,
     impact: impactData,
     reportsHistory: await reportsHistoryList(b),
     unifiedActivity: await unifiedActivityList(b),
@@ -621,6 +634,10 @@ api.post('/owner', async (req, res) => {
         ' from that number to the connected WhatsApp account within ten minutes.'
       : 'Owner access revoked.',
   })
+})
+api.post('/attendance-runtime/check', async (req, res) => {
+  const attendanceRuntime = await refreshAttendanceRuntime({ force: true })
+  res.json({ ok: true, attendanceRuntime })
 })
 api.post('/schedule', async (req, res) => {
   const v = z
@@ -862,6 +879,13 @@ export async function routeOperations({ businessId: b, msg, senderPhone: phone }
       )
       if (!claim.affectedRows) return true
       try {
+        const isAttendanceReq =
+          /^(check[ -]?in|check[ -]?out|attendance(?: (?:laga do|mark karo))?|i have arrived|main office aa gaya)[.!? ]*$/i.test(
+            body,
+          )
+        const verifiedAttRuntime =
+          !ownerCommand && isAttendanceReq ? await verifyAttendanceReadyForLink() : null
+
         await tx(async (db) => {
           const s = await settings(b, db, true),
             c = await config(b, db),
@@ -915,7 +939,6 @@ export async function routeOperations({ businessId: b, msg, senderPhone: phone }
               body,
             )
           if (check) {
-            const origin = String(env.ATTENDANCE_PUBLIC_ORIGIN || '').trim()
             if (!(await attendancePolicy(b, db)).enabled) {
               await reply('Attendance verification is currently disabled by the owner.')
               return
@@ -924,12 +947,16 @@ export async function routeOperations({ businessId: b, msg, senderPhone: phone }
               await reply('Contact the owner to configure the office attendance location first.')
               return
             }
-            if (!origin || !/^https:\/\//i.test(origin)) {
+            if (!verifiedAttRuntime?.configured || !verifiedAttRuntime?.mobileReady) {
+              const reason =
+                verifiedAttRuntime?.lastError ||
+                'No active public HTTPS attendance origin is reachable right now.'
               await reply(
-                'Public HTTPS attendance verification is unavailable right now. Ask the owner to enable the HTTPS attendance gateway or record an attendance exception.',
+                `Public HTTPS attendance verification is unavailable right now (${reason}). Ask the owner to start the attendance tunnel (npm run dev:attendance) or record an attendance exception.`,
               )
               return
             }
+            const origin = verifiedAttRuntime.publicOrigin
         const token = randomBytes(32).toString('hex'),
           action = /out/i.test(check[1]) ? 'out' : 'in'
         const todayLocal = localMinute(s.timezone).slice(0, 10)
@@ -952,8 +979,8 @@ export async function routeOperations({ businessId: b, msg, senderPhone: phone }
           db,
         )
         await query(
-          'INSERT INTO ops_attendance(business_id,worker_id,token_hash,action,expires) VALUES(?,?,?,?,UTC_TIMESTAMP()+INTERVAL 10 MINUTE)',
-          [b, w.id, hash(token), action],
+          'INSERT INTO ops_attendance(business_id,worker_id,token_hash,action,origin,expires) VALUES(?,?,?,?,?,UTC_TIMESTAMP()+INTERVAL 10 MINUTE)',
+          [b, w.id, hash(token), action, origin],
           db,
         )
         await reply(
@@ -1603,9 +1630,15 @@ export async function attendanceContext(req, res) {
     .regex(/^[a-f0-9]{64}$/)
     .parse(req.body.token)
   const row = await one(
-    'SELECT b.name company,w.name,a.action FROM ops_attendance a JOIN businesses b ON b.id=a.business_id JOIN workforce_workers w ON w.id=a.worker_id LEFT JOIN ops_attendance_settings p ON p.business_id=a.business_id WHERE a.token_hash=? AND a.expires>UTC_TIMESTAMP() AND a.confirmed IS NULL AND a.challenge IS NULL AND w.active=1 AND w.consent=1 AND COALESCE(p.enabled,1)=1',
+    'SELECT b.name company,w.name,a.action,a.origin FROM ops_attendance a JOIN businesses b ON b.id=a.business_id JOIN workforce_workers w ON w.id=a.worker_id LEFT JOIN ops_attendance_settings p ON p.business_id=a.business_id WHERE a.token_hash=? AND a.expires>UTC_TIMESTAMP() AND a.confirmed IS NULL AND a.challenge IS NULL AND w.active=1 AND w.consent=1 AND COALESCE(p.enabled,1)=1',
     [hash(token)],
   )
   requireThat(row, 410, 'Attendance request unavailable or expired.')
-  res.set('Cache-Control', 'no-store').json(row)
+  const activeOrigin = getAttendancePublicOrigin()
+  requireThat(
+    !row.origin || !isQuickTunnelOrigin(row.origin) || (activeOrigin && row.origin === activeOrigin),
+    410,
+    'This attendance link belongs to a previous tunnel URL session. Request a fresh Check in / Check out link via WhatsApp.',
+  )
+  res.set('Cache-Control', 'no-store').json({ company: row.company, name: row.name, action: row.action })
 }

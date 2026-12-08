@@ -3,7 +3,7 @@ import multer from 'multer'
 import { extname } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { env, tx, query, one, requireThat, activity, fail } from './db.js'
+import { env, tx, query, one, requireThat, activity, fail, exclusive } from './db.js'
 import { today, invoiceSchema, money, date, cents, reminderBlock } from './domain.js'
 import {
   invoices,
@@ -32,8 +32,9 @@ import {
   validateSingleRecord,
 } from './ingest.js'
 import { runAgent, processAiRetryQueue } from './agent.js'
-import { approve, sendConnectionTest, syncInbox, testMailbox, sendManualEmail } from './mail.js'
+import { approve, sendConnectionTest, syncInbox, testMailbox, sendManualEmail, dispatchAutomaticApproval } from './mail.js'
 import { mode } from './transport.js'
+import { selectResponseChannel } from './whatsappRecovery.js'
 import { getSessionStatus } from './workforce/whatsappWeb.js'
 import {
   getAiSettingsView,
@@ -49,6 +50,7 @@ import {
   getPaymentSettingsView,
   listInvoicePaymentLinks,
   reconcilePendingPayments,
+  resolveDefaultInvoiceIsTest,
   retireStaleCreatedLinks,
   syncInvoicePayments,
   testConnection,
@@ -270,6 +272,7 @@ api.patch('/settings/payments', async (req, res) => {
       linkExpiryDays: z.number().int().min(1).max(90).optional(),
       autoAttachPaymentLink: z.boolean().optional(),
       autoAcknowledgePayment: z.boolean().optional(),
+      defaultInvoiceEnvironment: z.enum(['live', 'test']).optional(),
     })
     .parse(req.body || {})
   res.json(await updatePaymentSettings(req.b, v))
@@ -568,7 +571,10 @@ api.post('/invoices/upload/preview', batchFiles, async (req, res) => {
     ],
   )
 
-  res.json(view)
+  res.json({
+    ...view,
+    default_invoice_environment: (await resolveDefaultInvoiceIsTest(req.b)) ? 'test' : 'live',
+  })
 })
 
 api.get('/invoices/upload/batches/:batchId', async (req, res) => {
@@ -644,7 +650,10 @@ api.post('/invoices/upload/batches/:batchId/files/:fileId/retry', async (req, re
     batch.id,
     req.b,
   ])
-  res.json(view)
+  res.json({
+    ...view,
+    default_invoice_environment: (await resolveDefaultInvoiceIsTest(req.b)) ? 'test' : 'live',
+  })
 })
 
 api.delete('/invoices/upload/batches/:batchId/files/:fileId', async (req, res) => {
@@ -692,13 +701,17 @@ api.delete('/invoices/upload/batches/:batchId/files/:fileId', async (req, res) =
     batch.id,
     req.b,
   ])
-  res.json(view)
+  res.json({
+    ...view,
+    default_invoice_environment: (await resolveDefaultInvoiceIsTest(req.b)) ? 'test' : 'live',
+  })
 })
 
 api.post('/invoices/upload/confirm', async (req, res) => {
   const confirmSchema = z.object({
     batch_id: z.uuid(),
     request_key: z.string().trim().min(1).max(80).optional(),
+    is_test: z.boolean().optional(),
     confirmed: z.literal(true),
     rows: z
       .array(
@@ -716,6 +729,7 @@ api.post('/invoices/upload/confirm', async (req, res) => {
           opening_paid: z.union([z.string(), z.number()]),
           currency: z.string().optional(),
           notes: z.string().optional(),
+          is_test: z.union([z.boolean(), z.number(), z.string()]).optional(),
           confirmed: z.literal(true),
         }),
       )
@@ -775,8 +789,10 @@ api.post('/invoices/upload/confirm', async (req, res) => {
         continue
       }
 
+      const explicitRowTest = row.is_test !== undefined
       const checked = validateSingleRecord({
         ...row,
+        is_test: Boolean(v.is_test) ? true : row.is_test,
         opening_paid_confirmed: true,
       })
       const errs = Object.values(checked.errors)
@@ -808,7 +824,14 @@ api.post('/invoices/upload/confirm', async (req, res) => {
         continue
       }
       seenSubmitted.add(key)
-      toImport.push({ row: checked, sourceRec })
+      toImport.push({
+        row: {
+          ...checked,
+          effectiveIsTest:
+            Boolean(v.is_test) || explicitRowTest || sourceRec.is_test ? checked.is_test : undefined,
+        },
+        sourceRec,
+      })
     }
 
     if (invalid.length) {
@@ -850,6 +873,7 @@ api.post('/invoices/upload/confirm', async (req, res) => {
         total: row.total,
         opening_paid: row.opening_paid,
         notes: row.notes,
+        ...(row.effectiveIsTest !== undefined ? { is_test: Boolean(row.effectiveIsTest) } : {}),
         currency: 'INR',
         confirmed: true,
         ...(docIdToAttach ? { document_id: docIdToAttach } : {}),
@@ -929,6 +953,7 @@ api.post('/invoices/import', file, async (req, res) => {
         opening_paid: r.opening_paid,
         currency: r.currency,
         notes: r.notes,
+        is_test: Boolean(r.is_test),
       },
       index: r.source_row || 2,
       error: r.issues.join(' '),
@@ -938,11 +963,24 @@ api.post('/invoices/import', file, async (req, res) => {
     return res.json({ preview })
   }
   const v = z
-    .object({ confirmed: z.literal(true), rows: z.array(invoiceSchema).min(1).max(500) })
+    .object({
+      confirmed: z.literal(true),
+      is_test: z.boolean().optional(),
+      rows: z.array(invoiceSchema).min(1).max(500),
+    })
     .parse(req.body)
   const ids = await tx(async (db) => {
     const result = []
-    for (const row of v.rows) result.push(await createInvoice(db, req.b, row))
+    for (const row of v.rows) {
+      result.push(
+        await createInvoice(db, req.b, {
+          ...row,
+          ...(row.is_test !== undefined || v.is_test !== undefined
+            ? { is_test: Boolean(v.is_test) ? true : Boolean(row.is_test) }
+            : {}),
+        }),
+      )
+    }
     return result
   })
   res.status(201).json({ ids })
@@ -1079,6 +1117,125 @@ api.patch('/invoices/:id', async (req, res) => {
       )
   })
   res.json({ ok: true })
+})
+api.post('/invoices/:id/environment', async (req, res) => {
+  const v = z
+    .object({
+      is_test: z.boolean(),
+      confirmed: z.literal(true),
+      reason: z.string().trim().max(240).optional().default(''),
+    })
+    .parse(req.body || {})
+  const id = req.params.id
+  const updated = await tx(async (db) => {
+    const i = await editable(db, req.b, id)
+    requireThat(!i.archived, 409, 'Archived invoices cannot change environment classification.')
+    const targetTest = Boolean(v.is_test)
+    if (Boolean(i.is_test) === targetTest) return i
+    if (targetTest) {
+      const livePay = await one(
+        "SELECT id FROM payments WHERE business_id=? AND invoice_id=? AND is_test=0 AND COALESCE(provider_mode,'live')<>'test' LIMIT 1",
+        [req.b, id],
+        db,
+      )
+      requireThat(
+        !livePay,
+        409,
+        'Cannot reclassify an invoice with verified live payment history as Test Mode. Create a separate Test Mode copy instead.',
+      )
+      const liveLink = await one(
+        "SELECT id FROM payment_links WHERE business_id=? AND invoice_id=? AND provider_mode='live' AND (amount_paid_paise>0 OR status IN ('created','partially_paid','paid')) LIMIT 1",
+        [req.b, id],
+        db,
+      )
+      requireThat(
+        !liveLink,
+        409,
+        'Cannot reclassify an invoice with active or paid Live Mode links as Test Mode. Create a separate Test Mode copy instead.',
+      )
+    } else {
+      const testPay = await one(
+        "SELECT id FROM payments WHERE business_id=? AND invoice_id=? AND (is_test=1 OR provider_mode='test') LIMIT 1",
+        [req.b, id],
+        db,
+      )
+      requireThat(
+        !testPay,
+        409,
+        'Cannot reclassify an invoice with verified Test Mode payment history into a live business invoice.',
+      )
+      const testLink = await one(
+        "SELECT id FROM payment_links WHERE business_id=? AND invoice_id=? AND provider_mode='test' AND (amount_paid_paise>0 OR status IN ('created','partially_paid','paid')) LIMIT 1",
+        [req.b, id],
+        db,
+      )
+      requireThat(
+        !testLink,
+        409,
+        'Cannot reclassify an invoice with active or paid Test Mode links into a live business invoice.',
+      )
+    }
+    await query('UPDATE invoices SET is_test=? WHERE business_id=? AND id=?', [
+      targetTest ? 1 : 0,
+      req.b,
+      id,
+    ], db)
+    await cancelDrafts(db, req.b, id)
+    await activity(
+      db,
+      req.b,
+      id,
+      'environment_reclassified',
+      `Owner reclassified invoice ${i.number} to ${targetTest ? 'Test Mode' : 'Live Business'} environment.${v.reason ? ' ' + v.reason : ''}`,
+    )
+    return details(req.b, id, db)
+  })
+  res.json({ ok: true, invoice: updated })
+})
+api.post('/invoices/:id/test-copy', async (req, res) => {
+  z.object({ confirmed: z.literal(true) }).parse(req.body || {})
+  const srcId = req.params.id
+  const copyId = await tx(async (db) => {
+    const src = await invoice(req.b, srcId, db, true)
+    requireThat(Number(src.total) > 0, 400, 'Invoice total must be greater than zero.')
+    const baseNum = String(src.number || 'INV').replace(/-TEST(-\d+)?$/i, '').slice(0, 50)
+    const existingNums = new Set(
+      (
+        await query('SELECT LOWER(number) AS num FROM invoices WHERE business_id=?', [req.b], db)
+      ).map((r) => r.num),
+    )
+    let candidate = `${baseNum}-TEST`
+    let suffix = 2
+    while (existingNums.has(candidate.toLowerCase()) && suffix < 100) {
+      candidate = `${baseNum}-TEST-${suffix++}`.slice(0, 64)
+    }
+    const createdId = await createInvoice(db, req.b, {
+      number: candidate,
+      buyer: src.buyer,
+      email: src.email,
+      phone: src.buyer_phone || '',
+      whatsapp_consent: Boolean(src.whatsapp_consent),
+      preferred_channel:
+        src.buyer_phone && src.whatsapp_consent ? src.preferred_channel || 'gmail' : 'gmail',
+      issued: src.issued,
+      due: src.due,
+      total: src.total,
+      opening_paid: '0.00',
+      notes: `${src.notes ? src.notes + '\n' : ''}Test Mode copy of ${src.number}.`.slice(0, 3000),
+      is_test: true,
+      currency: 'INR',
+      confirmed: true,
+    })
+    await activity(
+      db,
+      req.b,
+      createdId,
+      'test_copy_created',
+      `Created isolated Test Mode copy (${candidate}) from invoice ${src.number}.`,
+    )
+    return createdId
+  })
+  res.status(201).json({ id: copyId, invoice: await details(req.b, copyId) })
 })
 api.patch('/invoices/:id/preferences', async (req, res) => {
   const { phoneSchema, channelSchema } = await import('./domain.js')
@@ -1281,6 +1438,205 @@ api.post('/invoices/:id/payment-link/cancel', async (req, res) => {
     .parse(req.body || {})
   res.json(await cancelPaymentLink(req.b, req.params.id, v.linkId))
 })
+api.post('/invoices/:id/payment-link/retry-generation', async (req, res) => {
+  const id = Number(req.params.id)
+  const opts = z
+    .object({
+      prepareReply: z.boolean().optional().default(true),
+    })
+    .parse(req.body || {})
+
+  return exclusive(`duespilot:plink-retry:${req.b}:${id}`, async () => {
+    const created = await getOrCreatePaymentLink(req.b, id)
+    const s = await settings(req.b)
+    let autoDispatchId = null
+
+    const outcome = await tx(async (db) => {
+      const inv = await details(req.b, id, db)
+      const openTasks = await query(
+        `SELECT id, kind, detail FROM followup_tasks
+         WHERE business_id=? AND invoice_id=? AND state='Pending'
+           AND (
+             kind='Payment Review'
+             OR (
+               kind='Clarification' AND (
+                 LOWER(detail) LIKE '%payment link%'
+                 OR LOWER(detail) LIKE '%test mode%'
+                 OR LOWER(detail) LIKE '%live production%'
+                 OR LOWER(detail) LIKE '%environment%'
+                 OR LOWER(detail) LIKE '%classification%'
+               )
+             )
+           )`,
+        [req.b, id],
+        db,
+      )
+      const taskIds = openTasks.map((t) => t.id)
+      if (taskIds.length) {
+        await query(
+          `UPDATE followup_tasks SET state='Completed' WHERE business_id=? AND id IN (${taskIds.map(() => '?').join(',')})`,
+          [req.b, ...taskIds],
+          db,
+        )
+      }
+
+      if (created.alreadyPaid || !created.link?.short_url) {
+        await activity(
+          db,
+          req.b,
+          id,
+          'payment_link_retry_succeeded',
+          'Invoice is already settled with zero balance due; cleared open payment review tasks.',
+        )
+        return {
+          ok: true,
+          alreadyPaid: true,
+          link: null,
+          reused: false,
+          resolvedTasks: taskIds.length,
+          duplicatePrevented: false,
+          draftId: null,
+        }
+      }
+
+      const link = created.link
+      const shortPattern = `%${link.short_url}%`
+      const existingShare = await one(
+        `SELECT id, state FROM approvals
+         WHERE business_id=? AND invoice_id=? AND kind='PaymentLink'
+           AND (payment_link_id=? OR body LIKE ?)
+           AND state IN ('Pending','Sending','Sent','Accepted','Simulated','Uncertain')
+         ORDER BY id DESC LIMIT 1`,
+        [req.b, id, link.id, shortPattern],
+        db,
+      )
+      const existingSentEmail = await one(
+        `SELECT id FROM emails
+         WHERE business_id=? AND invoice_id=? AND direction='Outgoing' AND body LIKE ?
+         ORDER BY id DESC LIMIT 1`,
+        [req.b, id, shortPattern],
+        db,
+      )
+
+      if (existingShare || existingSentEmail) {
+        await activity(
+          db,
+          req.b,
+          id,
+          'payment_link_retry_succeeded',
+          `Verified active Razorpay link ${link.provider_payment_link_id} without preparing a duplicate send.`,
+        )
+        return {
+          ok: true,
+          alreadyPaid: false,
+          link,
+          reused: Boolean(created.reused),
+          resolvedTasks: taskIds.length,
+          duplicatePrevented: true,
+          draftId: null,
+        }
+      }
+
+      const latestIncoming = (inv.emails || []).find((e) => e.direction === 'Incoming') || null
+      const buyerAskedForLink =
+        Boolean(latestIncoming) &&
+        /(payment\s*link|pay\s*link|rzp|razorpay|send\s+(me\s+)?(the\s+)?link|share\s+(the\s+)?link|want\s+to\s+pay|ready\s+to\s+pay|pay\s*(right\s*now|now|today|online))/i.test(
+          latestIncoming.normalized_body || latestIncoming.body || '',
+        )
+      const hadBuyerClarification = openTasks.some((t) => /buyer requested/i.test(t.detail || ''))
+
+      let draftId = null
+      if (
+        opts.prepareReply &&
+        (buyerAskedForLink || hadBuyerClarification) &&
+        !inv.pending &&
+        s.active &&
+        !inv.archived &&
+        !inv.paused
+      ) {
+        const channel = selectResponseChannel(inv, latestIncoming)
+        const transport = channel === 'whatsapp' ? 'WhatsApp' : 'Gmail'
+        if (transport === 'WhatsApp' || mode(s) === 'Gmail') {
+          const isTestTx = Boolean(link.is_test || inv.is_test || link.provider_mode === 'test')
+          const subject = `Payment Link — Invoice ${inv.number} (INR ${inv.outstanding} due)`
+          const original = await one(
+            "SELECT id FROM documents WHERE business_id=? AND invoice_id=? AND kind='Original' ORDER BY id LIMIT 1",
+            [req.b, inv.id],
+            db,
+          )
+          const body = [
+            `Dear ${inv.buyer},`,
+            '',
+            `Please find below the secure Razorpay payment link for Invoice ${inv.number} (due ${inv.due}).`,
+            `Total balance due: INR ${inv.outstanding}`,
+            ...(link.is_tranche
+              ? [
+                  `Installment payment link amount: INR ${link.amount} (gateway per-transaction limit; remaining balance can be settled with a follow-up link)`,
+                ]
+              : []),
+            '',
+            'You can complete the payment using the secure Razorpay link below:',
+            link.short_url,
+            ...(isTestTx ? ['', 'Razorpay Test Mode — No real money will be deducted.'] : []),
+            '',
+            'Regards,',
+            s.name,
+          ].join('\n')
+          const effMode = getEffectiveRecoveryMode(s, inv)
+          const policyDecision = effMode === 'automatic' ? 'auto_send' : 'manual_review'
+          const r = await query(
+            "INSERT INTO approvals(business_id,invoice_id,kind,address,subject,body,reason,document_id,payment_link_id,balance,transport,policy_decision,policy_reason) VALUES(?,?,'PaymentLink',?,?,?,?,?,?,?,?,?,?)",
+            [
+              req.b,
+              inv.id,
+              transport === 'WhatsApp' ? inv.buyer_phone || inv.email : inv.email,
+              subject,
+              body,
+              'Prepared payment link reply after resolving invoice environment.',
+              original?.id || null,
+              link.id,
+              inv.outstanding,
+              transport,
+              policyDecision,
+              policyDecision === 'auto_send'
+                ? 'Retried payment link request under Automatic mode.'
+                : 'Owner review required in Manual mode.',
+            ],
+            db,
+          )
+          draftId = r.insertId
+          if (policyDecision === 'auto_send') autoDispatchId = draftId
+        }
+      }
+
+      await activity(
+        db,
+        req.b,
+        id,
+        'payment_link_retry_succeeded',
+        `Razorpay payment link ${link.provider_payment_link_id} verified and resolved ${taskIds.length} review task(s).`,
+      )
+
+      return {
+        ok: true,
+        alreadyPaid: false,
+        link,
+        reused: Boolean(created.reused),
+        resolvedTasks: taskIds.length,
+        duplicatePrevented: false,
+        draftId,
+      }
+    })
+
+    let dispatched = null
+    if (autoDispatchId) {
+      dispatched = await dispatchAutomaticApproval(req.b, autoDispatchId).catch((err) => ({
+        error: err.message,
+      }))
+    }
+    res.json({ ...outcome, dispatched })
+  })
+})
 api.post('/invoices/:id/payment-link/share', async (req, res) => {
   const created = await getOrCreatePaymentLink(req.b, req.params.id)
   requireThat(!created.alreadyPaid, 409, 'Invoice is already settled with zero balance due.')
@@ -1307,7 +1663,7 @@ api.post('/invoices/:id/payment-link/share', async (req, res) => {
     '',
     `You can complete the payment using the secure Razorpay link below:`,
     link.short_url,
-    ...(isTestTx ? ['', 'This is a Razorpay Test Mode transaction. No real money will be deducted.'] : []),
+    ...(isTestTx ? ['', 'Razorpay Test Mode — No real money will be deducted.'] : []),
     '',
     `Regards,`,
     s.name,

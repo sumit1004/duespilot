@@ -1,4 +1,4 @@
-import React, { useState, useRef, useMemo } from 'react'
+import React, { useState, useRef, useMemo, useEffect } from 'react'
 import {
   FileUp,
   FileSpreadsheet,
@@ -198,7 +198,7 @@ function uploadBatchWithProgress(formData, csrfToken, onUploadProgress, onProces
   })
 }
 
-function ManualInvoiceForm({ existing, onBack, onClose, onSaved }) {
+function ManualInvoiceForm({ existing, paymentSettings, onBack, onClose, onSaved }) {
   const [v, set] = useState(
       existing
         ? {
@@ -206,6 +206,7 @@ function ManualInvoiceForm({ existing, onBack, onClose, onSaved }) {
             phone: existing.buyer_phone || existing.phone || '',
             whatsapp_consent: Boolean(existing.whatsapp_consent),
             preferred_channel: existing.preferred_channel || 'gmail',
+            is_test: Boolean(existing.is_test),
             currency: 'INR',
           }
         : initial,
@@ -213,7 +214,23 @@ function ManualInvoiceForm({ existing, onBack, onClose, onSaved }) {
     [confirmed, confirm] = useState(false),
     [busy, wait] = useState(false),
     [error, err] = useState('')
-  const put = (key, value) => set((old) => ({ ...old, [key]: value }))
+  const [envTouched, setEnvTouched] = useState(false)
+  const put = (key, value) => {
+    if (key === 'is_test') setEnvTouched(true)
+    set((old) => ({ ...old, [key]: value }))
+  }
+
+  useEffect(() => {
+    if (
+      !existing &&
+      !envTouched &&
+      paymentSettings?.authorized &&
+      paymentSettings.mode === 'test' &&
+      paymentSettings.defaultInvoiceEnvironment === 'test'
+    ) {
+      set((old) => (old.is_test ? old : { ...old, is_test: true }))
+    }
+  }, [existing, envTouched, paymentSettings])
 
   async function submit(e) {
     e.preventDefault()
@@ -316,13 +333,20 @@ function ManualInvoiceForm({ existing, onBack, onClose, onSaved }) {
           />
           Buyer consented to WhatsApp recovery messages.
         </label>
+        {paymentSettings?.authorized && paymentSettings.mode === 'test' && (
+          <Notice>
+            {v.is_test
+              ? 'Creating as a Test Mode invoice (for Razorpay Test checkout only; excluded from live business revenue).'
+              : 'Razorpay is configured in Test Mode. Genuine receivables remain Live Business invoices unless you check Test Mode invoice below.'}
+          </Notice>
+        )}
         <label className="check">
           <input
             type="checkbox"
             checked={Boolean(v.is_test)}
             onChange={(e) => put('is_test', e.target.checked)}
           />
-          Test Mode invoice (for Razorpay Test checkout only; excluded from live revenue)
+          Test Mode invoice (for Razorpay Test Mode checkout only; excluded from live revenue)
         </label>
         <label className="check">
           <input
@@ -350,18 +374,42 @@ function ManualInvoiceForm({ existing, onBack, onClose, onSaved }) {
 export function InvoiceForm({ existing, onClose, onSaved }) {
   const { notify } = useApp()
   const [manual, setManual] = useState(Boolean(existing))
+  const [paymentSettings, setPaymentSettings] = useState(null)
   const [batchId, setBatchId] = useState('')
   const [files, setFiles] = useState([])
   const [records, setRecords] = useState([])
   const [existingNumbers, setExistingNumbers] = useState([])
   const [filter, setFilter] = useState('All')
   const [expandedId, setExpandedId] = useState('')
+  const [batchIsTest, setBatchIsTest] = useState(false)
+  const [batchEnvTouched, setBatchEnvTouched] = useState(false)
   const [confirmed, setConfirmed] = useState(false)
   const [dragActive, setDragActive] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [importSummary, setImportSummary] = useState(null)
   const [confirmKey, setConfirmKey] = useState(() => crypto.randomUUID())
+
+  useEffect(() => {
+    let active = true
+    api('/settings')
+      .then((s) => {
+        if (active && s?.payment) {
+          setPaymentSettings(s.payment)
+          if (
+            !batchEnvTouched &&
+            s.payment.mode === 'test' &&
+            s.payment.defaultInvoiceEnvironment === 'test'
+          ) {
+            setBatchIsTest(true)
+          }
+        }
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [batchEnvTouched])
 
   const dragDepth = useRef(0)
   const inputRef = useRef(null)
@@ -402,6 +450,7 @@ export function InvoiceForm({ existing, onClose, onSaved }) {
     return (
       <ManualInvoiceForm
         existing={existing}
+        paymentSettings={paymentSettings}
         onBack={existing ? null : () => setManual(false)}
         onClose={onClose}
         onSaved={onSaved}
@@ -607,6 +656,7 @@ export function InvoiceForm({ existing, onClose, onSaved }) {
       const payload = {
         batch_id: batchId,
         request_key: confirmKey,
+        is_test: Boolean(batchIsTest),
         confirmed: true,
         rows: selectedValid.map((r) => ({
           record_id: r.record_id,
@@ -622,6 +672,7 @@ export function InvoiceForm({ existing, onClose, onSaved }) {
           opening_paid: r.opening_paid,
           currency: r.currency || 'INR',
           notes: r.notes || '',
+          is_test: r.is_test !== undefined ? Boolean(r.is_test) || Boolean(batchIsTest) : Boolean(batchIsTest),
           confirmed: true,
         })),
       }
@@ -1119,6 +1170,16 @@ export function InvoiceForm({ existing, onClose, onSaved }) {
                                       }
                                     />
                                   </Field>
+                                  <Field label="Test Mode invoice">
+                                    <input
+                                      type="checkbox"
+                                      checked={Boolean(r.is_test || batchIsTest)}
+                                      disabled={r.imported}
+                                      onChange={(e) =>
+                                        updateRecordField(r.record_id, 'is_test', e.target.checked)
+                                      }
+                                    />
+                                  </Field>
                                   {r.document_id && (
                                     <small className="pdf-attached">
                                       Original PDF attached ({r.source_file})
@@ -1137,6 +1198,23 @@ export function InvoiceForm({ existing, onClose, onSaved }) {
             </table>
           </div>
 
+          {paymentSettings?.authorized && paymentSettings.mode === 'test' && !batchIsTest && (
+            <Notice>
+              Razorpay is currently configured in Test Mode. Imported invoices stay Live Business
+              invoices unless you check <strong>Mark selected invoices as Test Mode</strong> below.
+            </Notice>
+          )}
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={batchIsTest}
+              onChange={(e) => {
+                setBatchEnvTouched(true)
+                setBatchIsTest(e.target.checked)
+              }}
+            />
+            Mark selected invoice(s) as Test Mode (for Razorpay Test Mode checkout only; excluded from live revenue)
+          </label>
           <label className="check">
             <input
               type="checkbox"

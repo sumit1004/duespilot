@@ -238,4 +238,14 @@ test('Test S & edge cases: missing opening_paid, ambiguous dates, outstanding-on
   assert.equal(evalWa[1].whatsapp_consent, false)
   assert.equal(evalWa[1].preferred_channel, 'gmail')
   assert.equal(evalWa[1].status, 'Ready')
+
+  // Invoice environment defaults strictly to false (Live) unless explicitly marked Test Mode
+  const csvWithEnv =
+    'invoice_number,buyer_name,buyer_email,invoice_date,due_date,invoice_total,opening_paid,environment\n' +
+    'ENV-1,Gamma Corp,gamma@example.invalid,2026-01-01,2026-01-10,5000,0,Test\n' +
+    'ENV-2,Delta Corp,delta@example.invalid,2026-01-01,2026-01-10,6000,0,\n'
+  const outEnv = await extractCsvRecords(Buffer.from(csvWithEnv), 'env.csv', 'f4', { allowAI: false })
+  const evalEnv = evaluateBatchRecords(outEnv.records, [])
+  assert.equal(evalEnv[0].is_test, true)
+  assert.equal(evalEnv[1].is_test, false)
 })

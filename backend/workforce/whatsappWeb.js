@@ -1,5 +1,7 @@
 import { existsSync } from 'node:fs'
 import { rm, mkdir } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 import pkg from 'whatsapp-web.js'
@@ -8,6 +10,7 @@ import { env, query, one, requireThat } from '../db.js'
 
 const { Client, LocalAuth, MessageMedia } = pkg
 const require = createRequire(import.meta.url)
+const execFileAsync = promisify(execFile)
 
 const SESSION_ROOT = path.resolve(process.cwd(), '.local', 'whatsapp-sessions')
 const sessions = new Map()
@@ -57,6 +60,31 @@ export function resolveChromeExecutable() {
   return undefined
 }
 
+export function getAuthTimeoutMs() {
+  const raw = Number(env.WA_AUTH_TIMEOUT_MS || 120000)
+  return Number.isFinite(raw) && raw >= 15000 ? raw : 120000
+}
+
+const MAX_RECONNECT_ATTEMPTS = 3
+let retryDelaysMs = [2000, 5000, 10000]
+export function setRetryDelaysForTest(delays) {
+  retryDelaysMs = Array.isArray(delays) && delays.length ? delays : [2000, 5000, 10000]
+}
+
+const STATUS_LABELS = {
+  disconnected: 'Disconnected',
+  initializing: 'Starting browser',
+  loading: 'Loading WhatsApp Web',
+  restoring: 'Restoring session',
+  waiting_qr: 'Waiting for QR',
+  qr_ready: 'Scan QR',
+  authenticating: 'Authenticating',
+  connected: 'Connected',
+  reconnecting: 'Reconnecting',
+  auth_failure: 'Connection failed',
+  error: 'Connection failed',
+}
+
 function getOrCreateEntry(businessId) {
   const id = Number(businessId)
   let entry = sessions.get(id)
@@ -74,6 +102,11 @@ function getOrCreateEntry(businessId) {
       client: null,
       initPromise: null,
       destroying: false,
+      retryAttempt: 0,
+      retryTimer: null,
+      nextRetryAt: null,
+      sessionNeedsReset: false,
+      loadingPercent: null,
       lastIncomingAt: null,
       lastIncomingKind: '',
       lastProcessedAt: null,
@@ -142,25 +175,35 @@ function buildStatusView(entry, dbRow = null) {
   if (status === 'qr_ready' && entry.qrExpiresAt && Date.now() > entry.qrExpiresAt) {
     entry.qrDataUrl = ''
     entry.qrExpiresAt = null
-    status = 'initializing'
-    entry.status = 'initializing'
+    status = 'waiting_qr'
+    entry.status = 'waiting_qr'
     entry.sessionState = 'Waiting for fresh QR code'
   }
   const connected = status === 'connected'
   const dbEnabled = Boolean(dbRow?.wa_web_enabled)
+  const effectiveStatus =
+    status === 'disconnected' && entry.retryTimer
+      ? 'reconnecting'
+      : status
   return {
     connected,
     ready: connected,
-    status,
-    sessionState: entry.sessionState || (dbEnabled && status === 'disconnected' ? 'Reconnecting' : 'Disconnected'),
-    qrDataUrl: status === 'qr_ready' ? entry.qrDataUrl : '',
+    status: effectiveStatus,
+    statusLabel: STATUS_LABELS[effectiveStatus] || 'Disconnected',
+    sessionState: entry.sessionState || (dbEnabled && effectiveStatus === 'disconnected' ? 'Reconnecting' : 'Disconnected'),
+    qrDataUrl: effectiveStatus === 'qr_ready' ? entry.qrDataUrl : '',
     qrExpiresInSeconds:
-      status === 'qr_ready' && entry.qrExpiresAt
+      effectiveStatus === 'qr_ready' && entry.qrExpiresAt
         ? Math.max(0, Math.ceil((entry.qrExpiresAt - Date.now()) / 1000))
         : 0,
     accountName: entry.accountName || (connected ? dbRow?.wa_web_name || '' : ''),
     phoneNumber: entry.phoneNumber || (connected ? dbRow?.wa_web_number || '' : ''),
     lastError: entry.lastError || (!connected && dbRow?.wa_web_error ? dbRow.wa_web_error : ''),
+    sessionNeedsReset: Boolean(entry.sessionNeedsReset),
+    retryAttempt: entry.retryAttempt || 0,
+    nextRetryAt: entry.nextRetryAt || null,
+    loadingPercent: entry.loadingPercent,
+    authTimeoutMs: getAuthTimeoutMs(),
     updatedAt: entry.updatedAt || dbRow?.wa_web_updated_at || null,
     diagnostics: {
       listenerAttached: Boolean(entry.client && entry.client._dpListenersAttached),
@@ -254,7 +297,389 @@ async function clearLocalAuthDir(businessId) {
   await rm(dir, { recursive: true, force: true }).catch(() => {})
 }
 
-export async function initSession(businessId) {
+async function clearStaleBrowserLocks(sessionDir) {
+  for (const name of ['lockfile', 'DevToolsActivePort', 'SingletonLock', 'SingletonCookie', 'SingletonSocket']) {
+    await rm(path.join(sessionDir, name), { force: true }).catch(() => {})
+  }
+}
+
+export async function cleanupOrphanedSessionBrowser(businessId, { onlyDeadParents = true } = {}) {
+  const sessionDir = path.join(SESSION_ROOT, `session-ws-${Number(businessId)}`)
+  if (!existsSync(sessionDir)) return { terminated: 0 }
+  let terminated = 0
+  let remaining = 0
+  if (process.platform === 'win32') {
+    const escapedDir = sessionDir.replace(/'/g, "''")
+    const psScript = [
+      `$target = '${escapedDir}';`,
+      `$deadOnly = ${onlyDeadParents ? '$true' : '$false'};`,
+      `$procs = @(Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe' OR Name = 'msedge.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($target) -and ($_.CommandLine -notlike '*--type=*') });`,
+      `$killed = 0; $alive = 0;`,
+      `foreach ($p in $procs) {`,
+      `  if ($p.ParentProcessId -eq ${process.pid}) { $alive++; continue }`,
+      `  $parentAlive = $false;`,
+      `  if ($deadOnly -and $p.ParentProcessId) { $parentAlive = [bool](Get-Process -Id $p.ParentProcessId -ErrorAction SilentlyContinue) }`,
+      `  if (-not $deadOnly -or -not $parentAlive) {`,
+      `    & taskkill /PID $p.ProcessId /T /F | Out-Null;`,
+      `    $killed++`,
+      `  } else { $alive++ }`,
+      `}`,
+      `Write-Output "$killed,$alive"`,
+    ].join(' ')
+    const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-Command', psScript], {
+      windowsHide: true,
+      timeout: 8000,
+    }).catch(() => ({ stdout: '0,0' }))
+    const [k = '0', a = '0'] = String(stdout || '').trim().split(',')
+    terminated = Number(k) || 0
+    remaining = Number(a) || 0
+    if (remaining === 0) {
+      await clearStaleBrowserLocks(sessionDir)
+    }
+  } else {
+    const { stdout } = await execFileAsync('pgrep', ['-f', sessionDir], { timeout: 4000 }).catch(() => ({
+      stdout: '',
+    }))
+    const pids = String(stdout || '')
+      .split(/\s+/)
+      .map((s) => Number(s))
+      .filter((pid) => Number.isInteger(pid) && pid > 0 && pid !== process.pid)
+    for (const pid of pids) {
+      try {
+        process.kill(pid, 'SIGTERM')
+        terminated++
+      } catch {
+        remaining++
+      }
+    }
+    if (remaining === 0) {
+      await clearStaleBrowserLocks(sessionDir)
+    }
+  }
+  return { terminated, remaining }
+}
+
+function attachClientListeners(entry, client, b) {
+  if (client._dpListenersAttached) return
+  client._dpListenersAttached = true
+
+  client.on('loading_screen', (percent, message) => {
+    if (entry.destroying || entry.client !== client) return
+    const pct = Number.isFinite(Number(percent)) ? Math.round(Number(percent)) : null
+    entry.loadingPercent = pct
+    if (!['qr_ready', 'authenticating', 'connected'].includes(entry.status)) {
+      entry.status = pct !== null && pct >= 99 ? 'waiting_qr' : 'loading'
+    }
+    entry.sessionState =
+      pct !== null && pct >= 99
+        ? 'Waiting for QR or session handshake...'
+        : pct !== null
+          ? `Loading WhatsApp Web (${pct}%)...`
+          : String(message || 'Loading WhatsApp Web...')
+    entry.updatedAt = new Date().toISOString()
+  })
+
+  client.on('change_state', (state) => {
+    if (entry.destroying || entry.client !== client) return
+    const upper = String(state || '').toUpperCase()
+    if (upper === 'UNPAIRED' || upper === 'UNPAIRED_IDLE') {
+      if (!['qr_ready', 'authenticating', 'connected'].includes(entry.status)) {
+        entry.status = 'waiting_qr'
+        entry.sessionState = 'Waiting for QR code...'
+        entry.updatedAt = new Date().toISOString()
+      }
+    } else if (upper === 'OPENING' || upper === 'PAIRING') {
+      if (!['connected', 'qr_ready'].includes(entry.status)) {
+        entry.sessionState = `WhatsApp state: ${upper}`
+        entry.updatedAt = new Date().toISOString()
+      }
+    }
+  })
+
+  client.on('qr', async (qr) => {
+    if (entry.destroying || entry.client !== client) return
+    if (['authenticating', 'connected'].includes(entry.status)) return
+    try {
+      const dataUrl = await QRCode.toDataURL(qr, { width: 280, margin: 2 })
+      if (
+        entry.destroying ||
+        entry.client !== client ||
+        ['authenticating', 'connected'].includes(entry.status)
+      ) {
+        return
+      }
+      entry.qrDataUrl = dataUrl
+      entry.qrExpiresAt = Date.now() + 65000
+      entry.status = 'qr_ready'
+      entry.sessionNeedsReset = false
+      entry.retryAttempt = 0
+      entry.loadingPercent = null
+      entry.sessionState = 'Scan QR code with WhatsApp Linked Devices'
+      entry.lastError = ''
+      entry.updatedAt = new Date().toISOString()
+      await persistSessionDb(b, { wa_web_status: 'qr_ready', wa_web_error: '' })
+    } catch (err) {
+      entry.lastError = sanitizeWaError(err)
+    }
+  })
+
+  client.on('authenticated', async () => {
+    if (entry.destroying || entry.client !== client) return
+    entry.qrDataUrl = ''
+    entry.qrExpiresAt = null
+    entry.status = 'authenticating'
+    entry.sessionNeedsReset = false
+    entry.retryAttempt = 0
+    entry.sessionState = 'Authenticated, loading WhatsApp chats...'
+    entry.lastError = ''
+    entry.updatedAt = new Date().toISOString()
+    await persistSessionDb(b, { wa_web_enabled: 1, wa_web_status: 'authenticating', wa_web_error: '' })
+  })
+
+  client.on('ready', async () => {
+    if (entry.destroying || entry.client !== client) return
+    const info = client.info || {}
+    const userDigits = String(info.wid?.user || '').replace(/\D/g, '')
+    entry.qrDataUrl = ''
+    entry.qrExpiresAt = null
+    entry.status = 'connected'
+    entry.sessionNeedsReset = false
+    entry.retryAttempt = 0
+    entry.nextRetryAt = null
+    entry.loadingPercent = null
+    entry.sessionState = 'Connected & Ready'
+    entry.accountName = String(info.pushname || info.me?.pushname || 'WhatsApp Business User').slice(0, 120)
+    entry.phoneNumber = userDigits ? `+${userDigits}` : ''
+    entry.lastError = ''
+    entry.updatedAt = new Date().toISOString()
+    await persistSessionDb(b, {
+      wa_web_enabled: 1,
+      wa_web_status: 'connected',
+      wa_web_name: entry.accountName || null,
+      wa_web_number: entry.phoneNumber || null,
+      wa_web_error: '',
+    })
+  })
+
+  client.on('auth_failure', async (msg) => {
+    if (entry.client !== client) return
+    const reason = sanitizeWaError(msg || 'WhatsApp authentication failed.')
+    entry.qrDataUrl = ''
+    entry.qrExpiresAt = null
+    entry.status = 'auth_failure'
+    entry.sessionState = 'Authentication failed'
+    entry.lastError = reason
+    entry.sessionNeedsReset = true
+    entry.retryAttempt = 0
+    entry.loadingPercent = null
+    entry.accountName = ''
+    entry.phoneNumber = ''
+    entry.updatedAt = new Date().toISOString()
+    await persistSessionDb(b, {
+      wa_web_enabled: 0,
+      wa_web_status: 'auth_failure',
+      wa_web_name: null,
+      wa_web_number: null,
+      wa_web_error: reason,
+    })
+    entry.client = null
+  })
+
+  client.on('disconnected', async (reason) => {
+    if (entry.client !== client) return
+    const desc = String(reason || 'Disconnected')
+    const loggedOut = /LOGOUT|UNPAIRED/i.test(desc)
+    entry.qrDataUrl = ''
+    entry.qrExpiresAt = null
+    entry.status = 'disconnected'
+    entry.sessionState = loggedOut ? 'Logged out from phone' : 'Disconnected'
+    entry.accountName = ''
+    entry.phoneNumber = ''
+    entry.lastError = loggedOut
+      ? 'WhatsApp linked device was logged out. Connect again to scan a new QR.'
+      : desc.slice(0, 280)
+    entry.updatedAt = new Date().toISOString()
+    entry.client = null
+    await client.destroy().catch(() => {})
+    if (loggedOut) await clearLocalAuthDir(b)
+    await persistSessionDb(b, {
+      wa_web_enabled: loggedOut ? 0 : 1,
+      wa_web_status: 'disconnected',
+      wa_web_name: null,
+      wa_web_number: null,
+      wa_web_error: entry.lastError,
+    })
+  })
+
+  client.on('message_ack', async (msg, ack) => {
+    const msgId = msg?.id?._serialized || msg?.id?.id
+    await applyMessageAck(b, msgId, ack)
+    for (const fn of ackHandlers) {
+      try {
+        await fn({ businessId: b, messageId: msgId, ack })
+      } catch {}
+    }
+  })
+
+  client.on('message', async (msg) => {
+      if (entry.destroying || entry.client !== client) return
+      try {
+        if (!msg || msg.fromMe || msg.isStatus || msg.broadcast) return
+        const from = String(msg.from || '')
+        if (
+          !from ||
+          from === 'status@broadcast' ||
+          from.endsWith('@g.us') ||
+          from.endsWith('@newsletter')
+        ) {
+          return
+        }
+        const ignoredTypes = new Set([
+          'e2e_notification',
+          'notification_template',
+          'call_log',
+          'gp2',
+          'protocol',
+          'revoked',
+        ])
+        if (msg.type && ignoredTypes.has(String(msg.type).toLowerCase())) return
+
+        entry.lastIncomingAt = new Date().toISOString()
+        entry.lastIncomingKind = from.endsWith('@lid') ? 'lid' : from.endsWith('@c.us') ? 'c.us' : 'other'
+
+        const { senderPhone, method } = await resolveIncomingSenderPhone(client, msg)
+        if (!senderPhone) {
+          if (method === 'lid_unresolved') {
+            entry.lastIncomingError =
+              'Incoming @lid contact could not be resolved to a verified phone number.'
+            console.warn('Incoming WhatsApp @lid sender unresolved safely for workspace', b)
+          }
+          return
+        }
+        for (const fn of incomingHandlers) {
+          try {
+            const res = await fn({ businessId: b, msg, senderPhone, resolutionMethod: method })
+            if (res && res.handled) {
+              entry.lastProcessedAt = new Date().toISOString()
+              entry.lastProcessedModule = res.module || 'Incoming handler'
+            }
+          } catch (err) {
+            if (err?.status === 409) continue
+            const safeErr = sanitizeWaError(err)
+            entry.incomingFailures = (entry.incomingFailures || 0) + 1
+            entry.lastIncomingError = safeErr
+            console.error('Incoming WhatsApp handler error:', safeErr)
+          }
+        }
+      } catch (err) {
+        const safeErr = sanitizeWaError(err)
+        entry.incomingFailures = (entry.incomingFailures || 0) + 1
+        entry.lastIncomingError = safeErr
+        console.error('Incoming WhatsApp message dispatch failed:', safeErr)
+      }
+    })
+}
+
+async function inspectFailedWhatsAppPage(client) {
+  const page = client?.pupPage
+  if (!page || (typeof page.isClosed === 'function' && page.isClosed())) return null
+  return Promise.race([
+    page.evaluate(async () => {
+      const txt = (document.body?.innerText || '').replace(/\s+/g, ' ')
+      const hasQrScreen = Boolean(
+        document.querySelector('canvas[aria-label*="Scan"], div[data-ref]') ||
+          /Scan to log in|Link with phone number/i.test(txt),
+      )
+      let wawcUserCount = null
+      try {
+        wawcUserCount = await new Promise((resolve) => {
+          const req = indexedDB.open('wawc')
+          req.onerror = () => resolve(null)
+          req.onsuccess = () => {
+            const db = req.result
+            if (!db.objectStoreNames.contains('user')) {
+              db.close()
+              return resolve(null)
+            }
+            const cReq = db.transaction('user', 'readonly').objectStore('user').count()
+            cReq.onsuccess = () => {
+              db.close()
+              resolve(cReq.result)
+            }
+            cReq.onerror = () => {
+              db.close()
+              resolve(null)
+            }
+          }
+        })
+      } catch {}
+      let sockState = null
+      try {
+        sockState = window.require?.('WAWebSocketModel')?.Socket?.state || null
+      } catch {}
+      return {
+        url: location.href,
+        debugVersion: window.Debug?.VERSION || null,
+        sockState,
+        hasQrScreen,
+        wawcUserCount,
+      }
+    }),
+    new Promise((res) => setTimeout(() => res(null), 2000)),
+  ]).catch(() => null)
+}
+
+function clearRetryTimer(entry) {
+  if (entry.retryTimer) {
+    clearTimeout(entry.retryTimer)
+    entry.retryTimer = null
+  }
+  entry.nextRetryAt = null
+}
+
+function scheduleReconnectRetry(b, entry, mode, reason) {
+  clearRetryTimer(entry)
+  if (entry.retryAttempt >= MAX_RECONNECT_ATTEMPTS) return false
+  const delayMs = retryDelaysMs[Math.min(entry.retryAttempt, retryDelaysMs.length - 1)]
+  entry.retryAttempt += 1
+  entry.status = 'reconnecting'
+  entry.nextRetryAt = new Date(Date.now() + delayMs).toISOString()
+  entry.sessionState = `Reconnecting in ${Math.max(1, Math.round(delayMs / 1000))}s (attempt ${entry.retryAttempt}/${MAX_RECONNECT_ATTEMPTS})...`
+  entry.lastError = reason
+  entry.retryTimer = setTimeout(() => {
+    entry.retryTimer = null
+    entry.nextRetryAt = null
+    if (!entry.destroying) {
+      initSession(b, { mode: mode === 'restore' ? 'restore' : 'reconnect', keepRetryCount: true }).catch(
+        () => {},
+      )
+    }
+  }, delayMs)
+  if (typeof entry.retryTimer.unref === 'function') entry.retryTimer.unref()
+  return true
+}
+
+async function createWhatsAppClient(b) {
+  if (customClientFactory) {
+    return customClientFactory(b, { SESSION_ROOT })
+  }
+  await mkdir(SESSION_ROOT, { recursive: true })
+  const executablePath = resolveChromeExecutable()
+  return new Client({
+    authTimeoutMs: getAuthTimeoutMs(),
+    authStrategy: new LocalAuth({
+      clientId: `ws-${b}`,
+      dataPath: SESSION_ROOT,
+    }),
+    puppeteer: {
+      headless: true,
+      ...(executablePath ? { executablePath } : {}),
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+    },
+  })
+}
+
+export async function initSession(businessId, { mode = 'connect', keepRetryCount = false } = {}) {
   const b = Number(businessId)
   const entry = getOrCreateEntry(b)
   if (entry.status === 'connected' && entry.client) {
@@ -264,227 +689,136 @@ export async function initSession(businessId) {
     return entry.initPromise
   }
 
+  clearRetryTimer(entry)
+  if (!keepRetryCount) entry.retryAttempt = 0
   entry.destroying = false
-  entry.status = 'initializing'
-  entry.sessionState = 'Starting WhatsApp Web session...'
-  entry.lastError = ''
+  const initialStatus = mode === 'restore' ? 'restoring' : mode === 'reconnect' ? 'reconnecting' : 'initializing'
+  entry.status = initialStatus
+  entry.sessionState =
+    mode === 'restore'
+      ? 'Restoring saved WhatsApp Web session...'
+      : mode === 'reconnect'
+        ? `Reconnecting WhatsApp Web (attempt ${entry.retryAttempt}/${MAX_RECONNECT_ATTEMPTS})...`
+        : 'Starting browser...'
+  if (!keepRetryCount) entry.lastError = ''
+  entry.sessionNeedsReset = false
   entry.qrDataUrl = ''
   entry.qrExpiresAt = null
+  entry.loadingPercent = null
   entry.updatedAt = new Date().toISOString()
 
   entry.initPromise = (async () => {
+    let client = null
+    let deadlockTimer = null
+    let preCapturedDiag = null
+    const stopWatchdog = () => {
+      if (deadlockTimer) {
+        clearInterval(deadlockTimer)
+        deadlockTimer = null
+      }
+    }
     try {
-      await persistSessionDb(b, { wa_web_status: 'initializing', wa_web_error: '' })
-      let client
-      if (customClientFactory) {
-        client = customClientFactory(b, { SESSION_ROOT })
-      } else {
-        await mkdir(SESSION_ROOT, { recursive: true })
-        const executablePath = resolveChromeExecutable()
-        client = new Client({
-          authStrategy: new LocalAuth({
-            clientId: `ws-${b}`,
-            dataPath: SESSION_ROOT,
-          }),
-          puppeteer: {
-            headless: true,
-            ...(executablePath ? { executablePath } : {}),
-            args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
-          },
-        })
+      await persistSessionDb(b, {
+        wa_web_status: initialStatus,
+        ...(keepRetryCount ? {} : { wa_web_error: '' }),
+      })
+      if (entry.client) {
+        const stale = entry.client
+        entry.client = null
+        await stale.destroy().catch(() => {})
       }
+      if (!customClientFactory) {
+        await cleanupOrphanedSessionBrowser(b, { onlyDeadParents: true })
+      }
+      client = await createWhatsAppClient(b)
       entry.client = client
+      attachClientListeners(entry, client, b)
 
-      client.on('qr', async (qr) => {
-        if (entry.destroying || entry.client !== client) return
-        if (['authenticating', 'connected'].includes(entry.status)) return
-        try {
-          const dataUrl = await QRCode.toDataURL(qr, { width: 280, margin: 2 })
-          if (
-            entry.destroying ||
-            entry.client !== client ||
-            ['authenticating', 'connected'].includes(entry.status)
-          ) {
-            return
-          }
-          entry.qrDataUrl = dataUrl
-          entry.qrExpiresAt = Date.now() + 55000
-          entry.status = 'qr_ready'
-          entry.sessionState = 'Scan QR code with WhatsApp Linked Devices'
-          entry.lastError = ''
-          entry.updatedAt = new Date().toISOString()
-          await persistSessionDb(b, { wa_web_status: 'qr_ready', wa_web_error: '' })
-        } catch (err) {
-          entry.lastError = sanitizeWaError(err)
-        }
-      })
-
-      client.on('authenticated', async () => {
-        if (entry.destroying || entry.client !== client) return
-        entry.qrDataUrl = ''
-        entry.qrExpiresAt = null
-        entry.status = 'authenticating'
-        entry.sessionState = 'Authenticated, loading WhatsApp chats...'
-        entry.lastError = ''
-        entry.updatedAt = new Date().toISOString()
-        await persistSessionDb(b, { wa_web_enabled: 1, wa_web_status: 'authenticating', wa_web_error: '' })
-      })
-
-      client.on('ready', async () => {
-        if (entry.destroying || entry.client !== client) return
-        const info = client.info || {}
-        const userDigits = String(info.wid?.user || '').replace(/\D/g, '')
-        entry.qrDataUrl = ''
-        entry.qrExpiresAt = null
-        entry.status = 'connected'
-        entry.sessionState = 'Connected & Ready'
-        entry.accountName = String(info.pushname || info.me?.pushname || 'WhatsApp Business User').slice(0, 120)
-        entry.phoneNumber = userDigits ? `+${userDigits}` : ''
-        entry.lastError = ''
-        entry.updatedAt = new Date().toISOString()
-        await persistSessionDb(b, {
-          wa_web_enabled: 1,
-          wa_web_status: 'connected',
-          wa_web_name: entry.accountName || null,
-          wa_web_number: entry.phoneNumber || null,
-          wa_web_error: '',
-        })
-      })
-
-      client.on('auth_failure', async (msg) => {
-        if (entry.client !== client) return
-        const reason = sanitizeWaError(msg || 'WhatsApp authentication failed.')
-        entry.qrDataUrl = ''
-        entry.qrExpiresAt = null
-        entry.status = 'auth_failure'
-        entry.sessionState = 'Authentication failed'
-        entry.lastError = reason
-        entry.accountName = ''
-        entry.phoneNumber = ''
-        entry.updatedAt = new Date().toISOString()
-        await persistSessionDb(b, {
-          wa_web_enabled: 0,
-          wa_web_status: 'auth_failure',
-          wa_web_name: null,
-          wa_web_number: null,
-          wa_web_error: reason,
-        })
-        await clearLocalAuthDir(b)
-        entry.client = null
-      })
-
-      client.on('disconnected', async (reason) => {
-        if (entry.client !== client) return
-        const desc = String(reason || 'Disconnected')
-        const loggedOut = /LOGOUT|UNPAIRED/i.test(desc)
-        entry.qrDataUrl = ''
-        entry.qrExpiresAt = null
-        entry.status = 'disconnected'
-        entry.sessionState = loggedOut ? 'Logged out from phone' : 'Disconnected'
-        entry.accountName = ''
-        entry.phoneNumber = ''
-        entry.lastError = loggedOut ? 'WhatsApp linked device was logged out. Connect again to scan a new QR.' : desc.slice(0, 280)
-        entry.updatedAt = new Date().toISOString()
-        entry.client = null
-        await client.destroy().catch(() => {})
-        if (loggedOut) await clearLocalAuthDir(b)
-        await persistSessionDb(b, {
-          wa_web_enabled: loggedOut ? 0 : 1,
-          wa_web_status: 'disconnected',
-          wa_web_name: null,
-          wa_web_number: null,
-          wa_web_error: entry.lastError,
-        })
-      })
-
-      client.on('message_ack', async (msg, ack) => {
-        const msgId = msg?.id?._serialized || msg?.id?.id
-        await applyMessageAck(b, msgId, ack)
-        for (const fn of ackHandlers) {
-          try {
-            await fn({ businessId: b, messageId: msgId, ack })
-          } catch {}
-        }
-      })
-
-      if (!client._dpListenersAttached) {
-        client._dpListenersAttached = true
-        client.on('message', async (msg) => {
+      if (!customClientFactory) {
+        const startedAt = Date.now()
+        let deadlockedTicks = 0
+        deadlockTimer = setInterval(async () => {
+          if (entry.destroying || entry.client !== client || !client?.pupPage) return
+          if (['qr_ready', 'authenticating', 'connected'].includes(entry.status)) return
+          if (Date.now() - startedAt < 18000) return
+          const d = await inspectFailedWhatsAppPage(client)
           if (entry.destroying || entry.client !== client) return
-          try {
-            if (!msg || msg.fromMe || msg.isStatus || msg.broadcast) return
-            const from = String(msg.from || '')
-            if (
-              !from ||
-              from === 'status@broadcast' ||
-              from.endsWith('@g.us') ||
-              from.endsWith('@newsletter')
-            ) {
-              return
+          if (d && d.hasQrScreen && !d.sockState && (d.wawcUserCount === 0 || d.wawcUserCount === null)) {
+            deadlockedTicks += 1
+            if (deadlockedTicks >= 3) {
+              stopWatchdog()
+              preCapturedDiag = d
+              await client.destroy().catch(() => {})
             }
-            const ignoredTypes = new Set([
-              'e2e_notification',
-              'notification_template',
-              'call_log',
-              'gp2',
-              'protocol',
-              'revoked',
-            ])
-            if (msg.type && ignoredTypes.has(String(msg.type).toLowerCase())) return
-
-            entry.lastIncomingAt = new Date().toISOString()
-            entry.lastIncomingKind = from.endsWith('@lid') ? 'lid' : from.endsWith('@c.us') ? 'c.us' : 'other'
-
-            const { senderPhone, method } = await resolveIncomingSenderPhone(client, msg)
-            if (!senderPhone) {
-              if (method === 'lid_unresolved') {
-                entry.lastIncomingError =
-                  'Incoming @lid contact could not be resolved to a verified phone number.'
-                console.warn(
-                  'Incoming WhatsApp @lid sender unresolved safely for workspace',
-                  b,
-                )
-              }
-              return
-            }
-            for (const fn of incomingHandlers) {
-              try {
-                const res = await fn({ businessId: b, msg, senderPhone, resolutionMethod: method })
-                if (res && res.handled) {
-                  entry.lastProcessedAt = new Date().toISOString()
-                  entry.lastProcessedModule = res.module || 'Incoming handler'
-                }
-              } catch (err) {
-                if (err?.status === 409) continue
-                const safeErr = sanitizeWaError(err)
-                entry.incomingFailures = (entry.incomingFailures || 0) + 1
-                entry.lastIncomingError = safeErr
-                console.error('Incoming WhatsApp handler error:', safeErr)
-              }
-            }
-          } catch (err) {
-            const safeErr = sanitizeWaError(err)
-            entry.incomingFailures = (entry.incomingFailures || 0) + 1
-            entry.lastIncomingError = safeErr
-            console.error('Incoming WhatsApp message dispatch failed:', safeErr)
+          } else {
+            deadlockedTicks = 0
           }
-        })
+        }, 3000)
       }
 
-      await client.initialize()
+      try {
+        await client.initialize()
+      } catch (initErr) {
+        if (
+          !preCapturedDiag &&
+          !entry.destroying &&
+          !customClientFactory &&
+          /browser is already running for/i.test(String(initErr?.message || ''))
+        ) {
+          await client.destroy().catch(() => {})
+          await cleanupOrphanedSessionBrowser(b, { onlyDeadParents: false })
+          client = await createWhatsAppClient(b)
+          entry.client = client
+          attachClientListeners(entry, client, b)
+          await client.initialize()
+        } else {
+          throw initErr
+        }
+      } finally {
+        stopWatchdog()
+      }
       return getSessionStatus(b)
     } catch (err) {
-      const msg = sanitizeWaError(err)
-      entry.status = 'error'
-      entry.sessionState = 'Initialization failed'
-      entry.lastError = msg
+      stopWatchdog()
+      if (entry.destroying) {
+        entry.client = null
+        return getSessionStatus(b)
+      }
+      const diag = preCapturedDiag || (!customClientFactory ? await inspectFailedWhatsAppPage(client) : null)
+      let msg = sanitizeWaError(err)
+      let needsReset = false
+      if (diag && diag.hasQrScreen && (!diag.sockState || diag.wawcUserCount === 0)) {
+        needsReset = true
+        msg =
+          'Saved WhatsApp Web session is unpaired/logged out (0 stored user credentials) and its old browser profile blocked WAWebSocketModel injection. Click "Reset session & scan new QR" to start a fresh QR scan.'
+      } else if (/Waiting failed|auth timeout/i.test(msg)) {
+        msg = `WhatsApp Web timed out while initializing (${msg}).${diag?.url?.startsWith('chrome-error://') ? ' Network or DNS connection to web.whatsapp.com failed.' : ''}`
+      }
+      entry.destroying = true
+      await client?.destroy().catch(() => {})
+      if (!customClientFactory) {
+        await cleanupOrphanedSessionBrowser(b, { onlyDeadParents: true }).catch(() => {})
+      }
+      entry.destroying = false
       entry.qrDataUrl = ''
       entry.qrExpiresAt = null
+      entry.loadingPercent = null
       entry.client = null
+      entry.sessionNeedsReset = needsReset
       entry.updatedAt = new Date().toISOString()
-      await persistSessionDb(b, { wa_web_status: 'error', wa_web_error: msg })
+
+      const shouldRetry = !needsReset && !/not found|INVALID|chrome/i.test(msg)
+      if (shouldRetry && scheduleReconnectRetry(b, entry, mode, msg)) {
+        await persistSessionDb(b, { wa_web_status: 'reconnecting', wa_web_error: msg })
+      } else {
+        entry.status = 'error'
+        entry.sessionState = needsReset ? 'Session unpaired / reset required' : 'Connection failed'
+        entry.lastError = msg
+        await persistSessionDb(b, { wa_web_status: 'error', wa_web_error: msg })
+      }
       return getSessionStatus(b)
     } finally {
+      stopWatchdog()
       entry.initPromise = null
     }
   })()
@@ -492,10 +826,38 @@ export async function initSession(businessId) {
   return entry.initPromise
 }
 
+export async function resetSession(businessId) {
+  const b = Number(businessId)
+  const entry = getOrCreateEntry(b)
+  clearRetryTimer(entry)
+  entry.retryAttempt = 0
+  entry.sessionNeedsReset = false
+  entry.destroying = true
+  const pendingInit = entry.initPromise
+  const activeClient = entry.client
+  entry.client = null
+  if (activeClient) {
+    await activeClient.destroy().catch(() => {})
+  }
+  if (pendingInit) {
+    await pendingInit.catch(() => {})
+  }
+  if (!customClientFactory) {
+    await cleanupOrphanedSessionBrowser(b, { onlyDeadParents: false }).catch(() => {})
+    await clearLocalAuthDir(b)
+  }
+  entry.destroying = false
+  return initSession(b, { mode: 'connect' })
+}
+
 export async function disconnectSession(businessId) {
   const b = Number(businessId)
   const entry = getOrCreateEntry(b)
+  clearRetryTimer(entry)
+  entry.retryAttempt = 0
+  entry.sessionNeedsReset = false
   entry.destroying = true
+  const pendingInit = entry.initPromise
   const activeClient = entry.client
   entry.client = null
   entry.qrDataUrl = ''
@@ -512,6 +874,9 @@ export async function disconnectSession(businessId) {
     } finally {
       await activeClient.destroy().catch(() => {})
     }
+  }
+  if (pendingInit) {
+    await pendingInit.catch(() => {})
   }
   await clearLocalAuthDir(b)
   await persistSessionDb(b, {
@@ -581,7 +946,7 @@ export function restoreWorkforceWhatsAppSessions() {
       for (const { business_id: b } of rows) {
         const dir = path.join(SESSION_ROOT, `session-ws-${Number(b)}`)
         if (existsSync(dir) || customClientFactory) {
-          await initSession(b).catch((err) =>
+          await initSession(b, { mode: 'restore' }).catch((err) =>
             console.error('Workforce WhatsApp restore error for workspace', b, sanitizeWaError(err)),
           )
         } else {
@@ -599,6 +964,7 @@ export function restoreWorkforceWhatsAppSessions() {
 
 export async function shutdownWhatsAppSessions() {
   for (const entry of sessions.values()) {
+    clearRetryTimer(entry)
     entry.destroying = true
     if (entry.client) {
       await entry.client.destroy().catch(() => {})

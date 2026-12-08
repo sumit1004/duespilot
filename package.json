@@ -7,6 +7,8 @@
   },
   "scripts": {
     "dev": "node scripts/dev.js",
+    "dev:local": "node scripts/dev.js --local",
+    "dev:attendance": "node scripts/dev.js",
     "build": "vite build frontend",
     "start": "node backend/server.js",
     "attendance:gateway": "node backend/attendanceGateway.js",

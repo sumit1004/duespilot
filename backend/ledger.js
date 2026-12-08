@@ -1,4 +1,4 @@
-import { query, one, requireThat, activity } from './db.js'
+import { query, one, requireThat, activity, env } from './db.js'
 import { describe, today, shiftDate, cents, decimal, invoiceSchema } from './domain.js'
 import { getEffectiveRecoveryMode } from './policy.js'
 const select = `SELECT v.*,
@@ -93,6 +93,22 @@ export async function reminder(db, b, id, due) {
 }
 export async function createInvoice(db, b, input) {
   const v = invoiceSchema.parse(input)
+  let effectiveIsTest = false
+  if (v.is_test !== undefined) {
+    effectiveIsTest = Boolean(v.is_test)
+  } else {
+    const rzpMode = String(env.RAZORPAY_MODE || 'live').trim().toLowerCase()
+    const rzpEnabled = String(env.RAZORPAY_ENABLED || '').toLowerCase() === 'true'
+    const rzpWsId = Math.max(1, Number(env.RAZORPAY_WORKSPACE_ID || 1))
+    if (rzpEnabled && rzpMode === 'test' && Number(b) === rzpWsId) {
+      const ps = await one(
+        'SELECT default_invoice_environment FROM payment_settings WHERE business_id=?',
+        [b],
+        db,
+      ).catch(() => null)
+      effectiveIsTest = ps?.default_invoice_environment === 'test'
+    }
+  }
   const buyer = await query(
     'INSERT INTO buyers(business_id,name,email,phone,whatsapp_consent,preferred_channel) VALUES(?,?,?,?,?,?)',
     [b, v.buyer, v.email, v.phone || null, v.whatsapp_consent ? 1 : 0, v.preferred_channel],
@@ -100,7 +116,7 @@ export async function createInvoice(db, b, input) {
   )
   const { insertId: id } = await query(
     'INSERT INTO invoices(business_id,buyer_id,number,issued,due,total,opening_paid,notes,is_test) VALUES(?,?,?,?,?,?,?,?,?)',
-    [b, buyer.insertId, v.number, v.issued, v.due, v.total, v.opening_paid, v.notes, v.is_test ? 1 : 0],
+    [b, buyer.insertId, v.number, v.issued, v.due, v.total, v.opening_paid, v.notes, effectiveIsTest ? 1 : 0],
     db,
   )
   if (v.document_id) {

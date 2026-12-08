@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { ZodError } from 'zod'
 import { env, query, pool, describeDatabaseError } from './db.js'
 import { attendanceContext, locate } from './operations.js'
+import { applyAttendanceRuntimeIpc } from './attendanceRuntime.js'
 
 const DIST_DIR = fileURLToPath(new URL('../frontend/dist/', import.meta.url))
 const ASSETS_DIR = path.join(DIST_DIR, 'assets')
@@ -129,6 +130,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       process.exit(0)
     })
   }
+  process.on('message', (msg) => {
+    if (msg === 'shutdown') stop()
+    else if (msg && typeof msg === 'object' && msg.type === 'attendance_runtime') {
+      applyAttendanceRuntimeIpc(msg)
+    }
+  })
   process.on('SIGINT', stop)
   process.on('SIGTERM', stop)
 }

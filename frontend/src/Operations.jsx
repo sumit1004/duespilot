@@ -56,9 +56,11 @@ export function OperationsTab({ tab, workers }) {
               Configure in Settings
             </Link>
           </div>
-          {!d.attendancePublicOriginConfigured && (
+          {!(d.attendanceMobileReady ?? d.attendancePublicOriginConfigured) && (
             <Notice>
-              Phone location checks need a public HTTPS address. You can still record exceptions and export attendance.
+              {d.attendanceRuntime?.lastError ||
+                'Phone location checks need a live public HTTPS attendance origin (run npm run dev:attendance locally).'}{' '}
+              You can still record exceptions and export attendance.
             </Notice>
           )}
           <div className="metrics" style={{ marginTop: 12 }}>

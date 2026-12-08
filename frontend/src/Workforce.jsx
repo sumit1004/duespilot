@@ -1,7 +1,7 @@
 import { stamp,day,localStamp } from './common'
 import React, { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { Upload, Send, Wallet, Plus, Power, MessageCircle, Paperclip, X } from 'lucide-react'
+import { Upload, Send, Wallet, Plus, Power, MessageCircle, Paperclip, X, Trash2 } from 'lucide-react'
 import {
   api,
   useApp,
@@ -654,6 +654,13 @@ const campaigns=d.campaigns||[]
                           }
                         >
                           {w.active ? 'Deactivate' : 'Reactivate'}
+                        </Button>{' '}
+                        <Button
+                          kind="quiet danger"
+                          aria-label={'Delete ' + w.name}
+                          onClick={() => open('deleteWorker', w)}
+                        >
+                          <Trash2 size={14} /> Delete
                         </Button>
                       </td>
                     </tr>
@@ -824,6 +831,28 @@ const campaigns=d.campaigns||[]
         </form>
       </Modal>}
       {modal === 'worker' && <WorkerEditor {...{ d, row, save, close }} />}
+      {modal === 'deleteWorker' && row && (
+        <Modal title={`Delete worker ${row.name}?`} onClose={close}>
+          <p>
+            This permanently deletes {row.name} ({row.code}) along with their payroll, tasks,
+            attendance records, and notification history.
+          </p>
+          <div className="form-actions">
+            <button type="button" onClick={close}>
+              Cancel
+            </button>
+            <Button
+              kind="danger"
+              onClick={async () => {
+                await save('/workers/' + row.id, 'DELETE')
+                close()
+              }}
+            >
+              <Trash2 size={15} /> Delete worker
+            </Button>
+          </div>
+        </Modal>
+      )}
       {modal === 'import' && <Importer {...{ d, save, close }} />}
       {['compose', 'schedule'].includes(modal) && (
         <Composer

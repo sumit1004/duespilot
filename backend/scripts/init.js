@@ -156,6 +156,9 @@ async function migrateExistingTables(dbName) {
   if (!existingPsCols.has('polling_status')) {
     await pool.query("ALTER TABLE payment_settings ADD COLUMN polling_status VARCHAR(40) NOT NULL DEFAULT 'Idle' AFTER next_poll_at")
   }
+  if (!existingPsCols.has('default_invoice_environment')) {
+    await pool.query("ALTER TABLE payment_settings ADD COLUMN default_invoice_environment VARCHAR(16) NOT NULL DEFAULT 'live' AFTER auto_acknowledge_payment")
+  }
   const [recCols] = await pool.query(
     `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'payment_reconciliations'`,
     [dbName],
@@ -346,6 +349,10 @@ export async function migrateWorkforceTables(dbName) {
       "ALTER TABLE workforce_notifications MODIFY COLUMN channel ENUM('email','manual','cloud','whatsapp_web') NOT NULL",
     )
   }
+
+  await ensureWfColumns('ops_attendance', [
+    ['origin', 'ALTER TABLE ops_attendance ADD COLUMN origin VARCHAR(255) NULL AFTER action'],
+  ])
 
   await ensureWfColumns('workforce_notification_recipients', [
     ['submitted_at', 'ALTER TABLE workforce_notification_recipients ADD COLUMN submitted_at DATETIME NULL AFTER detail'],

@@ -488,6 +488,8 @@ function RazorpaySettingsCard({ p, busy, setBusy, setErr, refresh, notify, onOpe
         linkExpiryDays: Number(f.linkExpiryDays),
         autoAttachPaymentLink: f.autoAttachPaymentLink === 'on',
         autoAcknowledgePayment: f.autoAcknowledgePayment === 'on',
+        defaultInvoiceEnvironment:
+          f.defaultInvoiceEnvironment === 'test' && p.mode === 'test' ? 'test' : 'live',
       })
       await refresh()
       notify('Razorpay collection preferences saved.')
@@ -525,6 +527,20 @@ function RazorpaySettingsCard({ p, busy, setBusy, setErr, refresh, notify, onOpe
         </div>
       </div>
       <p>{p.summary}</p>
+      {p.authorized && p.mode === 'test' && (
+        <Notice>
+          <strong>Razorpay Test Mode is active</strong> — No real money will be deducted. Test Mode
+          invoices can generate live Razorpay Test links; verified test payments stay strictly isolated
+          from live business cash and revenue.
+        </Notice>
+      )}
+      {p.authorized && p.modeMismatch && (
+        <Notice bad>
+          Configuration conflict: <code>RAZORPAY_MODE={p.mode}</code> does not match API Key ID prefix{' '}
+          (<code>{p.keyMode || 'invalid'}</code>). Update <code>backend/.env</code> so mode and key prefix
+          align cleanly.
+        </Notice>
+      )}
       {p.authorized && p.pollingEnabled && p.pollingWorkerRunning && (
         <div className="poll-banner">
           Automatic payment verification is active through Razorpay API polling. Webhooks are not
@@ -635,6 +651,19 @@ function RazorpaySettingsCard({ p, busy, setBusy, setErr, refresh, notify, onOpe
                 defaultValue={p.linkExpiryDays}
                 required
               />
+              <Field label="Default environment for new invoices & imports">
+                <select
+                  aria-label="Default environment for new invoices and imports"
+                  name="defaultInvoiceEnvironment"
+                  defaultValue={p.mode === 'test' && p.defaultInvoiceEnvironment === 'test' ? 'test' : 'live'}
+                  key={p.defaultInvoiceEnvironment || 'live'}
+                >
+                  <option value="live">Live Business Invoice (default)</option>
+                  <option value="test" disabled={p.mode !== 'test'}>
+                    Test Mode Invoice (Razorpay Test Mode only)
+                  </option>
+                </select>
+              </Field>
             </div>
             <label className="check">
               <input
@@ -708,16 +737,37 @@ function RazorpaySetupModal({ p, onClose }) {
   )
 }
 
+const ACTIVE_WA_POLL_STATES = [
+  'initializing',
+  'loading',
+  'restoring',
+  'waiting_qr',
+  'reconnecting',
+  'qr_ready',
+  'authenticating',
+]
+
 function WhatsAppSettingsCard({ initialWa, refresh, notify }) {
   const [liveWa, setLiveWa] = useState(null)
   const [busy, setBusy] = useState(false)
   const [confirmDisconnect, setConfirmDisconnect] = useState(false)
+  const [confirmReset, setConfirmReset] = useState(false)
   const [err, setErr] = useState('')
   const wa = liveWa || initialWa || {}
-  const polling = ['initializing', 'qr_ready', 'authenticating'].includes(wa.status)
+  const polling = ACTIVE_WA_POLL_STATES.includes(wa.status)
 
   useEffect(() => {
-    setLiveWa(initialWa || null)
+    if (!initialWa) return
+    setLiveWa((prev) => {
+      if (!prev) return initialWa
+      if (
+        ACTIVE_WA_POLL_STATES.includes(prev.status) &&
+        ['disconnected', 'initializing'].includes(initialWa.status)
+      ) {
+        return prev
+      }
+      return initialWa
+    })
   }, [initialWa])
 
   useEffect(() => {
@@ -733,7 +783,7 @@ function WhatsAppSettingsCard({ initialWa, refresh, notify }) {
           notify('WhatsApp connected and ready across all modules.')
         }
       } catch {}
-    }, 2000)
+    }, 1000)
     return () => {
       active = false
       clearInterval(timer)
@@ -742,17 +792,24 @@ function WhatsAppSettingsCard({ initialWa, refresh, notify }) {
 
   const statusLabel = wa.connected
     ? 'Connected'
-    : wa.status === 'qr_ready'
-      ? 'QR scan required'
-      : wa.status === 'initializing'
-        ? 'Connecting'
-        : wa.status === 'authenticating'
-          ? 'Authenticating'
-          : wa.status === 'auth_failure'
-            ? 'Session expired / auth failed'
-            : wa.status === 'error'
-              ? 'Connection error'
-              : 'Disconnected'
+    : wa.statusLabel ||
+      (wa.status === 'qr_ready'
+        ? 'Scan QR'
+        : wa.status === 'waiting_qr'
+          ? 'Waiting for QR'
+          : wa.status === 'loading'
+            ? 'Loading WhatsApp Web'
+            : wa.status === 'restoring'
+              ? 'Restoring session'
+              : wa.status === 'reconnecting'
+                ? 'Reconnecting'
+                : wa.status === 'initializing'
+                  ? 'Starting browser'
+                  : wa.status === 'authenticating'
+                    ? 'Authenticating'
+                    : ['auth_failure', 'error'].includes(wa.status)
+                      ? 'Connection failed'
+                      : 'Disconnected')
   const statusClass = wa.connected
     ? 'ok'
     : ['auth_failure', 'error'].includes(wa.status)
@@ -760,13 +817,49 @@ function WhatsAppSettingsCard({ initialWa, refresh, notify }) {
       : 'warn'
 
   async function handleConnect() {
+    if (busy || polling) return
     setBusy(true)
     setErr('')
+    setLiveWa((prev) => ({
+      ...(prev || initialWa || {}),
+      status: 'initializing',
+      statusLabel: 'Starting browser',
+      sessionState: 'Starting browser...',
+      lastError: '',
+    }))
     try {
       const res = await api('/workforce/whatsapp/connect', 'POST', {})
       if (res.whatsapp) setLiveWa(res.whatsapp)
       await refresh()
     } catch (e) {
+      setLiveWa(null)
+      setErr(e.message)
+      notify(e.message, true)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleReset() {
+    if (busy) return
+    setBusy(true)
+    setErr('')
+    setLiveWa((prev) => ({
+      ...(prev || initialWa || {}),
+      status: 'initializing',
+      statusLabel: 'Starting browser',
+      sessionState: 'Clearing stale browser profile and starting fresh QR...',
+      sessionNeedsReset: false,
+      lastError: '',
+    }))
+    try {
+      const res = await api('/workforce/whatsapp/reset', 'POST', {})
+      if (res.whatsapp) setLiveWa(res.whatsapp)
+      setConfirmReset(false)
+      await refresh()
+      notify('Cleared stale browser profile and started fresh QR initialization.')
+    } catch (e) {
+      setLiveWa(null)
       setErr(e.message)
       notify(e.message, true)
     } finally {
@@ -835,13 +928,30 @@ function WhatsAppSettingsCard({ initialWa, refresh, notify }) {
 
       <div className="buttons">
         {!wa.connected ? (
-          <Button kind="primary" disabled={busy || polling} onClick={handleConnect}>
-            {polling
-              ? 'Waiting for QR scan...'
-              : ['auth_failure', 'error'].includes(wa.status)
-                ? 'Reconnect WhatsApp'
-                : 'Connect WhatsApp'}
-          </Button>
+          <>
+            <Button kind="primary" disabled={busy || polling} onClick={handleConnect}>
+              {wa.status === 'qr_ready'
+                ? 'Scan QR code...'
+                : wa.status === 'waiting_qr'
+                  ? 'Waiting for QR...'
+                  : wa.status === 'loading'
+                    ? 'Loading WhatsApp Web...'
+                    : wa.status === 'restoring'
+                      ? 'Restoring session...'
+                      : wa.status === 'reconnecting'
+                        ? 'Reconnecting...'
+                        : polling
+                          ? 'Starting browser...'
+                          : ['auth_failure', 'error'].includes(wa.status)
+                            ? 'Reconnect WhatsApp'
+                            : 'Connect WhatsApp'}
+            </Button>
+            {(['auth_failure', 'error'].includes(wa.status) || wa.sessionNeedsReset) && !polling && (
+              <Button disabled={busy} onClick={() => setConfirmReset(true)}>
+                Reset session &amp; scan new QR
+              </Button>
+            )}
+          </>
         ) : (
           <Button kind="quiet danger" disabled={busy} onClick={() => setConfirmDisconnect(true)}>
             Disconnect / Logout
@@ -921,6 +1031,22 @@ function WhatsAppSettingsCard({ initialWa, refresh, notify }) {
           </div>
         </Modal>
       )}
+
+      {confirmReset && (
+        <Modal title="Reset saved WhatsApp Web browser session?" onClose={() => setConfirmReset(false)}>
+          <p>
+            This removes only the local WhatsApp Web browser profile folder so a fresh QR code can be generated. Your DuesPilot invoices, workers, messages, and settings are untouched.
+          </p>
+          <div className="form-actions">
+            <button type="button" onClick={() => setConfirmReset(false)}>
+              Cancel
+            </button>
+            <Button kind="danger" disabled={busy} onClick={handleReset}>
+              Reset &amp; Generate QR
+            </Button>
+          </div>
+        </Modal>
+      )}
     </section>
   )
 }
@@ -985,6 +1111,8 @@ function WorkforceAutomationSettingsCard({ wf, busy, setBusy, setErr, refresh, n
 
 function OperationsSettingsCards({ category,ops, busy, setBusy, setErr, setNotice, refresh, notify }) {
   if (!ops) return null
+  const rt = ops.attendanceRuntime || {}
+  const attReady = Boolean(rt.mobileReady ?? ops.attendanceMobileReady ?? ops.attendancePublicOriginConfigured)
   async function postOps(path, body, okMsg) {
     setBusy(true)
     setErr('')
@@ -1008,17 +1136,65 @@ function OperationsSettingsCards({ category,ops, busy, setBusy, setErr, setNotic
           <h2>
             <MapPin size={18} /> Attendance configuration
           </h2>
-          <Badge>{ops.attendancePolicy?.enabled ? 'Enabled' : 'Disabled'}</Badge>
+          <div className="buttons">
+            <Badge>{attReady ? 'Mobile attendance ready' : 'Mobile link unavailable'}</Badge>
+            <Badge>{ops.attendancePolicy?.enabled ? 'Policy enabled' : 'Policy disabled'}</Badge>
+          </div>
         </div>
-        {!ops.attendancePublicOriginConfigured ? (
-          <Notice>
-            ATTENDANCE_PUBLIC_ORIGIN is not set to a public HTTPS URL. Office settings and manual attendance exceptions work locally, while phone GPS verification links require running the attendance gateway (npm run attendance:gateway) behind an HTTPS tunnel and configuring ATTENDANCE_PUBLIC_ORIGIN.
+        <div className="factgrid" style={{ marginTop: 12 }}>
+          <div>
+            <small>Gateway status</small>
+            {rt.gatewayStatus === 'online' ? 'Online (port 5080)' : 'Offline'}
+          </div>
+          <div>
+            <small>Tunnel status</small>
+            {rt.tunnelStatus === 'connected'
+              ? 'Connected (Quick Tunnel)'
+              : rt.tunnelStatus === 'not_required'
+                ? 'Static HTTPS (No tunnel required)'
+                : rt.tunnelStatus === 'reconnecting'
+                  ? 'Reconnecting...'
+                  : rt.tunnelStatus === 'disconnected'
+                    ? 'Disconnected'
+                    : 'Not configured'}
+          </div>
+          <div>
+            <small>Current public HTTPS origin</small>
+            {rt.publicOrigin || ops.attendancePublicOriginHint || 'Not configured'}
+          </div>
+          <div>
+            <small>Last successful health check</small>
+            {rt.lastHealthyAt ? stamp(rt.lastHealthyAt) : 'Not verified yet'}
+          </div>
+          <div>
+            <small>Mobile attendance readiness</small>
+            {attReady ? 'Ready (WhatsApp links active)' : 'Unavailable'}
+          </div>
+        </div>
+        <div className="buttons" style={{ marginTop: 10, marginBottom: 10 }}>
+          <Button
+            type="button"
+            disabled={busy}
+            onClick={() =>
+              postOps('/attendance-runtime/check', {}, 'Verified mobile attendance gateway & tunnel status.')
+            }
+          >
+            <RefreshCw size={14} /> Check tunnel health
+          </Button>
+        </div>
+        {!attReady ? (
+          <Notice bad={Boolean(rt.lastError)}>
+            {rt.lastError ||
+              'ATTENDANCE_PUBLIC_ORIGIN is not set or the public tunnel is unreachable.'}{' '}
+            Office settings and manual attendance exceptions work locally; for live mobile GPS links in
+            development run <code>npm run dev:attendance</code>, or set a stable public HTTPS origin in
+            production.
           </Notice>
         ) : (
           <Notice>
-            Public HTTPS attendance origin active: {ops.attendancePublicOriginHint}
-            {/trycloudflare\.com/i.test(ops.attendancePublicOriginHint || '')
-              ? ' (Temporary Quick Tunnel URL — update ATTENDANCE_PUBLIC_ORIGIN and restart the backend if the tunnel restarts).'
+            Mobile GPS verification links are active via {rt.publicOrigin || ops.attendancePublicOriginHint}.
+            {rt.mode === 'quick-tunnel'
+              ? ' Quick Tunnel URLs are managed automatically by npm run dev:attendance.'
               : ''}
           </Notice>
         )}

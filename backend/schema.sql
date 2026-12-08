@@ -306,6 +306,7 @@ CREATE TABLE IF NOT EXISTS payment_settings (
   link_expiry_days INT UNSIGNED NOT NULL DEFAULT 7,
   auto_attach_payment_link TINYINT(1) NOT NULL DEFAULT 1,
   auto_acknowledge_payment TINYINT(1) NOT NULL DEFAULT 1,
+  default_invoice_environment VARCHAR(16) NOT NULL DEFAULT 'live',
   connection_status VARCHAR(40) NOT NULL DEFAULT 'Not configured',
   last_verified_at DATETIME NULL,
   last_webhook_at DATETIME NULL,

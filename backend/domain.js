@@ -75,7 +75,7 @@ export const invoiceSchema = z
     total: money,
     opening_paid: money,
     notes: z.string().trim().max(3000).default(''),
-    is_test: z.boolean().default(false),
+    is_test: z.boolean().optional(),
     currency: z.literal('INR').default('INR'),
     confirmed: z.literal(true),
     document_id: z.number().int().positive().optional(),

@@ -33,6 +33,7 @@ export const INTERNAL_FIELDS = [
   'opening_paid',
   'currency',
   'notes',
+  'is_test',
 ]
 
 const CORE_FIELDS = ['number', 'buyer', 'email', 'issued', 'due', 'total', 'opening_paid']
@@ -50,6 +51,7 @@ const FIELD_LABELS = {
   opening_paid: 'opening paid amount',
   currency: 'currency',
   notes: 'notes',
+  is_test: 'test mode',
 }
 
 const ALIAS_GROUPS = {
@@ -163,6 +165,7 @@ const ALIAS_GROUPS = {
   ],
   currency: ['currency', 'curr', 'currency code'],
   notes: ['notes', 'note', 'remarks', 'remark', 'description', 'memo'],
+  is_test: ['is_test', 'test mode', 'test_mode', 'environment', 'invoice environment', 'invoice_environment'],
 }
 
 const ALIAS_TO_FIELD = new Map()
@@ -715,6 +718,12 @@ function mapZodIssueMessage(issue) {
   }
 }
 
+export function normalizeIsTestValue(raw) {
+  if (raw === true || raw === 1) return true
+  const s = String(raw ?? '').trim().toLowerCase()
+  return ['true', 'yes', '1', 'y', 'test', 'test mode', 'test_mode', 'sandbox'].includes(s)
+}
+
 export function validateSingleRecord(rawRec, { hasOutstandingColumn = false } = {}) {
   const errors = { ...(rawRec.parseErrors || {}) }
   const warnings = [...(rawRec.parseWarnings || [])]
@@ -743,6 +752,7 @@ export function validateSingleRecord(rawRec, { hasOutstandingColumn = false } = 
     : String(rawRec.opening_paid).trim()
   const currency = String(rawRec.currency ?? 'INR').trim().toUpperCase() || 'INR'
   const notes = String(rawRec.notes ?? '').trim().slice(0, 3000)
+  const is_test = normalizeIsTestValue(rawRec.is_test)
 
   if (!errors.number && !number) {
     errors.number = 'Invoice number is missing. Please enter the invoice number.'
@@ -827,6 +837,7 @@ export function validateSingleRecord(rawRec, { hasOutstandingColumn = false } = 
       opening_paid: normalizedPaid,
       currency,
       notes,
+      is_test,
       confirmed: true,
     })
     if (!zCheck.success) {
@@ -858,6 +869,7 @@ export function validateSingleRecord(rawRec, { hasOutstandingColumn = false } = 
     opening_paid_confirmed: openingPaidConfirmed,
     currency,
     notes,
+    is_test,
     outstanding,
     errors,
     warnings,
@@ -1092,6 +1104,8 @@ function buildRecordFromMappedRow({
       raw.phone = normalizePhoneNumber(rawPhone)
     } else if (field === 'whatsapp_consent') {
       raw.whatsapp_consent = /^(true|yes|1|y|consented)$/i.test(String(chosen.value || '').trim())
+    } else if (field === 'is_test') {
+      raw.is_test = normalizeIsTestValue(chosen.value)
     } else if (field === 'preferred_channel') {
       const ch = String(chosen.value || '').trim().toLowerCase()
       raw.preferred_channel =
@@ -1580,6 +1594,7 @@ export async function extractPdfRecords(buffer, filename, fileId, documentId) {
       opening_paid_confirmed: paidRes.status === 'ok',
       currency: currRes.value,
       notes: String(item.notes || '').trim(),
+      is_test: false,
       parseErrors,
       parseWarnings,
     }

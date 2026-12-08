@@ -117,6 +117,19 @@ export async function saveWorkers(b, rows, id) {
     return { count: rows.length }
   })
 }
+export async function deleteWorker(b, id) {
+  return tx(async (db) => {
+    const worker = await one(
+      'SELECT id, name, code FROM workforce_workers WHERE business_id=? AND id=?',
+      [b, id],
+      db,
+    )
+    requireThat(worker, 404, 'Worker not found.')
+    await query('DELETE FROM workforce_workers WHERE business_id=? AND id=?', [b, id], db)
+    await log(db, b, `Deleted worker ${worker.name} (${worker.code}).`)
+    return { deleted: true, id: worker.id, summary: `Deleted worker ${worker.name}.` }
+  })
+}
 export async function campaign(db, s, v, rule = 'explicit', optional = false) {
   const b = s.business_id
   const previous = await one(

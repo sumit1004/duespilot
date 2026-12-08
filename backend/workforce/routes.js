@@ -21,6 +21,7 @@ import {
   settings,
   workers,
   saveWorkers,
+  deleteWorker,
   message,
   campaign,
   pay,
@@ -50,6 +51,7 @@ import {
   getSessionQr,
   initSession,
   disconnectSession,
+  resetSession,
 } from './whatsappWeb.js'
 const api = Router(),
   upload = multer({
@@ -228,6 +230,9 @@ api.patch('/workers/:id', async (req, res) =>
   res.json(
     await saveWorkers(req.b, [req.body], z.coerce.number().int().positive().parse(req.params.id)),
   ),
+)
+api.delete('/workers/:id', async (req, res) =>
+  res.json(await deleteWorker(req.b, z.coerce.number().int().positive().parse(req.params.id))),
 )
 api.get('/template', (_req, res) => res.attachment('DuesPilot workers.xlsx').send(templateFile()))
 api.post('/preview', upload, async (req, res) => {
@@ -439,10 +444,17 @@ api.post('/deliveries/:id/retry', async (req, res) => {
   const out = await retryFailedRecipient(req.b, id)
   res.json({ ok: true, ...out })
 })
+async function settleWhatsAppInit(promise, businessId, settleMs = 250) {
+  await Promise.race([
+    Promise.resolve(promise).catch(() => {}),
+    new Promise((resolve) => setTimeout(resolve, settleMs)),
+  ])
+  return getSessionStatus(businessId)
+}
 api.post('/whatsapp/connect', async (req, res) => {
   if (!req.body || !Object.hasOwn(req.body, 'phone_id')) {
     await settings(req.b)
-    const wa = await initSession(req.b)
+    const wa = await settleWhatsAppInit(initSession(req.b), req.b)
     return res.json({ ok: true, whatsapp: wa })
   }
   const body = z
@@ -510,6 +522,11 @@ api.post('/whatsapp/connect', async (req, res) => {
     ).catch(() => {})
     throw err
   }
+})
+api.post('/whatsapp/reset', async (req, res) => {
+  await settings(req.b)
+  const wa = await settleWhatsAppInit(resetSession(req.b), req.b)
+  res.json({ ok: true, whatsapp: wa })
 })
 api.post('/whatsapp/reconnect', async (req, res) => {
   const existing = await settings(req.b)

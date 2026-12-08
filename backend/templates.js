@@ -10,7 +10,7 @@ function testDisclosure(isTest, hi = false) {
   if (!isTest) return ''
   return hi
     ? 'नोट: यह Razorpay Test Mode लेनदेन है। कोई वास्तविक राशि नहीं काटी जाएगी।'
-    : 'Note: This transaction uses Razorpay Test Mode. No real money will be deducted or collected.'
+    : 'Razorpay Test Mode — No real money will be deducted.'
 }
 
 export function renderEmailTemplate(templateKey, ctx = {}) {
