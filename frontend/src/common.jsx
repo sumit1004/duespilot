@@ -2,6 +2,7 @@ import React, { createContext, useContext, useEffect, useState, useCallback, use
 import { Link } from 'react-router-dom'
 import { LoaderCircle, X, Inbox, ArrowUpRight } from 'lucide-react'
 let token = ''
+let workspaceZone='Asia/Kolkata'
 export async function api(path, method = 'GET', data) {
   const form = data instanceof FormData
   const r = await fetch('/api' + path, {
@@ -16,6 +17,8 @@ export async function api(path, method = 'GET', data) {
     .json()
     .catch(() => ({ error: 'The API is unavailable. Start the backend and check the database.' }))
   if (!r.ok || result.error) throw Error(result.error || 'Request failed.')
+  if(result.user?.timezone)workspaceZone=result.user.timezone
+  if(path==='/workforce'&&result.settings?.timezone)workspaceZone=result.settings.timezone
   if (result.csrf) token = result.csrf
   return result
 }
@@ -35,10 +38,14 @@ export const day = (s) =>
         year: 'numeric',
       })
     : '—'
-export const stamp = (s) =>
+export const friendly=v=>({agent_error:'AI request failed',invoice_edited:'Invoice updated',task_assignment:'Task assigned',NeedsReview:'Needs review'}[v]||String(v||'').replaceAll('_',' ').replace(/^./,c=>c.toUpperCase()))
+export const localStamp=s=>s?day(s)+' · '+new Date(s.replace(' ','T')).toLocaleTimeString('en-IN',{hour:'numeric',minute:'2-digit',hour12:true}):'—'
+const utcDate=s=>new Date(s.replace(' ','T')+(/Z$|[+-]\d\d:\d\d$/.test(s)?'':'Z'))
+export const workspaceDay=s=>s?utcDate(s).toLocaleDateString('en-CA',{timeZone:workspaceZone}):''
+export const stamp = (s,zone=workspaceZone) =>
   s
-    ? new Date(s.replace(' ', 'T') + 'Z').toLocaleString('en-IN', {
-        timeZone: 'Asia/Kolkata',
+    ? utcDate(s).toLocaleString('en-IN', {
+        timeZone: zone,year:'numeric',
         day: 'numeric',
         month: 'short',
         hour: 'numeric',
@@ -57,6 +64,7 @@ export function useData(path, poll = false) {
     [error, err] = useState(''),
     nonce = useRef(0)
   const refresh = useCallback(async () => {
+    if(!path)return
     const n = ++nonce.current
     try {
       const v = await api(path)
@@ -72,7 +80,7 @@ export function useData(path, poll = false) {
     set(null)
     err('')
     refresh()
-    const id = poll
+    const id = path && poll
       ? setInterval(() => {
           if (!document.hidden) refresh()
         }, 15000)

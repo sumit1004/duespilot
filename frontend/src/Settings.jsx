@@ -22,10 +22,10 @@ import {
 import { PageHead, useData, Load, api, Field, Button, Notice, Badge, useApp, Modal } from './common'
 import './workforce.css'
 
-export function Settings() {
+export function Settings({category}) {
   const { data: s, error, refresh } = useData('/settings', true),
-    { data: wf, refresh: refreshWf } = useData('/workforce', true),
-    { data: ops, refresh: refreshOps } = useData('/operations', true),
+    { data: wf, refresh: refreshWf } = useData(['general','integrations','automation'].includes(category)?'/workforce':null),
+    { data: ops, refresh: refreshOps } = useData(['attendance','owner','reports'].includes(category)?'/operations':null),
     { setUser, notify } = useApp(),
     nav = useNavigate(),
     [test, setTest] = useState(null),
@@ -38,6 +38,15 @@ export function Settings() {
     [opsNotice, setOpsNotice] = useState(''),
     [err, setErr] = useState(''),
     [busy, wait] = useState(false)
+  const dirty=React.useRef(new Set())
+  useEffect(()=>{
+   function change(e){if(e.target.form?.closest('.dp-settings'))dirty.current.add(e.target.form)}
+   function leave(e){if(dirty.current.size){e.preventDefault();e.returnValue=''}}
+   function navigate(e){if(dirty.current.size&&e.target.closest('a[href]')&&!confirm('Discard unsaved settings changes?')){e.preventDefault();e.stopPropagation()}}
+   function submitted(e){dirty.current.delete(e.target)}
+   document.addEventListener('change',change);document.addEventListener('submit',submitted,true);window.addEventListener('beforeunload',leave);document.addEventListener('click',navigate,true)
+   return ()=>{document.removeEventListener('change',change);document.removeEventListener('submit',submitted,true);window.removeEventListener('beforeunload',leave);document.removeEventListener('click',navigate,true)}
+  },[])
   if (!s) return <Load error={error} refresh={refresh} />
 
   async function refreshAll() {
@@ -50,10 +59,9 @@ export function Settings() {
     setErr('')
     try {
       await api('/settings', 'PATCH', {
-        ...f,
-        active: f.active === 'on',
-        interval_days: Number(f.interval_days),
-        max_reminders: Number(f.max_reminders),
+        name:f.name??s.name,tone:f.tone??s.tone,language:f.language??s.language,
+        active:category==='automation'?f.active==='on':!!s.active,
+        interval_days:Number(f.interval_days??s.interval_days),max_reminders:Number(f.max_reminders??s.max_reminders),
       })
       setUser((await api('/auth/me')).user)
       await refresh()
@@ -82,52 +90,13 @@ export function Settings() {
   }
   return (
     <>
-      <PageHead eyebrow="System" title="Centralized settings">
-        Manage general business settings, WhatsApp connection, Gmail, Gemini AI, Razorpay, automation, attendance, owner commands and reports.
-      </PageHead>
-      <div className="settings-jump-links">
-        {[
-          ['#general', 'General'],
-          ['#whatsapp', 'WhatsApp'],
-          ['#gmail', 'Gmail'],
-          ['#ai', 'Gemini AI'],
-          ['#razorpay', 'Razorpay'],
-          ['#recovery', 'Recovery'],
-          ['#workforce', 'Workforce'],
-          ['#attendance', 'Attendance'],
-          ['#owner-commands', 'Owner commands'],
-          ['#reports', 'Daily reports'],
-        ].map(([href, label]) => (
-          <a key={href} className="btn" href={href}>
-            {label}
-          </a>
-        ))}
-      </div>
-      <Notice bad>{err}</Notice>
+<div className="dp-settings"><PageHead title={{general:'General settings',integrations:'Integrations',automation:'Automation',attendance:'Attendance settings',owner:'Owner access',reports:'Report settings',account:'Account'}[category]}/>      <Notice bad>{err}</Notice>
       <Notice>{opsNotice}</Notice>
-      <form id="general" className="card" onSubmit={save}>
+{category==='general'&&<>      <form id="general" className="card" onSubmit={save}>
         <h2>Business & communication</h2>
         <div className="formgrid">
           <Field label="Business name" name="name" defaultValue={s.name} required maxLength={150} />
           <Field label="Workspace ID" value={s.business_id} readOnly />
-          <Field
-            label="Reminder interval (days)"
-            name="interval_days"
-            type="number"
-            min="1"
-            max="90"
-            defaultValue={s.interval_days}
-            required
-          />
-          <Field
-            label="Maximum reminders"
-            name="max_reminders"
-            type="number"
-            min="1"
-            max="10"
-            defaultValue={s.max_reminders}
-            required
-          />
           <Field label="Communication tone">
             <select name="tone" defaultValue={s.tone}>
               {['Professional', 'Friendly', 'Firm'].map((x) => (
@@ -142,16 +111,13 @@ export function Settings() {
             </select>
           </Field>
         </div>
-        <label className="check">
-          <input type="checkbox" name="active" defaultChecked={s.active} />
-          Recovery assistant active
-        </label>
         <button className="btn primary" disabled={busy}>
           <Save size={16} />
           Save settings
         </button>
       </form>
-      <WhatsAppSettingsCard
+{wf&&<form className="card" onSubmit={async e=>{e.preventDefault();try{await api('/workforce/settings','PATCH',{timezone:new FormData(e.currentTarget).get('timezone')});await refreshWf();notify('Timezone saved.')}catch(ex){setErr(ex.message)}}}><Field label="Workspace timezone" name="timezone" defaultValue={wf.settings.timezone} required/><button className="btn">Save timezone</button></form>}</>}
+{category==='integrations'&&<>      <WhatsAppSettingsCard
         initialWa={wf?.whatsapp || s.whatsapp}
         refresh={refreshAll}
         notify={notify}
@@ -225,9 +191,6 @@ export function Settings() {
           </Notice>
         )}
       </section>
-      <div id="recovery">
-        <AutopilotSettingsCard s={s} busy={busy} wait={wait} setErr={setErr} refresh={refreshAll} notify={notify} />
-      </div>
       <div id="ai">
         <AiEngineCard ai={s.aiEngine} busy={aiBusy} setBusy={setAiBusy} setErr={setErr} refresh={refreshAll} notify={notify} />
       </div>
@@ -242,6 +205,38 @@ export function Settings() {
           onOpenGuide={() => setPayGuide(true)}
         />
       </div>
+      {payGuide && <RazorpaySetupModal p={s.payment} onClose={() => setPayGuide(false)} />}
+</>}
+{category==='automation'&&<>      <div id="recovery">
+        <AutopilotSettingsCard s={s} busy={busy} wait={wait} setErr={setErr} refresh={refreshAll} notify={notify} />
+      </div>
+<form className="card" onSubmit={save}><h2>Recovery schedule</h2><div className="formgrid">          <Field
+            label="Reminder interval (days)"
+            name="interval_days"
+            type="number"
+            min="1"
+            max="90"
+            defaultValue={s.interval_days}
+            required
+          />
+          <Field
+            label="Maximum reminders"
+            name="max_reminders"
+            type="number"
+            min="1"
+            max="10"
+            defaultValue={s.max_reminders}
+            required
+          />
+</div>        <label className="check">
+          <input type="checkbox" name="active" defaultChecked={s.active} />
+          Recovery assistant active
+        </label>
+        <button className="btn primary" disabled={busy}>
+          <Save size={16} />
+          Save settings
+        </button>
+      </form>
       <WorkforceAutomationSettingsCard
         wf={wf}
         busy={wfBusy}
@@ -250,7 +245,8 @@ export function Settings() {
         refresh={refreshAll}
         notify={notify}
       />
-      <OperationsSettingsCards
+</>}
+{['attendance','owner','reports'].includes(category)&&      <OperationsSettingsCards category={category}
         ops={ops}
         busy={opsBusy}
         setBusy={setOpsBusy}
@@ -259,8 +255,7 @@ export function Settings() {
         refresh={refreshAll}
         notify={notify}
       />
-      {payGuide && <RazorpaySetupModal p={s.payment} onClose={() => setPayGuide(false)} />}
-      {!s.demo && (
+}{category==='account'&&<>      {!s.demo && (
         <form className="card" onSubmit={change}>
           <h2>Change password</h2>
           <div className="formgrid">
@@ -299,7 +294,7 @@ export function Settings() {
           Log out
         </Button>
       </div>
-    </>
+</>}</div>    </>
   )
 }
 
@@ -411,7 +406,7 @@ function AiEngineCard({ ai, busy, setBusy, setErr, refresh, notify }) {
           <Badge>{ai.connectionStatus}</Badge>
         </div>
       </div>
-      <div className="factgrid">
+      <details><summary>Advanced diagnostics</summary><div className="factgrid">
         <div>
           <small>Configured provider</small>
           {ai.provider}
@@ -452,7 +447,7 @@ function AiEngineCard({ ai, busy, setBusy, setErr, refresh, notify }) {
           {ai.lastSuccessAt || 'None yet'}
         </div>
       </div>
-      <Notice bad>{ai.lastError}</Notice>
+      </details><Notice bad>{ai.lastError}</Notice>
       <div className="buttons">
         <Button
           type="button"
@@ -953,24 +948,12 @@ function WorkforceAutomationSettingsCard({ wf, busy, setBusy, setErr, refresh, n
             <option value="email">Gmail</option>
           </select>
         </Field>
-        <form
-          key={ws.timezone}
-          onSubmit={(e) => {
-            e.preventDefault()
-            patchWf({ timezone: new FormData(e.currentTarget).get('timezone') })
-          }}
-        >
-          <Field label="Workspace timezone" name="timezone" required defaultValue={ws.timezone} />
-          <Button type="submit" disabled={busy}>
-            Save timezone
-          </Button>
-        </form>
       </div>
     </section>
   )
 }
 
-function OperationsSettingsCards({ ops, busy, setBusy, setErr, setNotice, refresh, notify }) {
+function OperationsSettingsCards({ category,ops, busy, setBusy, setErr, setNotice, refresh, notify }) {
   if (!ops) return null
   async function postOps(path, body, okMsg) {
     setBusy(true)
@@ -990,7 +973,7 @@ function OperationsSettingsCards({ ops, busy, setBusy, setErr, setNotice, refres
   }
   return (
     <>
-      <section id="attendance" className="card">
+      {category==='attendance'&&<section id="attendance" className="card">
         <div className="split">
           <h2>
             <MapPin size={18} /> Attendance configuration
@@ -1021,7 +1004,15 @@ function OperationsSettingsCards({ ops, busy, setBusy, setErr, setNotice, refres
         >
           <div className="formgrid">
             <Field label="Office name" name="office" required defaultValue={ops.config?.office ?? ''} />
-            <Field label="Latitude" name="lat" type="number" step="any" required defaultValue={ops.config?.lat ?? ''} />
+            <Button onClick={async e=>{
+const f=e.currentTarget.form
+if(!navigator.geolocation)throw Error('Location is unavailable in this browser.')
+const pos=await new Promise((ok,no)=>navigator.geolocation.getCurrentPosition(ok,no,{enableHighAccuracy:true,timeout:20000}))
+f.elements.lat.value=pos.coords.latitude
+f.elements.lng.value=pos.coords.longitude
+f.dispatchEvent(new Event('input',{bubbles:true}))
+}}>Use my current location</Button>
+<Field label="Latitude" name="lat" type="number" step="any" required defaultValue={ops.config?.lat ?? ''} />
             <Field label="Longitude" name="lng" type="number" step="any" required defaultValue={ops.config?.lng ?? ''} />
             <Field label="Allowed radius (m)" name="radius" type="number" min="10" max="5000" required defaultValue={ops.config?.radius ?? 100} />
             <Field label="Maximum uncertainty (m)" name="accuracy" type="number" min="1" max="200" required defaultValue={ops.config?.accuracy ?? 50} />
@@ -1060,9 +1051,9 @@ function OperationsSettingsCards({ ops, busy, setBusy, setErr, setNotice, refres
             Save attendance policy
           </Button>
         </form>
-      </section>
+      </section>}
 
-      <section id="owner-commands" className="card">
+      {category==='owner'&&<section id="owner-commands" className="card">
         <div className="split">
           <h2>
             <Smartphone size={18} /> Owner WhatsApp commands
@@ -1097,16 +1088,16 @@ function OperationsSettingsCards({ ops, busy, setBusy, setErr, setNotice, refres
                 type="button"
                 kind="quiet danger"
                 disabled={busy}
-                onClick={() => postOps('/owner', { phone: '' }, 'Owner WhatsApp access revoked.')}
+                onClick={() => confirm('Revoke WhatsApp command access?') && postOps('/owner', { phone: '' }, 'Owner WhatsApp access revoked.')}
               >
                 Revoke authorization
               </Button>
             )}
           </div>
         </form>
-      </section>
+      </section>}
 
-      <section id="reports" className="card">
+      {category==='reports'&&<section id="reports" className="card">
         <div className="split">
           <h2>
             <FileBarChart2 size={18} /> Daily business reports
@@ -1153,7 +1144,8 @@ function OperationsSettingsCards({ ops, busy, setBusy, setErr, setNotice, refres
             Save report preferences
           </Button>
         </form>
-      </section>
+      </section>}
     </>
   )
 }
+

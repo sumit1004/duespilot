@@ -109,3 +109,17 @@ The configured database reported duespilot on MySQL port 3306. The connection us
   - `npm run test:browser` passed Playwright Chromium E2E across all 15 sidebar routes (`Overview`, `AI Copilot`, `Invoices`, `Inbox`, `Recovery`, `Workers`, `Tasks`, `Attendance`, `Payroll`, `Notifications`, `Automation`, `Cash Flow`, `Reports`, `Agent Activity`, `Settings`), direct URL reload + browser back/forward navigation, relocated `WhatsApp Connection` in Settings (removed from Workforce), mobile `390x844` zero horizontal overflow, and `0` console/page errors (`Browser PASS`).
   - `npm run test:mail` verified live Gmail `SMTP Connected` and `IMAP Connected`.
 - **Blocked / manual live items:** Live mobile GPS capture against a phone requires a public HTTPS hostname configured in `ATTENDANCE_PUBLIC_ORIGIN` (unavailable on `localhost` HTTP). Live WhatsApp Web round-trip messaging was previously linked on `+919229923377` (`"Sumit"`), and end-to-end external phone interaction requires live replies from authorized buyer/worker/owner phones.
+
+
+## UI redesign & full verification (latest check)
+
+- **6-Item Primary Rail, Grouped Section Tabs & Responsive Polish:** Consolidated navigation (`frontend/src/Workspace.jsx`, `main.jsx`, `design.css`) into `Overview`, `Receivables` (`Invoices`, `Inbox`, `Recovery`), `Workforce` (`Workers`, `Tasks`, `Attendance`, `Payroll`, `Notifications`), `AI Copilot`, `Business Insights` (`Cash Flow`, `Reports`, `Impact`, `Activity`), and `Settings` (`General`, `Integrations`, `Automation`, `Attendance`, `Owner Access`, `Reports`, `Account`), with responsive `<dialog>` mobile drawer, unified KPI strip, `timezone` in `/api/auth/me` (`backend/auth.js`), `PATCH /api/workforce/reminders/:id` optimistic concurrency (`backend/workforce/routes.js`), and toolbar/grid form sizing fixes (`design.css`).
+- **Final post-edit test & build results (`duespilot_ui_qa`, `duespilot_test` & live checks):**
+  - `npm test`: **31 of 31** unit tests passed (`0` failures).
+  - `npm run build`: compiled `frontend/dist` cleanly (`892ms`, `0` errors).
+  - `npm run db:init` (`duespilot_test`): schema ready (`MySQL port: 3306`).
+  - `npm run test:integration` (`duespilot_ui_qa`): **43 of 43** integration tests passed across all 8 suites (`0` failures), with parallel-load polling/lifecycle resilience in `tests/whatsapp-recovery.integration.js` and `tests/workforce.integration.js`.
+  - `npm run test:browser` (`duespilot_ui_qa`): `Browser PASS` (`0` errors).
+  - `node tests/ui-redesign.js after` (`duespilot_ui_qa`): verified all 21 routes, 6 `.dp-nav` links, active link count `=== 1`, browser back/forward/reload, and zero horizontal overflow at `1440`, `1280`, `1024`, `768`, and `390`px.
+  - `npm run test:mail`: verified `SMTP Connected` and `IMAP Connected`.
+  - Live `duespilot` Workspace 1 remained intact (`DP-LIVE-2003`, `outstanding = 0.00`, `test_verified = 65000.00`, `wa_web_status = 'connected'`, `1` worker) with backend (`127.0.0.1:5000/health/ready`) and Vite (`127.0.0.1:5173/`) both returning HTTP `200`.

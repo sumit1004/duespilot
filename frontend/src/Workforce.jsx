@@ -1,3 +1,4 @@
+import { stamp,day,localStamp } from './common'
 import React, { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { Upload, Send, Wallet, Plus, Power, MessageCircle, Paperclip, X } from 'lucide-react'
@@ -573,24 +574,14 @@ export function Workforce({ section = 'workers' }) {
   const { data: d, error, refresh } = useData(path, true),
     { notify } = useApp(),
     nav = useNavigate(),
-    [tab, go] = useState(section || 'workers'),
-    [modal, set] = useState(''),
-    [row, select] = useState(null),
-    [find, search] = useState(''),
-    [instruction, type] = useState('')
-  useEffect(() => {
-    go(section || 'workers')
-  }, [section])
-  useEffect(() => {
-    if (!d?.deliveries?.some((x) => ['Queued', 'Processing'].includes(x.state))) return
-    const timer = setInterval(() => {
-      refresh().catch(() => {})
-    }, 2500)
-    return () => clearInterval(timer)
-  }, [d?.deliveries, refresh])
+    tab=section,
+    [month,setMonth]=useState(''),[active,setActive]=useState('all'),
+    [modal,set]=useState(()=>{const v=new URLSearchParams(location.search).get('create');return ['worker','compose'].includes(v)?v:''}),
+    [row,select]=useState(null),[find,search]=useState('')
   if (!d) return <Load error={error} refresh={refresh} />
   const close = () => {
       set('')
+      if(location.search.includes('create=')){const params=new URLSearchParams(location.search);params.delete('create');nav({search:params.toString()},{replace:true})}
       select(null)
     },
     save = async (p, method, v) => {
@@ -603,92 +594,17 @@ export function Workforce({ section = 'workers' }) {
       select(w)
       set(name)
     }
-  const toggle = (k, val) => save('/settings', 'PATCH', { [k]: val })
-  const campaigns = d.campaigns || []
-  return (
-    <div className="wf-page">
-      <PageHead
-        title="Workforce"
-        action={
-          <Button kind="primary" onClick={() => open('worker')}>
-            <Plus size={16} />
-            Add worker
-          </Button>
-        }
-      >
-        Workers, notifications and salary records for {d.period}.
-      </PageHead>
-      <Notice bad>{error}</Notice>
-      <div className="metrics wf-metrics">
-        <div>
-          <span>Workers</span>
-          <strong>{d.metrics.total}</strong>
-          <small className="wf-metric-sub">Active workers: {d.metrics.active}</small>
-        </div>
-        <div>
-          <span>Configured monthly expense</span>
-          <strong>{fmt(d.metrics.expense)}</strong>
-          <small className="wf-metric-sub">Active worker salaries</small>
-        </div>
-        <div>
-          <span>Generated payroll ({d.period})</span>
-          <strong>{d.metrics.payrollGenerated ? fmt(d.metrics.generated) : 'Not generated'}</strong>
-          <small className="wf-metric-sub">
-            {d.metrics.payrollGenerated
-              ? `${d.metrics.generatedCount} record(s) created`
-              : `Upcoming ungenerated: ${fmt(d.metrics.upcoming)}`}
-          </small>
-        </div>
-        <div>
-          <span>Verified paid</span>
-          <strong>{fmt(d.metrics.paid)}</strong>
-          <small className="wf-metric-sub">Verified salary receipts</small>
-        </div>
-        <div>
-          <span>Pending generated payroll</span>
-          <strong>{fmt(d.metrics.pending)}</strong>
-          <small className="wf-metric-sub">
-            {d.metrics.payrollGenerated ? 'Generated balance unpaid' : 'Generate payroll to track dues'}
-          </small>
-        </div>
-        <div>
-          <span>Scheduled reminders</span>
-          <strong>{d.metrics.scheduled}</strong>
-          <small className="wf-metric-sub">
-            WhatsApp: {d.whatsapp?.connected ? 'Connected' : 'Disconnected'}
-          </small>
-        </div>
-      </div>
-      <div className="buttons">
-        <Button onClick={() => open('import')}>
-          <Upload size={15} />
-          Import Excel
-        </Button>
-        <Button onClick={() => open('compose')}>
-          <Send size={15} />
-          Send notification
-        </Button>
-        <Button onClick={() => go('payments')}>
-          <Wallet size={15} />
-          View payments
-        </Button>
-      </div>
-      <nav className="tabs wf-tabs" aria-label="Workforce sections">
-        {Object.entries(labels).map(([k, t]) => (
-          <button
-            key={k}
-            aria-current={tab === k ? 'page' : undefined}
-            className={tab === k ? 'sel' : ''}
-            onClick={() => go(k)}
-          >
-            {t}
-          </button>
-        ))}
-      </nav>
-      {['tasks','attendance'].includes(tab)&&<OperationsTab tab={tab} workers={d.workers}/>}
+const campaigns=d.campaigns||[]
+ const period=month||d.period
+ const ledger=d.ledger.filter(p=>p.period===period),payments=d.payments.filter(p=>p.period===period)
+ const total=k=>ledger.reduce((n,p)=>n+BigInt(p[k]),0n)
+ return (<div className="wf-page"><Notice bad>{error}</Notice>
+ {tab==='workers'&&<><PageHead title="Workers" action={<div className="buttons"><Button onClick={()=>open('import')}><Upload size={16}/>Import Excel</Button><Button kind="primary" onClick={()=>open('worker')}><Plus size={16}/>Add worker</Button></div>}>{d.metrics.active} active · {d.metrics.total} total</PageHead></>}
+ {tab==='payments'&&<><PageHead title="Payroll" action={<input aria-label="Salary month" type="month" value={period} onChange={e=>setMonth(e.target.value)}/>}/><div className="metrics">{[['Configured monthly expense',fmt(d.metrics.expense)],['Generated payroll',ledger.length?fmt(total('amount')):'Not generated'],['Verified payments',fmt(total('paid'))],['Pending generated payroll',fmt(total('amount')-total('paid'))]].map(([l,v])=><div key={l}><span>{l}</span><strong>{v}</strong></div>)}</div></>}
+       {['tasks','attendance'].includes(tab)&&<OperationsTab tab={tab} workers={d.workers}/>}
       {tab === 'workers' && (
         <section className="card tablecard">
-          <div className="toolbar">
+          <div className="toolbar"><select aria-label="Worker status" value={active} onChange={e=>setActive(e.target.value)}><option value="all">All workers</option><option value="active">Active</option><option value="inactive">Inactive</option></select>
             <input
               aria-label="Search workers"
               placeholder="Search name, worker ID or department"
@@ -706,7 +622,7 @@ export function Workforce({ section = 'workers' }) {
                 </tr>
               </thead>
               <tbody>
-                {d.workers
+                {d.workers.filter(w=>active==='all'||!!w.active===(active==='active'))
                   .filter((w) =>
                     (w.code + ' ' + w.name + ' ' + w.department)
                       .toLowerCase()
@@ -717,7 +633,7 @@ export function Workforce({ section = 'workers' }) {
                       <td>
                         {w.name}
                         <small>
-                          {w.code} · {w.designation}
+                          {w.code} · {w.designation} <Link className="textlink" to={'/app/workforce/tasks?worker='+w.id}>Tasks</Link>
                         </small>
                       </td>
                       <td>{w.department || '—'}</td>
@@ -748,56 +664,24 @@ export function Workforce({ section = 'workers' }) {
           {!d.workers.length && <Empty>Add your first worker or import a spreadsheet.</Empty>}
         </section>
       )}
-      {tab === 'notifications' && (
-        <>
-          <section className="card">
-            <div className="wf-conn-head">
-              <div className="wf-wa-head">
-                <span className="wf-wa-icon">
-                  <MessageCircle size={18} />
+
+ {tab==='notifications'&&<><PageHead title="Notifications" action={<div className="buttons"><Button onClick={()=>open('schedule')}>Create reminder</Button><Button kind="primary" onClick={()=>open('compose')}><Send size={16}/>Send Notification</Button></div>}>
+ Shared WhatsApp Connection · {d.whatsapp?.connected?'Connected':'Disconnected'} · <Link className="textlink" to="/app/settings#whatsapp">Manage WhatsApp connection</Link></PageHead>
+ <details className="card"><summary>Scheduled reminders ({d.reminders.length})</summary>            {d.reminders.map((r) => (
+              <div className="listrow" key={r.id}>
+                <span>
+                  {r.spec.title}
+                  <small>
+                    {localStamp(r.next_local)} · {d.settings.timezone} · {r.frequency}
+                  </small>
                 </span>
-                <div>
-                  <strong>Shared WhatsApp Connection</strong>{' '}
-                  <span className={'wf-pill ' + (d.whatsapp?.connected ? 'ok' : 'warn')}>
-                    {d.whatsapp?.connected ? 'Connected' : 'Disconnected'}
-                  </span>
-                  <div>
-                    <small>
-                      {d.whatsapp?.connected
-                        ? `${d.whatsapp.accountName || 'Linked'} ${d.whatsapp.phoneNumber || ''} · Shared across Worker Notifications & Buyer Recovery.`
-                        : 'Connect your workspace WhatsApp Web session in Settings to send automatic notifications.'}
-                    </small>
-                  </div>
-                </div>
+                <Button onClick={()=>open('editReminder',r)}>Edit schedule</Button>
+                <Button onClick={() => confirm('Cancel this reminder?') && save('/reminders/' + r.id + '/cancel', 'POST', {})}>
+                  Cancel
+                </Button>
               </div>
-              <Link className="btn" to="/app/settings#whatsapp">
-                {d.whatsapp?.connected ? 'Manage in Settings' : 'Settings → WhatsApp Connection'}
-              </Link>
-            </div>
-          </section>
-          <div className="buttons" style={{ marginBottom: 16 }}>
-            <Button kind="primary" onClick={() => open('compose')}>
-              <Send size={15} />
-              Send Notification
-            </Button>
-          </div>
-          <section className="card">
-            <h2>Notification history</h2>
-            {campaigns.length ? (
-              campaigns.map((c) => (
-                <div className="wf-campaign" key={c.id}>
-                  <div className="wf-conn-head">
-                    <div>
-                      <strong>{c.title}</strong>
-                      <div>
-                        <small>
-                          {channels[c.channel] || c.channel} ·{' '}
-                          {String(c.created_at || c.run_at || '').slice(0, 19).replace('T', ' ')} UTC
-                          {c.rule_name && c.rule_name !== 'explicit' ? ` · Rule: ${c.rule_name}` : ''}
-                        </small>
-                      </div>
-                    </div>
-                  </div>
+))}</details>
+ <section className="card"><h2>Notification history</h2>{campaigns.length?campaigns.map(c=><details className="dp-campaign" key={c.id}><summary><strong>{c.title}</strong><span>{channels[c.channel]||c.channel} · {c.counts.selected} recipients</span><span>{stamp(c.created_at||c.run_at,d.settings.timezone)}</span><span>{[...new Set(c.recipients.map(r=>r.state))].join(', ')}</span></summary>
                   <div className="wf-campaign-msg">{c.body}</div>
                   {c.attachment && (
                     <div className="wf-att-chip" style={{ marginBottom: 8 }}>
@@ -841,7 +725,7 @@ export function Workforce({ section = 'workers' }) {
                           </strong>
                           <small>
                             {j.destination}
-                            {j.provider_id ? ` · ID: ${j.provider_id}` : ''}
+                            {j.provider_id&&<details><summary>Provider details</summary>{j.provider_id}</details>}
                           </small>
                           {j.detail && <small>{j.detail}</small>}
                         </div>
@@ -853,7 +737,7 @@ export function Workforce({ section = 'workers' }) {
                             </Button>
                           )}
                           {['Queued', 'Scheduled', 'Paused'].includes(j.state) && (
-                            <Button onClick={() => save('/deliveries/' + j.id + '/cancel', 'POST', {})}>
+                            <Button onClick={() => confirm('Cancel this delivery?') && save('/deliveries/' + j.id + '/cancel', 'POST', {})}>
                               Cancel
                             </Button>
                           )}
@@ -861,21 +745,14 @@ export function Workforce({ section = 'workers' }) {
                       </div>
                     ))}
                   </div>
-                </div>
-              ))
-            ) : (
-              <Empty>No notifications yet.</Empty>
-            )}
-          </section>
-        </>
-      )}
-      {tab === 'payments' && (
+</details>):<Empty>No notifications yet.</Empty>}</section></>}
+       {tab === 'payments' && (
         <section className="card">
           <div className="split">
-            <h2>Monthly payroll ({d.period})</h2>
+            <h2>Salary records · {period}</h2>
             <Button onClick={() => save('/payroll', 'POST', {})}>Generate this month</Button>
           </div>
-          {!d.metrics.payrollGenerated ? (
+          {period!==d.period?null:!d.metrics.payrollGenerated ? (
             <Notice>
               Payroll for {d.period} has not been generated yet. Configured active salaries total{' '}
               {fmt(d.metrics.expense)}. Click <strong>Generate this month</strong> to create salary
@@ -902,14 +779,14 @@ export function Workforce({ section = 'workers' }) {
                 </tr>
               </thead>
               <tbody>
-                {d.ledger.map((p) => (
+                {ledger.map((p) => (
                   <tr key={p.id}>
                     <td>{p.name}</td>
                     <td>{p.period}</td>
                     <td>{fmt(p.amount)}</td>
                     <td>{fmt(p.paid)}</td>
                     <td>{fmt(BigInt(p.amount) - BigInt(p.paid))}</td>
-                    <td>{p.due}</td>
+                    <td>{day(p.due)}</td>
                     <td>{p.paid == p.amount ? 'Paid' : Number(p.paid) ? 'Partial' : 'Pending'}</td>
                     <td>
                       <Button disabled={p.paid == p.amount} onClick={() => open('payment', p)}>
@@ -921,16 +798,16 @@ export function Workforce({ section = 'workers' }) {
               </tbody>
             </table>
           </div>
-          {!d.ledger.length && <Empty>Generate payroll after adding worker salaries.</Empty>}
-          {d.payments.length > 0 && (
+          {!ledger.length && <Empty>Generate payroll after adding worker salaries.</Empty>}
+          {payments.length > 0 && (
             <>
               <h3>Verified salary payments</h3>
-              {d.payments.map((p) => (
+              {payments.map((p) => (
                 <div className="listrow" key={p.id}>
                   <span>
                     {p.name} · {fmt(p.amount)}
                     <small>
-                      {p.received} · {p.period} · {p.reference}
+                      {day(p.received)} · {p.period} · {p.reference}
                     </small>
                   </span>
                 </div>
@@ -939,108 +816,13 @@ export function Workforce({ section = 'workers' }) {
           )}
         </section>
       )}
-      {tab === 'automation' && (
-        <>
-          <section className="card">
-            <div className="split">
-              <h2>Workforce Autopilot</h2>
-              <Button onClick={() => toggle('paused', !d.settings.paused)}>
-                <Power size={15} />
-                {d.settings.paused ? 'Release emergency pause' : 'Emergency pause'}
-              </Button>
-            </div>
-            {Object.entries(rules).map(([k, l]) => (
-              <div className="listrow" key={k}>
-                <span>{l}</span>
-                <Button aria-pressed={!!d.settings[k]} onClick={() => toggle(k, !d.settings[k])}>
-                  {d.settings[k] ? 'On' : 'Off'}
-                </Button>
-              </div>
-            ))}
-            <Field label="Default communication channel">
-              <select
-                value={Object.hasOwn(selectableChannels, d.settings.channel) ? d.settings.channel : 'whatsapp_web'}
-                onChange={(e) =>
-                  toggle('channel', e.target.value).catch((ex) => notify(ex.message, true))
-                }
-              >
-                {Object.entries(selectableChannels).map(([k, l]) => (
-                  <option key={k} value={k}>
-                    {l}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <form
-              key={d.settings.timezone}
-              onSubmit={(e) => {
-                e.preventDefault()
-                toggle('timezone', new FormData(e.currentTarget).get('timezone')).catch((ex) =>
-                  notify(ex.message, true),
-                )
-              }}
-            >
-              <Field
-                label="Workspace timezone"
-                name="timezone"
-                required
-                defaultValue={d.settings.timezone}
-              />
-              <button className="btn" type="submit">
-                Save timezone
-              </button>
-            </form>
-          </section>
-          <section className="card">
-            <div className="split">
-              <h2>Scheduled reminders</h2>
-              <Button onClick={() => open('schedule')}>Create reminder</Button>
-            </div>
-            {d.reminders.map((r) => (
-              <div className="listrow" key={r.id}>
-                <span>
-                  {r.spec.title}
-                  <small>
-                    {r.next_local.replace('T', ' ')} · {d.settings.timezone} · {r.frequency}
-                  </small>
-                </span>
-                <Button onClick={() => save('/reminders/' + r.id + '/cancel', 'POST', {})}>
-                  Cancel
-                </Button>
-              </div>
-            ))}
-          </section>
-          <section className="card">
-            <h2>Workforce assistant</h2>
-            <Field label="Owner instruction">
-              <input
-                value={instruction}
-                onChange={(e) => type(e.target.value)}
-                placeholder="Show this month’s pending salaries"
-              />
-            </Field>
-            <Button
-              disabled={!instruction.trim()}
-              onClick={async () => {
-                await save('/assistant', 'POST', { instruction, key: crypto.randomUUID() })
-                type('')
-              }}
-            >
-              Run instruction
-            </Button>
-          </section>
-        </>
-      )}
-      <details className="card">
-        <summary>Recent workforce activity</summary>
-        {d.activity.map((a, i) => (
-          <div className="listrow" key={i}>
-            <span>{a.description}</span>
-            <small>{a.created_at} UTC</small>
-          </div>
-        ))}
-        {!d.activity.length && <Empty>No activity yet.</Empty>}
-      </details>
+      {modal==='editReminder'&&<Modal title="Edit reminder schedule" onClose={close}>
+        <form onSubmit={async e=>{e.preventDefault();const form=e.currentTarget;const data=Object.fromEntries(new FormData(form));const button=form.querySelector('button');button.disabled=true;try{await save('/reminders/'+row.id,'PATCH',{...data,previous:row.next_local,previousFrequency:row.frequency});close()}catch(ex){notify(ex.message,true)}finally{button.disabled=false}}}>
+          <Field label={'Next run · '+d.settings.timezone} type="datetime-local" name="at" defaultValue={row.next_local} required/>
+          <Field label="Repeat"><select name="frequency" defaultValue={row.frequency}>{['once','daily','weekly','monthly'].map(x=><option key={x}>{x}</option>)}</select></Field>
+          <button type="submit" className="btn primary">Save schedule</button>
+        </form>
+      </Modal>}
       {modal === 'worker' && <WorkerEditor {...{ d, row, save, close }} />}
       {modal === 'import' && <Importer {...{ d, save, close }} />}
       {['compose', 'schedule'].includes(modal) && (
@@ -1054,3 +836,4 @@ export function Workforce({ section = 'workers' }) {
     </div>
   )
 }
+

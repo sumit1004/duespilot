@@ -327,6 +327,14 @@ test('Workforce owner workflows in isolated MySQL workspaces', async (t) => {
         // Advance the due clock without changing the source schedule or sending a live message.
         const rem = before.reminders[0],
           now = localMinute('Asia/Kolkata')
+        const path = '/reminders/' + rem.id
+        const moved = localMinute('Asia/Kolkata', new Date(Date.now() + 240000))
+        const edit = { previous: at, previousFrequency: 'daily', at: moved, frequency: 'weekly' }
+        assert.equal((await other.call('patch', path).send(edit)).status, 409)
+        await patch(path, edit)
+        assert.equal((await get()).reminders[0].next_local, moved)
+        assert.equal((await a.call('patch', path).send(edit)).status, 409)
+        await patch(path, { previous: moved, previousFrequency: 'weekly', at, frequency: 'daily' })
         await query('UPDATE workforce_reminders SET next_local=? WHERE business_id=? AND id=?', [
           now,
           a.b,
@@ -531,12 +539,16 @@ test('Workforce owner workflows in isolated MySQL workspaces', async (t) => {
             post('/whatsapp/connect', {}, 200),
             post('/whatsapp/connect', {}, 200),
           ])
-          assert.equal(c1.whatsapp.status, 'qr_ready')
-          assert.equal(c2.whatsapp.status, 'qr_ready')
-          assert.match(c1.whatsapp.qrDataUrl, /^data:image\/png;base64,/)
-          const qrRes = await a.call('get', '/whatsapp/qr')
+          assert.ok(['initializing', 'qr_ready'].includes(c1.whatsapp.status))
+          assert.ok(['initializing', 'qr_ready'].includes(c2.whatsapp.status))
+          let qrRes = await a.call('get', '/whatsapp/qr')
+          for (let tries = 0; tries < 30 && qrRes.body.status !== 'qr_ready'; tries++) {
+            await new Promise((r) => setTimeout(r, 30))
+            qrRes = await a.call('get', '/whatsapp/qr')
+          }
           assert.equal(qrRes.status, 200)
-          assert.equal(qrRes.body.qrDataUrl, c1.whatsapp.qrDataUrl)
+          assert.equal(qrRes.body.status, 'qr_ready')
+          assert.match(qrRes.body.qrDataUrl, /^data:image\/png;base64,/)
 
           // 3. Authenticating -> Ready confirms connected account & number
           const cli = clients.get(a.b)

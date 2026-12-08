@@ -46,7 +46,7 @@ try {
   await page.getByRole('button', { name: 'Create workspace' }).click()
   await page.getByRole('heading', { name: 'Welcome, Browser' }).waitFor()
 
-  await page.getByRole('link', { name: 'Workers', exact: true }).click()
+  await page.getByRole('link', { name: 'Workforce', exact: true }).click()
   await page.getByRole('button', { name: 'Import Excel' }).click()
   const workerBook=XLSX.utils.book_new()
   XLSX.utils.book_append_sheet(workerBook,XLSX.utils.aoa_to_sheet([
@@ -70,12 +70,12 @@ try {
   await manualRow.getByRole('button',{name:'Reactivate'}).waitFor()
   await page.getByRole('link', { name: 'Notifications', exact: true }).click()
   assert.equal(await page.getByRole('heading', { name: 'Connect WhatsApp' }).count(), 0)
-  await page.getByText('Shared WhatsApp Connection').waitFor()
+  await page.getByText(/Shared WhatsApp Connection/).first().waitFor()
   await page.getByRole('link', { name: /WhatsApp Connection/i }).waitFor()
   await page.getByRole('button', { name: 'Send Notification', exact: true }).click()
   await page.getByLabel('Attachment').waitFor()
   await page.getByText(/WhatsApp is disconnected/i).waitFor()
-  await page.getByRole('button', { name: 'Close', exact: true }).click().catch(() => page.keyboard.press('Escape'))
+  await page.getByRole('button', { name: 'Close dialog', exact: true }).click().catch(() => page.keyboard.press('Escape'))
   await page.setViewportSize({ width: 390, height: 844 })
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), JSON.stringify(await page.locator('body *').evaluateAll(nodes => nodes.filter(n => n.getBoundingClientRect().right > innerWidth + 1).slice(0, 12).map(n => [n.tagName, n.className, Math.ceil(n.getBoundingClientRect().right)]))))
   await page.setViewportSize({ width: 1440, height: 1000 })
@@ -83,29 +83,19 @@ try {
   await page.getByRole('button', { name: 'Generate this month' }).click()
   await page.getByRole('button', { name: 'Record payment' }).first().waitFor()
   assert.equal(await page.getByRole('button', { name: 'Record payment' }).count(), 6)
-  await page.getByRole('link', { name: 'Automation', exact: true }).click()
+  const visit=async name=>page.getByRole('link',{name,exact:true}).click()
+  await visit('AI Copilot')
   await page.getByLabel('Owner instruction').fill("Show this month's pending salaries")
   await page.getByRole('button', { name: 'Run instruction' }).click()
   await page.getByText(/Pending salaries this month: INR 740.70/).waitFor()
-  for (const [navName, headingRe] of [
-    ['AI Copilot', /Central AI Copilot/i],
-    ['Recovery', /Recovery workspace/i],
-    ['Tasks', /Tasks/i],
-    ['Attendance', /Smart Attendance/i],
-    ['Cash Flow', /Cash Flow Intelligence/i],
-    ['Reports', /Business Impact Dashboard/i],
-    ['Agent Activity', /Live Agent Activity/i],
-  ]) {
-    await page.getByRole('link', { name: navName, exact: true }).click()
-    await page.getByRole('heading', { name: headingRe }).first().waitFor()
+  for(const [parent,tab,title] of [['Receivables','Recovery','Recovery'],['Workforce','Tasks','Tasks'],['Workforce','Attendance','Attendance'],['Business Insights','Cash Flow','Cash Flow'],['Business Insights','Reports','Reports'],['Business Insights','Impact','Impact'],['Business Insights','Activity','Activity']]) {
+    await visit(parent)
+    await page.locator('.dp-tabs').getByRole('link',{name:tab,exact:true}).click()
+    await page.getByRole('heading',{name:title,exact:true}).first().waitFor()
   }
-  await page.goto(origin + '/app/overview')
-  await page.getByRole('heading', { name: /Receivables/i }).waitFor()
-  await page.getByRole('heading', { name: /Workforce & Payroll/i }).waitFor()
-  await page.getByRole('heading', { name: /Tasks & Attendance/i }).waitFor()
-  await page.getByRole('heading', { name: /Cash Flow & Impact/i }).waitFor()
-  await page.screenshot({ path: 'test-results/overview.png' })
-  await page.getByRole('link', { name: 'Invoices', exact: true }).click()
+  await visit('Overview')
+  for(const label of ['Outstanding payments','Pending payroll','Active workers','Open tasks'])await page.locator('.dp-kpis').getByText(label).waitFor()
+  await visit('Receivables')
   await page.getByRole('button', { name: 'Add Invoice', exact: true }).click()
   await page.getByRole('heading', { name: 'Upload invoices' }).waitFor()
   await page.getByRole('button', { name: 'Enter invoice manually' }).click()
@@ -140,19 +130,18 @@ try {
   await page.getByRole('link', { name: 'Inbox', exact: true }).click()
   await page.getByRole('group', { name: 'Filter inbox channel' }).getByRole('button', { name: 'WhatsApp', exact: true }).waitFor()
   await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Settings', exact: true }).click()
-  await page.getByRole('heading', { name: 'Centralized settings' }).waitFor()
-  await page.getByRole('heading', { name: 'WhatsApp Connection' }).waitFor()
-  await page.getByRole('heading', { name: /Workforce automation/i }).waitFor()
-  await page.getByRole('heading', { name: /Attendance configuration/i }).waitFor()
-  await page.getByRole('heading', { name: /Owner WhatsApp commands/i }).waitFor()
-  await page.getByRole('heading', { name: /Daily business reports/i }).waitFor()
+  await page.getByRole('heading',{name:'General settings'}).waitFor()
+  for(const [category,heading] of [['Integrations','WhatsApp Connection'],['Automation',/Workforce automation/i],['Attendance',/Attendance configuration/i],['Owner Access',/Owner WhatsApp commands/i],['Reports',/Daily business reports/i]]){
+    await page.locator('.dp-tabs').getByRole('link',{name:category,exact:true}).click()
+    await page.getByRole('heading',{name:heading}).waitFor()
+  }
   await page.screenshot({ path: 'test-results/settings.png' })
   await page.goto(origin + '/app/reports')
-  await page.getByRole('heading', { name: /Business Impact Dashboard/i }).waitFor()
+  await page.getByRole('heading',{name:'Daily Business Report',exact:true}).waitFor()
   await page.reload()
   await page.getByRole('heading', { name: /Daily Business Report/i }).waitFor()
   await page.goBack()
-  await page.getByRole('heading', { name: 'Centralized settings' }).waitFor()
+  await visit('General')
   await page.getByLabel('Email language').selectOption('Hindi')
   await page.getByRole('button', { name: 'Save settings' }).click()
   await page.getByText('Workspace preferences saved.').waitFor()
@@ -222,7 +211,7 @@ try {
   await page.getByRole('button', { name: 'Import 3 invoices' }).click()
   await page.getByText('Imported 3 invoices.', { exact: true }).waitFor()
   await page.getByRole('button', { name: 'Done' }).click()
-  await page.getByRole('link', { name: 'Invoices', exact: true }).click()
+  await visit('Receivables')
   await page.getByText('E2E-XLSX-1').waitFor()
   await page.getByText('E2E-CSV-1').waitFor()
   await page.getByText('E2E-PDF-1').waitFor()
@@ -233,7 +222,7 @@ try {
 
   // Verify delete chat, clear all chats, and delete uploaded invoices workflows in browser
   await page.setViewportSize({ width: 1440, height: 1000 })
-  await page.getByRole('link', { name: 'Invoices', exact: true }).click()
+  await visit('Receivables')
   await page.getByRole('link', { name: 'E2E-PDF-1', exact: true }).click()
   await page.getByRole('tab', { name: /Payments/ }).click()
   await page.getByText('Online payment collection').waitFor()
@@ -259,12 +248,13 @@ try {
   await page.getByText('Manual override').waitFor()
 
   await page.getByRole('link', { name: 'Inbox', exact: true }).click()
+  await page.getByLabel('Conversation actions').click()
   await page.getByRole('button', { name: 'Delete chat' }).click()
   await page.getByRole('dialog').getByRole('button', { name: 'Delete chat' }).click()
   await page.getByText('Your invoice conversations appear here.').waitFor()
 
   // Delete one invoice row, then delete all remaining invoices
-  await page.getByRole('link', { name: 'Invoices', exact: true }).click()
+  await visit('Receivables')
   await page.getByRole('button', { name: 'Delete E2E-CSV-1' }).click()
   await page.getByRole('dialog').getByRole('button', { name: 'Delete invoice' }).click()
   await page.getByText('Deleted invoice E2E-CSV-1.').waitFor()
@@ -273,9 +263,11 @@ try {
   await page.getByText('Your workspace is empty. Add your first invoice to get started.').waitFor()
   await page.getByRole('link', { name: 'Overview', exact: true }).click()
   await page.getByText('₹0').first().waitFor()
-  await page.getByText('Razorpay recovered:').waitFor()
-  await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Settings', exact: true }).click()
+  await page.getByText(/Verified live collections/).waitFor()
+  await visit('Settings')
+  await visit('Automation')
   await page.getByText('Recovery Autopilot mode').waitFor()
+  await visit('Integrations')
   await page.getByText('AI Engine & optimization').waitFor()
   await page.getByText('Online payment collection (Razorpay)').waitFor()
   await page.getByText('Payment gateway not connected', { exact: true }).first().waitFor()
@@ -408,3 +400,4 @@ try {
   if (signupEmail) await query('DELETE FROM users WHERE email=?', [signupEmail])
   await pool.end()
 }
+

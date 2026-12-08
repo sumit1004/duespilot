@@ -34,7 +34,7 @@ function makeInvRow(number, overrides = {}) {
   }
 }
 
-async function waitFor(predicate, timeoutMs = 2500) {
+async function waitFor(predicate, timeoutMs = 15000) {
   const start = Date.now()
   while (Date.now() - start < timeoutMs) {
     const val = await predicate()

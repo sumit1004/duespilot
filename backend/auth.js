@@ -38,9 +38,10 @@ async function signIn(req, owner) {
 async function profile(req) {
   if (!req.session.user) return { user: null, csrf: req.session.csrf }
   const u = await one(
-    'SELECT u.id,u.name,u.email,b.id business_id,b.name business,b.demo FROM users u JOIN businesses b ON b.user_id=u.id WHERE u.id=? AND b.id=? AND b.demo=0',
+    'SELECT u.id,u.name,u.email,b.id business_id,b.name business,b.demo,w.timezone FROM users u JOIN businesses b ON b.user_id=u.id LEFT JOIN workforce_settings w ON w.business_id=b.id WHERE u.id=? AND b.id=? AND b.demo=0',
     [req.session.user, req.session.b],
   )
+  if (u) u.timezone ||= env.APP_TIMEZONE || 'Asia/Kolkata'
   return { user: u || null, csrf: req.session.csrf }
 }
 function addAllowedOrigin(origins, rawUrl) {

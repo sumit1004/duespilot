@@ -1,3 +1,4 @@
+import {friendly,workspaceDay,stamp,inr,day,localStamp} from './common'
 import React, { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api, useData, Load, Button, Field, Notice, PageHead, Badge, Empty } from './common'
@@ -36,7 +37,7 @@ export function OperationsTab({ tab, workers }) {
   const { data: d, error, refresh } = useData(endpoint, true),
     [search, find] = useState(''),
     [status, filter] = useState(''),
-    [worker, select] = useState(''),
+    [worker, select] = useState(()=>new URLSearchParams(location.search).get('worker')||''),
     [period, setPeriod] = useState(''),
     [requestKey, setKey] = useState(() => crypto.randomUUID())
   if (!d) return <Load error={error} refresh={refresh} />
@@ -50,14 +51,14 @@ export function OperationsTab({ tab, workers }) {
       <>
         <section className="card">
           <div className="split">
-            <h2>Smart Attendance</h2>
+            <h1>Attendance</h1>
             <Link className="btn" to="/app/settings#attendance">
               Configure in Settings
             </Link>
           </div>
           {!d.attendancePublicOriginConfigured && (
             <Notice>
-              ATTENDANCE_PUBLIC_ORIGIN is missing or not set to an HTTPS URL. Manual attendance configuration, leave/remote exceptions, and CSV export work locally; live phone GPS links require a public HTTPS origin.
+              Phone location checks need a public HTTPS address. You can still record exceptions and export attendance.
             </Notice>
           )}
           <div className="metrics" style={{ marginTop: 12 }}>
@@ -81,104 +82,7 @@ export function OperationsTab({ tab, workers }) {
               </strong>
             </div>
           </div>
-          <p>
-            Workers send “check in” or “check out” via the shared WhatsApp session, complete a short-lived single location check, and confirm from their registered WhatsApp chat. This provides location-assisted evidence (never continuous tracking, never anti-spoof guarantees, and never automatic salary deduction).
-          </p>
-          <Form
-            label="Save office location"
-            submit={(f) =>
-              save('/office', {
-                office: f.get('office'),
-                ...Object.fromEntries(
-                  ['lat', 'lng', 'radius', 'accuracy'].map((k) => [k, Number(f.get(k))]),
-                ),
-              })
-            }
-          >
-            <Button
-              onClick={async (e) => {
-                const form = e.currentTarget.form
-                const p = await new Promise((ok, no) =>
-                  navigator.geolocation.getCurrentPosition(ok, no, {
-                    enableHighAccuracy: true,
-                    timeout: 20000,
-                  }),
-                )
-                form.elements.lat.value = p.coords.latitude.toFixed(6)
-                form.elements.lng.value = p.coords.longitude.toFixed(6)
-              }}
-            >
-              Use my current location
-            </Button>
-            <div className="formgrid">
-              {[
-                ['office', 'Office name'],
-                ['lat', 'Latitude'],
-                ['lng', 'Longitude'],
-                ['radius', 'Allowed radius (m)'],
-                ['accuracy', 'Maximum uncertainty (m)'],
-              ].map(([k, l]) => (
-                <Field
-                  key={k}
-                  label={l}
-                  name={k}
-                  required
-                  defaultValue={d.config[k] ?? ''}
-                  type={k === 'office' ? 'text' : 'number'}
-                  step="any"
-                />
-              ))}
-            </div>
-          </Form>
-        </section>
-        <section className="card">
-          <details>
-            <summary>Attendance policy</summary>
-            <Form
-              label="Save policy"
-              submit={(f) =>
-                save('/attendance-settings', {
-                  enabled: f.has('enabled'),
-                  checkin: f.get('start'),
-                  checkout: f.get('end'),
-                  retention: Number(f.get('days')),
-                })
-              }
-            >
-              <label>
-                <input
-                  name="enabled"
-                  type="checkbox"
-                  defaultChecked={!!d.attendancePolicy.enabled}
-                />
-                Enable attendance
-              </label>
-              <Field
-                label="Expected check-in"
-                type="time"
-                name="start"
-                defaultValue={d.attendancePolicy.checkin.slice(0, 5)}
-                required
-              />
-              <Field
-                label="Expected check-out"
-                type="time"
-                name="end"
-                defaultValue={d.attendancePolicy.checkout.slice(0, 5)}
-                required
-              />
-              <Field
-                label="Location record retention (days)"
-                type="number"
-                min="7"
-                max="730"
-                name="days"
-                defaultValue={d.attendancePolicy.retention_days}
-                required
-              />
-            </Form>
-          </details>
-          <details>
+</section><section className="card">          <details>
             <summary>Record attendance exception</summary>
             <Form
               label="Record exception"
@@ -213,33 +117,7 @@ export function OperationsTab({ tab, workers }) {
           </details>
           <h2>Recorded attendance</h2>
           <a href="/api/operations/attendance.csv">Export attendance CSV</a>
-          <Field
-            label="Filter by day or month"
-            value={period}
-            placeholder="YYYY-MM or YYYY-MM-DD"
-            onChange={(e) => setPeriod(e.target.value)}
-          />
-          <p>
-            {workers.filter((w) => w.active).length} active workers ·{' '}
-            {
-              new Set(
-                d.attendance
-                  .filter((a) => a.local_day === d.cash.day && a.action === 'in')
-                  .map((a) => a.worker_id),
-              ).size
-            }{' '}
-            workers checked in today ·{' '}
-            {
-              workers.filter(
-                (w) =>
-                  w.active &&
-                  !d.attendance.some(
-                    (a) => a.worker_id === w.id && a.action === 'in' && a.local_day === d.cash.day,
-                  ),
-              ).length
-            }{' '}
-            without a recorded check-in
-          </p>
+<div className="toolbar"><Field label="Day" type="date" value={period.length===10?period:''} onChange={e=>setPeriod(e.target.value)}/><Field label="Month" type="month" value={period.slice(0,7)} onChange={e=>setPeriod(e.target.value)}/><Button onClick={()=>setPeriod('')}>All dates</Button></div>
           {d.exceptions
             .filter((a) => a.day.startsWith(period))
             .map((a) => (
@@ -251,7 +129,7 @@ export function OperationsTab({ tab, workers }) {
             .filter((a) => a.local_day.startsWith(period))
             .map((a, i) => (
               <p key={i}>
-                {a.name} · Check-{a.action} · {a.confirmed} UTC · {Math.round(a.distance_m)} m from
+                {a.name} · Check-{a.action} · {stamp(a.confirmed)} · {Math.round(a.distance_m)} m from
                 office, accuracy ±{Math.round(a.accuracy_m)} m{' '}
                 {a.duration != null ? ' · ' + a.duration + ' minutes reported' : ''}
               </p>
@@ -264,19 +142,8 @@ export function OperationsTab({ tab, workers }) {
   return (
     <>
       <section className="card">
-        <h2>Tasks</h2>
-        <p>
-          {d.tasks.filter(open).length} active ·{' '}
-          {d.tasks.filter((t) => open(t) && t.deadline < d.now).length} overdue
-        </p>
-        <p>
-          {['Assigned', 'In Progress', 'Submitted', 'Completed']
-            .map((s) => s + ' ' + d.tasks.filter((t) => t.state === s).length)
-            .join(' · ')}
-        </p>
-        <details>
-          <summary>Assign task</summary>
-          <Form
+<div className="split"><h1>Tasks</h1><Button kind="primary" onClick={()=>document.getElementById('assignment').showModal()}>Assign task</Button></div><div className="metrics dp-task-counts">{['Open','In Progress','Submitted','Completed','Overdue'].map(k=><div key={k}><span>{k}</span><strong>{d.tasks.filter(t=>k==='Open'?open(t):k==='Overdue'?open(t)&&t.deadline<d.now:t.state===k).length}</strong></div>)}</div>
+ <dialog id="assignment" aria-label="Assign task" ref={el=>{if(el&&!el.open&&new URLSearchParams(location.search).get('create')==='task'){el.showModal();const url=new URL(location.href);url.searchParams.delete('create');history.replaceState(history.state,'',url)}}}><div className="split"><h2>Assign task</h2><button className="icon" aria-label="Close assignment" onClick={()=>document.querySelector('#assignment').close()}>×</button></div>          <Form
             label="Assign task"
             submit={async (f) => {
               const file = f.get('file')
@@ -334,8 +201,7 @@ export function OperationsTab({ tab, workers }) {
               Deadline reminder
             </label>
           </Form>
-        </details>
-      </section>
+</dialog>      </section>
       <section className="card">
         <div className="toolbar">
           <input
@@ -389,7 +255,7 @@ export function OperationsTab({ tab, workers }) {
               </summary>
               <p>{t.description}</p>
               <p>
-                {t.priority} · Due {t.deadline} · {t.progress}%
+                {t.priority} · Due {localStamp(t.deadline)} · {t.progress}%
               </p>
               {[
                 ['original', t.attachment_id],
@@ -494,17 +360,15 @@ const COPILOT_EXAMPLES = [
   'Show open tasks',
 ]
 
-export function Business({ section = 'copilot' }) {
-  const { data: d, error, refresh } = useData(endpoint, true),
-    [tab, select] = useState(SECTION_TABS[section] || 'Copilot'),
-    [copilotText, setCopilotText] = useState(() => new URLSearchParams(location.search).get('q') || ''),
-    [copilotStatus, setCopilotStatus] = useState(null),
-    [copilotBusy, setCopilotBusy] = useState(false),
-    [activityModule, setActivityModule] = useState('All'),
+
+export function Business({section}){
+ if(section==='copilot')return <Copilot/>
+ return <Insights section={section}/>
+}
+function Insights({section}){
+ const tab=section==='impact'?'Impact':SECTION_TABS[section],
+ {data:d,error,refresh}=useData(endpoint,true),
     [reportFeedback, setReportFeedback] = useState('')
-  useEffect(() => {
-    select(SECTION_TABS[section] || 'Copilot')
-  }, [section])
   if (!d) return <Load error={error} refresh={refresh} />
   const save = async (p, v) => {
       const r = await api(endpoint + p, 'POST', v)
@@ -513,99 +377,10 @@ export function Business({ section = 'copilot' }) {
     },
     c = d.cash
 
-  async function submitCopilot(e) {
-    e.preventDefault()
-    if (!copilotText.trim() || copilotBusy) return
-    setCopilotBusy(true)
-    try {
-      const r = await save('/copilot', {
-        instruction: copilotText.trim(),
-        key: crypto.randomUUID(),
-      })
-      setCopilotStatus({ status: r.status || 'Completed', summary: r.summary })
-    } catch (ex) {
-      setCopilotStatus({ status: 'Failed', summary: ex.message })
-    } finally {
-      setCopilotBusy(false)
-    }
-  }
-
-  const unifiedRows = d.unifiedActivity || []
-  const filteredActivity = unifiedRows.filter(
-    (r) => activityModule === 'All' || r.module === activityModule,
-  )
-
-  return (
-    <>
-      <PageHead eyebrow="Business" title={tab === 'Copilot' ? 'Central AI Copilot' : tab}>
-        Actual workspace intelligence, cash projections, scheduled reports, and persisted activity logs.
-      </PageHead>
-      <nav className="tabs">
-        {['Copilot', 'Cash flow', 'Reports', 'Activity'].map((t) => (
-          <button key={t} className={t === tab ? 'sel' : ''} onClick={() => select(t)}>
-            {t}
-          </button>
-        ))}
-      </nav>
-      {tab === 'Copilot' && (
-        <>
-          <section className="card">
-            <div className="split">
-              <h2>Central AI Copilot</h2>
-              <Badge>English · Hindi · Hinglish</Badge>
-            </div>
-            <p>
-              Executes authorized workspace actions across receivables, workers, tasks, attendance, payroll, cash flow, and reports. Routine commands run deterministically at zero AI quota cost.
-            </p>
-            <div className="copilot-chips">
-              {COPILOT_EXAMPLES.map((ex) => (
-                <button key={ex} type="button" onClick={() => setCopilotText(ex)}>
-                  {ex}
-                </button>
-              ))}
-            </div>
-            <form onSubmit={submitCopilot}>
-              <Field label="Owner instruction">
-                <textarea
-                  required
-                  value={copilotText}
-                  onChange={(e) => setCopilotText(e.target.value)}
-                  placeholder="Example: Rahul ko sales report ka task assign karo, Aaj business ka status batao, Pending invoices dikhao"
-                />
-              </Field>
-              <Button type="submit" kind="primary" disabled={copilotBusy || !copilotText.trim()}>
-                {copilotBusy ? 'Running...' : 'Run instruction'}
-              </Button>
-            </form>
-            {copilotStatus && (
-              <div className="copilot-inline-result" style={{ marginTop: 14 }}>
-                <div className="split">
-                  <strong>Latest execution</strong>
-                  <Badge>{copilotStatus.status}</Badge>
-                </div>
-                <p className="pre" style={{ marginTop: 8 }}>{copilotStatus.summary}</p>
-              </div>
-            )}
-          </section>
-          <section className="card">
-            <div className="split">
-              <h2>Owner WhatsApp commands</h2>
-              <Link className="btn" to="/app/settings#owner-commands">
-                Manage in Settings
-              </Link>
-            </div>
-            <p>
-              {d.config.owner
-                ? `Verified owner number ${d.config.owner}. Send COPILOT followed by any instruction via WhatsApp.`
-                : 'No verified owner WhatsApp number linked yet.'}
-            </p>
-          </section>
-        </>
-      )}
-      {tab === 'Cash flow' && (
+return <><PageHead title={tab==='Cash flow'?'Cash Flow':tab}/><Notice bad>{error}</Notice>      {tab === 'Cash flow' && (
         <section className="card">
           <div className="split">
-            <h2>Cash Flow Intelligence (Month-End Forecast)</h2>
+            <h2>Month-end forecast</h2>
             <Badge>Excludes Razorpay Test Mode</Badge>
           </div>
           {c.projected && String(c.projected).startsWith('-') && (
@@ -615,7 +390,7 @@ export function Business({ section = 'copilot' }) {
           )}
           {c.stale && (
             <Notice>
-              Cash snapshot is dated {c.snapshotDate}. Update it before relying on this forecast.
+              Cash snapshot is dated {day(c.snapshotDate)}. Update it before relying on this forecast.
             </Notice>
           )}
           <div className="metrics">
@@ -631,12 +406,12 @@ export function Business({ section = 'copilot' }) {
             ].map(([l, v]) => (
               <div key={l}>
                 <span>{l}</span>
-                <strong>{v === null ? 'Unknown' : '₹' + v}</strong>
+                <strong>{v === null ? 'Unknown' : inr(v)}</strong>
               </div>
             ))}
           </div>
           <p>
-            Exact integer paise arithmetic only (never estimated by AI). Razorpay Test Mode transactions are strictly excluded from business cash. Conservative balance assumes zero collections; Expected balance adds capped open commitments due this month.
+            The conservative balance assumes zero collections. The expected balance adds eligible payment promises due this month. The potential balance assumes all currently due amounts are collected.
           </p>
           <Form label="Save cash entry" submit={(f) => save('/cash', Object.fromEntries(f))}>
             <Field label="Entry type">
@@ -667,8 +442,8 @@ export function Business({ section = 'copilot' }) {
           {c.priorities.length ? (
             c.priorities.map((i) => (
               <p key={i.id}>
-                <Link to={'/app/invoices/' + i.id}>{i.number}</Link> · {i.buyer} · ₹{i.outstanding} · due{' '}
-                {i.due} {i.disputed ? '· Dispute under review' : ''}{' '}
+                <Link to={'/app/invoices/' + i.id}>{i.number}</Link> · {i.buyer} · {inr(i.outstanding)} · due{' '}
+                {day(i.due)} {i.disputed ? '· Dispute under review' : ''}{' '}
                 {i.paused ? '· Recovery paused' : ''} · Promised INR {i.expected} ·{' '}
                 <a href={'/api/invoices/' + i.id + '/evidence'}>Evidence PDF</a>
               </p>
@@ -678,26 +453,9 @@ export function Business({ section = 'copilot' }) {
           )}
         </section>
       )}
-      {tab === 'Reports' && (
-        <>
-          <section className="card">
-            <div className="split">
-              <h2>Business Impact Dashboard</h2>
-              <Link className="btn" to="/app/settings#reports">
-                Daily schedule in Settings
-              </Link>
-            </div>
-            <ImpactEstimate data={d.impact} />
-            <div className="metrics">
-              {Object.entries(d.impact).map(([k, v]) => (
-                <div key={k}>
-                  <span>{k}</span>
-                  <strong>{v}</strong>
-                </div>
-              ))}
-            </div>
-          </section>
-          <section className="card">
+
+{tab==='Impact'&&<Impact data={d.impact}/>}
+{tab==='Reports'&&(<>          <section className="card">
             <div className="split">
               <h2>Daily Business Report</h2>
               <div className="buttons">
@@ -708,7 +466,7 @@ export function Business({ section = 'copilot' }) {
                     setReportFeedback(r.summary || 'Generated.')
                   }}
                 >
-                  Generate Report Now
+                  Generate report
                 </Button>
                 <a className="btn" href="/api/operations/report.pdf">
                   Download PDF
@@ -732,14 +490,14 @@ export function Business({ section = 'copilot' }) {
               </div>
             </div>
             <Notice>{reportFeedback}</Notice>
-            <p style={{ whiteSpace: 'pre-line', marginTop: 12 }}>{d.report}</p>
+            <Link className="textlink" to="/app/settings/reports">Delivery schedule</Link><Report data={d}/>
             <h3>Report delivery history</h3>
             {d.reportsHistory?.length ? (
               <div className="scrolltable">
                 <table>
                   <thead>
                     <tr>
-                      {['Created (UTC)', 'Channel', 'Destination', 'Status', 'PDF'].map((h) => (
+                      {['Created', 'Channel', 'Destination', 'Status', 'PDF'].map((h) => (
                         <th key={h}>{h}</th>
                       ))}
                     </tr>
@@ -747,7 +505,7 @@ export function Business({ section = 'copilot' }) {
                   <tbody>
                     {d.reportsHistory.map((r) => (
                       <tr key={r.id}>
-                        <td>{r.created_at}</td>
+                        <td>{stamp(r.created_at)}</td>
                         <td>{r.channel === 'email' ? 'Gmail' : 'WhatsApp'}</td>
                         <td>{r.destination || '—'}</td>
                         <td>
@@ -768,83 +526,7 @@ export function Business({ section = 'copilot' }) {
           </section>
         </>
       )}
-      {tab === 'Activity' && (
-        <section className="card">
-          <div className="split">
-            <h2>Live Agent Activity</h2>
-            <select
-              aria-label="Filter activity module"
-              value={activityModule}
-              onChange={(e) => setActivityModule(e.target.value)}
-            >
-              {[
-                'All',
-                'Gmail',
-                'WhatsApp',
-                'Recovery',
-                'Razorpay',
-                'Workforce',
-                'Tasks',
-                'Attendance',
-                'Copilot',
-                'Cash Flow',
-                'Reports',
-              ].map((m) => (
-                <option key={m}>{m}</option>
-              ))}
-            </select>
-          </div>
-          {d.incomingReview.length > 0 && (
-            <div style={{ marginTop: 10 }}>
-              {d.incomingReview.map((r, i) => (
-                <Notice bad key={'review' + i}>
-                  Incoming message needs review ({r.created_at} UTC · {r.phone}): {r.body}
-                </Notice>
-              ))}
-            </div>
-          )}
-          {filteredActivity.length ? (
-            <div className="scrolltable" style={{ marginTop: 12 }}>
-              <table>
-                <thead>
-                  <tr>
-                    {['Timestamp (UTC)', 'Module', 'Action', 'Related', 'Status', 'Result'].map((h) => (
-                      <th key={h}>{h}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredActivity.map((a) => (
-                    <tr key={a.uid}>
-                      <td>{a.created_at}</td>
-                      <td>
-                        <Badge>{a.module}</Badge>
-                      </td>
-                      <td>{a.action}</td>
-                      <td>{a.related}</td>
-                      <td>
-                        <Badge className={a.status === 'Failed' || a.status === 'NeedsReview' ? 'wa-badge failed' : ''}>
-                          {a.status}
-                        </Badge>
-                      </td>
-                      <td>
-                        {a.detail}
-                        {a.failure_reason ? <small className="err-text"> · Failure: {a.failure_reason}</small> : ''}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <Empty>No activity recorded for this filter yet.</Empty>
-          )}
-        </section>
-      )}
-    </>
-  )
-}
-
+{tab==='Activity'&&<History data={d}/>}</>}
 function ImpactEstimate({ data }) {
   const [minutes, setMinutes] = useState(3)
   const reminders = Number(data['Automated buyer reminders'] || 0)
@@ -873,4 +555,55 @@ function ImpactEstimate({ data }) {
       </label>
     </details>
   )
+}
+
+
+
+function Copilot(){
+ const [draft,set]=useState(()=>new URLSearchParams(location.search).get('q')||''),[history,update]=useState([]),[busy,wait]=useState(false)
+ async function run(text,id=crypto.randomUUID()){
+ if(!text||busy)return
+ wait(true)
+ const item={text,id}
+ try{
+ const workforce=/^(?:show|list|what).*pending salar|^(?:notify .+ about |(?:send|schedule) .+ to (?:all (?:active )?(?:staff|workers|employees)|.+ department)\b)/i.test(text)
+ const r=await api(workforce?'/workforce/assistant':'/operations/copilot','POST',{instruction:text,key:id})
+ const summary=r.summary||r.message
+ update(prev=>[...prev,{...item,summary,status:r.status||(/queued/i.test(summary)?'Queued':/scheduled/i.test(summary)?'Scheduled':'Completed')}]);set('')
+ }catch(e){update(prev=>[...prev,{...item,status:'Failed',summary:e.message}])}finally{wait(false)}
+ }
+ return <div className="dp-copilot"><PageHead title="AI Copilot" action={<Link className="textlink" to="/app/settings/owner">WhatsApp access</Link>}/>
+ <section className="card dp-chat"><div className="dp-log" role="log" ref={node=>{if(node)node.scrollTop=node.scrollHeight}}>
+ {!history.length&&<div className="dp-starters"><h2>What would you like to do?</h2><p>Ask in English, Hindi or Hinglish.</p><div className="buttons">{[...COPILOT_EXAMPLES,'Assign a task to…'].map(t=><button key={t} className="btn" onClick={()=>set(t)}>{t}</button>)}</div></div>}
+ {history.map((m,i)=><div key={i}><p className="dp-question">{m.text}</p><div className="dp-answer"><Badge>{friendly(m.status)}</Badge><p className="pre">{m.summary}</p>{m.status==='Failed'&&<Button disabled={busy} onClick={()=>run(m.text,m.id)}>Retry</Button>}</div></div>)}
+ {busy&&<p role="status">Processing your instruction…</p>}</div>
+ <form onSubmit={e=>{e.preventDefault();run(draft.trim())}}><textarea aria-label="Owner instruction" placeholder="Ask about your business or give an instruction…" rows="3" disabled={busy} value={draft} onChange={e=>set(e.target.value)}/><button className="btn primary" disabled={busy||!draft.trim()}>Run instruction</button></form></section></div>
+}
+function Impact({data}){
+ const groups=['Payment recovery','Communication','Workforce operations','Automation efficiency']
+ const group=k=>/INR|invoice|collection/i.test(k)?0:/worker submissions|message|document|notification/i.test(k)?1:/task|attendance|worker/i.test(k)?2:3
+ return <><div className="dp-columns">{groups.map((title,i)=><section className="card" key={title}><h2>{title}</h2>{Object.entries(data).filter(([k])=>group(k)===i).map(([k,v])=><div className="listrow" key={k}><span>{k==='Worker submissions'?'Worker notifications submitted or delivered':k.replace(' (INR)','')}</span><strong>{k.includes('INR')?inr(v):v}</strong></div>)}{i===3&&<ImpactEstimate data={data}/>}</section>)}</div></>
+}
+function Report({data}){
+ const sections={'Receivables':[],'Workforce':[],'Payroll':[],'Tasks':[],'Attendance':[],'Cash flow':[],'Priorities':[]}
+ for(const line of data.report.split('\n').filter(Boolean)){
+ if(line.startsWith('Business report'))continue
+ const key=/payroll/i.test(line)?'Payroll':/cash|expense/i.test(line)?'Cash flow':/task/i.test(line)?'Tasks':/attendance/i.test(line)?'Attendance':/worker/i.test(line)?'Workforce':'Receivables'
+ const [label,value]=line.split(' INR ')
+ sections[key].push([label,value?value.replace(/^-?[\d.]+/,v=>inr(v)).replace(/\d{4}-\d\d-\d\d/g,day):''])
+ }
+ if(data.attendanceSummary)sections.Workforce.push(['Active workers',data.attendanceSummary.activeWorkers])
+ data.cash.priorities.slice(0,4).forEach(i=>sections.Priorities.push([i.number+' · '+i.buyer,inr(i.outstanding)]))
+ return <div className="dp-report">{Object.entries(sections).map(([label,rows])=><div key={label}><h3>{label}</h3>{rows.length?rows.map(([k,v],i)=><div key={i} className="listrow"><span>{k}</span><b>{v}</b></div>):<small>No entries</small>}</div>)}</div>
+}
+function History({data}){
+ const [filters,set]=useState({module:'',status:'',date:'',text:''}),[index,move]=useState(0)
+ const rows=data.unifiedActivity||[]
+ const change=(k,v)=>{set({...filters,[k]:v});move(0)}
+ const filtered=rows.filter(a=>(!filters.module||filters.module===a.module)&&(!filters.status||filters.status===a.status)&&(!filters.date||workspaceDay(a.created_at)===filters.date)&&[friendly(a.action),a.detail,a.related,a.action].join(' ').toLowerCase().includes(filters.text.toLowerCase()))
+ const page=Math.min(index,Math.max(0,Math.ceil(filtered.length/15)-1))
+ return <section className="card"><div className="toolbar"><input aria-label="Search activity" placeholder="Search activity" value={filters.text} onChange={e=>change('text',e.target.value)}/><input type="date" aria-label="Activity date" value={filters.date} onChange={e=>change('date',e.target.value)}/>{['module','status'].map(k=><select key={k} aria-label={'Activity '+k} value={filters[k]} onChange={e=>change(k,e.target.value)}><option value="">All {k==='module'?'modules':'statuses'}</option>{[...new Set(rows.map(a=>a[k]).filter(Boolean))].map(v=><option value={v} key={v}>{friendly(v)}</option>)}</select>)}</div>
+ {data.incomingReview.map((r,i)=><Notice bad key={i}>Incoming message needs review · {stamp(r.created_at)} · {r.phone} · {r.body}</Notice>)}
+ {filtered.slice(page*15,page*15+15).map(a=><details className="dp-event" key={a.uid}><summary><strong>{friendly(a.action)}</strong><span>{a.module} · {a.related}</span><Badge>{friendly(a.status)}</Badge><small>{stamp(a.created_at)}</small></summary><p>{a.detail}</p>{a.failure_reason&&<Notice bad>{a.failure_reason}</Notice>}<small>{a.action} · {a.created_at} UTC</small></details>)}
+ {!filtered.length&&<Empty>No matching activity.</Empty>}<div className="split"><small>{filtered.length} events · Page {page+1}</small><div className="buttons"><Button disabled={!page} onClick={()=>move(page-1)}>Previous</Button><Button disabled={(page+1)*15>=filtered.length} onClick={()=>move(page+1)}>Next</Button></div></div></section>
 }

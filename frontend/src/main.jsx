@@ -11,6 +11,14 @@ import { Workforce } from './Workforce'
 import { Settings } from './Settings'
 import { PaymentStatus } from './PaymentStatus'
 import './styles.css'
+import './design.css'
+function Legacy({to}){
+ const {search,hash}=useLocation()
+ const settings={whatsapp:'integrations',gmail:'integrations',ai:'integrations',razorpay:'integrations',workforce:'automation',recovery:'automation',attendance:'attendance','owner-commands':'owner',reports:'reports',account:'account'}
+ const category=settings[hash.slice(1)]
+ if(!to&&!category)return <Settings key="general" category="general"/>
+ return <Navigate replace to={{pathname:to||'/app/settings/'+category,search,hash}}/>
+}
 function App() {
   const [user, setUser] = useState(undefined),
     [err, error] = useState(''),
@@ -68,12 +76,17 @@ function App() {
           <Route path="workforce/attendance" element={<Workforce section="attendance" />} />
           <Route path="workforce/payroll" element={<Workforce section="payments" />} />
           <Route path="workforce/notifications" element={<Workforce section="notifications" />} />
-          <Route path="workforce/automation" element={<Workforce section="automation" />} />
+          <Route path="workforce/automation" element={<Legacy to="/app/settings/automation"/>} />
           <Route path="business" element={<Business section="copilot" />} />
           <Route path="cash-flow" element={<Business section="cash" />} />
           <Route path="reports" element={<Business section="reports" />} />
           <Route path="activity" element={<Business section="activity" />} />
-          <Route path="settings" element={<Settings />} />
+          <Route path="settings" element={<Legacy/>}/>
+ {['integrations','automation','attendance','owner','reports','account'].map(category=><Route key={category} path={'settings/'+category} element={<Settings key={category} category={category}/>}/>)}
+ <Route path="impact" element={<Business section="impact"/>}/>
+ <Route path="workforce/assistant" element={<Legacy to="/app/copilot"/>}/>
+ <Route path="receivables" element={<Legacy to="/app/invoices"/>}/>
+ <Route path="insights" element={<Legacy to="/app/cash-flow"/>}/>
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

@@ -614,7 +614,7 @@ export function Conversation({ i, s, closed, refresh }) {
   return (
     <div className="conv-workspace">
       <div className="conv-toolbar">
-        <div className="channel-tabs" role="group" aria-label="Filter by channel">
+        <div className="channel-tabs" role="group" aria-label="Filter by channel"><small>In this conversation</small>
           {['all', 'Gmail', 'WhatsApp'].map((ch) => (
             <button
               key={ch}
@@ -1455,9 +1455,9 @@ function Thread({ id, s, onDeleted }) {
         <div className="buttons">
           <Badge>{i.recovery}</Badge>
           <Badge>{i.effective_recovery_mode?.effectiveMode === 'automatic' ? 'Auto' : 'Manual'}</Badge>
-          <Button kind="quiet danger" onClick={() => setConfirmClear(true)}>
+          <details className="dp-overflow"><summary aria-label="Conversation actions">•••</summary><Button kind="quiet danger" onClick={() => setConfirmClear(true)}>
             <Trash2 size={14} /> Delete chat
-          </Button>
+          </Button></details>
         </div>
       </div>
       <Conversation i={i} s={s} closed={closed} refresh={refresh} />
@@ -1497,6 +1497,7 @@ function Thread({ id, s, onDeleted }) {
 export function InboxPage() {
   const { data: rows, error, refresh } = useData('/inbox', true),
     { data: s } = useData('/settings', true),
+    [query, search] = useState(''),
     [filter, set] = useState('All conversations'),
     [channelTab, setChannelTab] = useState('all'),
     [params, setParams] = useSearchParams(),
@@ -1515,7 +1516,7 @@ export function InboxPage() {
       (filter === 'Automatically handled' && i.auto_handled_count > 0) ||
       (filter === 'Owner review required' && (i.disputed || i.clarify || i.verifying || i.payment_review)) ||
       (filter === 'Processing error' && i.processing_error_count > 0)
-    return channelOk && statusOk
+    return channelOk && statusOk && [i.buyer,i.number,i.latest?.body].join(' ').toLowerCase().includes(query.toLowerCase())
   })
   const selected = filtered.find((i) => String(i.id) === params.get('invoice')) || filtered[0]
 
@@ -1528,9 +1529,9 @@ export function InboxPage() {
           <div className="buttons">
             <Badge>{s?.recovery_mode === 'automatic' ? 'Automatic mode' : 'Manual approval'}</Badge>
             {rows.length > 0 && (
-              <Button kind="quiet danger" onClick={() => setConfirmClearAll(true)}>
+              <details className="dp-overflow"><summary aria-label="Inbox actions">•••</summary><Button kind="quiet danger" onClick={() => setConfirmClearAll(true)}>
                 <Trash2 size={15} /> Clear all chats
-              </Button>
+              </Button></details>
             )}
             <Button
               disabled={s?.transport !== 'Gmail'}
@@ -1560,7 +1561,7 @@ export function InboxPage() {
           <ArrowLeft size={15} />
           Conversations
         </button>
-        <section className="threadlist">
+        <section className="threadlist"><input className="dp-search" aria-label="Search conversations" placeholder="Search buyer or invoice" value={query} onChange={e=>search(e.target.value)}/>
           <div className="channel-tabs" role="group" aria-label="Filter inbox channel">
             {['all', 'Gmail', 'WhatsApp'].map((ch) => (
               <button

@@ -15,6 +15,7 @@ import {
   parseSheet,
   preview,
   localMinute,
+  scheduledUtc,
 } from './domain.js'
 import {
   settings,
@@ -342,6 +343,39 @@ export async function notify(b, raw) {
   })
 }
 api.post('/notifications', async (req, res) => res.status(201).json(await notify(req.b, req.body)))
+api.patch('/reminders/:id', async (req, res) => {
+  const id = z.coerce.number().int().positive().parse(req.params.id)
+  const { at, frequency, previous, previousFrequency } = timing.extend({
+    previous: timing.shape.at,
+    previousFrequency: timing.shape.frequency,
+  }).parse(req.body)
+  await tx(async db => {
+    const b = req.b
+    const s = await settings(b, db, true)
+    requireThat(at > localMinute(s.timezone), 422, 'Choose a future workspace time.')
+    const row = await one(
+      'SELECT next_local,frequency FROM workforce_reminders WHERE business_id=? AND id=? AND active=1 FOR UPDATE',
+      [b,id],db,
+    )
+    requireThat(row && row.next_local===previous && row.frequency===previousFrequency,409,'This reminder changed. Refresh and try again.')
+    const prefix = 'reminder:' + id + ':'
+    const runAt = scheduledUtc(at, s.timezone)
+    const job = await one(
+      'SELECT id FROM workforce_notifications WHERE business_id=? AND request_key=? FOR UPDATE',
+      [b, prefix + previous], db,
+    )
+    if (job) {
+      await query('UPDATE workforce_notifications SET request_key=?,run_at=? WHERE business_id=? AND id=?',
+        [prefix + at,runAt,b,job.id],db)
+      await query("UPDATE workforce_notification_recipients SET next_at=? WHERE business_id=? AND notification_id=? AND state='Scheduled'",
+        [runAt,b,job.id],db)
+    }
+    await query('UPDATE workforce_reminders SET next_local=?,anchor_day=?,frequency=? WHERE business_id=? AND id=?',
+      [at,Number(at.slice(8,10)),frequency,b,id],db)
+    await log(db,b,'Updated reminder '+id+' to '+at+' '+s.timezone+' ('+frequency+').')
+  })
+  res.json({summary:'Reminder schedule updated.'})
+})
 api.post('/reminders/:id/cancel', async (req, res) => {
   await tx(async (db) => {
     const s = await settings(req.b, db, true)
