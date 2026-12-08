@@ -290,7 +290,7 @@ function MessageBubble({ email: e, invoice: i, onDelete }) {
 
   return (
     <article className={'conv-bubble ' + (e.direction === 'Outgoing' ? 'out' : 'in')}>
-      <div className="split">
+      <div className="dp-bubble-head">
         <div className="bubble-who">
           <strong>{e.direction === 'Incoming' ? i.buyer : 'Your business'}</strong>
           <small className="channel-label">
@@ -302,7 +302,7 @@ function MessageBubble({ email: e, invoice: i, onDelete }) {
               : ''}
           </small>
         </div>
-        <div className="buttons">
+        <div className="dp-bubble-meta">
           {isWa && e.provider_status && (
             <Badge className={e.provider_status === 'Failed' ? 'wa-badge failed' : 'wa-badge'}>
               {e.provider_status}
@@ -311,10 +311,10 @@ function MessageBubble({ email: e, invoice: i, onDelete }) {
           {tags.map((tag) => (
             <Badge key={tag}>{tag}</Badge>
           ))}
-          <small>{stamp(e.created_at)}</small>
+          <small className="dp-bubble-time">{stamp(e.created_at)}</small>
           <button
             type="button"
-            className="icon danger"
+            className="icon danger dp-msg-del"
             aria-label={'Delete message ' + e.subject}
             onClick={() => onDelete(e)}
           >
@@ -322,7 +322,7 @@ function MessageBubble({ email: e, invoice: i, onDelete }) {
           </button>
         </div>
       </div>
-      <h4>{e.subject}</h4>
+      {e.subject && <h4 className="dp-bubble-subj">{e.subject}</h4>}
       <p className="pre bubble-text">{displayBody}</p>
       {isLong && (
         <button
@@ -614,7 +614,8 @@ export function Conversation({ i, s, closed, refresh }) {
   return (
     <div className="conv-workspace">
       <div className="conv-toolbar">
-        <div className="channel-tabs" role="group" aria-label="Filter by channel"><small>In this conversation</small>
+        <div className="channel-tabs dp-seg dp-seg-compact" role="group" aria-label="Filter by channel">
+          <span className="sr-only">In this conversation</span>
           {['all', 'Gmail', 'WhatsApp'].map((ch) => (
             <button
               key={ch}
@@ -627,10 +628,10 @@ export function Conversation({ i, s, closed, refresh }) {
           ))}
         </div>
         <label className="search conv-search">
-          <Search size={15} />
+          <Search size={14} />
           <input
             aria-label="Search conversation"
-            placeholder="Search conversation…"
+            placeholder="Search messages…"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
@@ -1445,24 +1446,44 @@ function Thread({ id, s, onDeleted }) {
 
   if (!i) return <Load error={error} refresh={refresh} />
   const closed = i.financial === 'Paid' || !!i.archived
+  const reviewCount =
+    (i.followup_tasks?.filter((t) => t.state === 'Open')?.length || 0) +
+    (i.agent_actions?.slice(0, 4)?.length || 0)
   return (
     <div className="thread">
-      <div className="split">
-        <div>
-          <h2>{i.buyer}</h2>
-          <InvoiceLink id={i.id}>{i.number}</InvoiceLink> · <small>{inr(i.outstanding)} due</small>
+      <div className="dp-thread-head">
+        <div className="dp-thread-id">
+          <span className="dp-thread-avatar" aria-hidden="true">
+            {(i.buyer || 'B').slice(0, 1).toUpperCase()}
+          </span>
+          <div>
+            <h2>{i.buyer}</h2>
+            <div className="dp-thread-sub">
+              <InvoiceLink id={i.id}>{i.number}</InvoiceLink>
+              <span className={'dp-due-pill ' + (Number(i.outstanding || 0) > 0 ? 'due' : 'settled')}>
+                {inr(i.outstanding)} due
+              </span>
+              {i.email && <span className="dp-sub-muted">{i.email}</span>}
+              {i.buyer_phone && <span className="dp-sub-muted">{i.buyer_phone}</span>}
+            </div>
+          </div>
         </div>
         <div className="buttons">
           <Badge>{i.recovery}</Badge>
           <Badge>{i.effective_recovery_mode?.effectiveMode === 'automatic' ? 'Auto' : 'Manual'}</Badge>
-          <details className="dp-overflow"><summary aria-label="Conversation actions">•••</summary><Button kind="quiet danger" onClick={() => setConfirmClear(true)}>
-            <Trash2 size={14} /> Delete chat
-          </Button></details>
+          <details className="dp-overflow">
+            <summary aria-label="Conversation actions">•••</summary>
+            <Button kind="quiet danger" onClick={() => setConfirmClear(true)}>
+              <Trash2 size={14} /> Delete chat
+            </Button>
+          </details>
         </div>
       </div>
       <Conversation i={i} s={s} closed={closed} refresh={refresh} />
-      <details>
-        <summary>Reviews & recent actions</summary>
+      <details className="dp-thread-reviews">
+        <summary>
+          Reviews & recent actions {reviewCount > 0 ? <small>({reviewCount})</small> : null}
+        </summary>
         <Reviews i={i} refresh={refresh} />
         <ActivityList rows={i.agent_actions.slice(0, 4)} />
       </details>
@@ -1561,68 +1582,87 @@ export function InboxPage() {
           <ArrowLeft size={15} />
           Conversations
         </button>
-        <section className="threadlist"><input className="dp-search" aria-label="Search conversations" placeholder="Search buyer or invoice" value={query} onChange={e=>search(e.target.value)}/>
-          <div className="channel-tabs" role="group" aria-label="Filter inbox channel">
-            {['all', 'Gmail', 'WhatsApp'].map((ch) => (
-              <button
-                key={ch}
-                type="button"
-                className={channelTab === ch ? 'active' : ''}
-                onClick={() => setChannelTab(ch)}
-              >
-                {ch === 'all' ? 'All' : ch}
-              </button>
-            ))}
-          </div>
-          <label className="field">
-            <span>Conversations</span>
-            <select aria-label="Conversations" value={filter} onChange={(e) => set(e.target.value)}>
-              {[
-                'All conversations',
-                'Unread',
-                'Awaiting approval',
-                'Automatically handled',
-                'Owner review required',
-                'Processing error',
-              ].map((x) => (
-                <option key={x}>{x}</option>
+        <section className="threadlist">
+          <div className="dp-threadlist-controls">
+            <label className="search dp-inbox-search">
+              <Search size={15} />
+              <input
+                aria-label="Search conversations"
+                placeholder="Search buyer or invoice…"
+                value={query}
+                onChange={(e) => search(e.target.value)}
+              />
+            </label>
+            <div className="channel-tabs dp-seg" role="group" aria-label="Filter inbox channel">
+              {['all', 'Gmail', 'WhatsApp'].map((ch) => (
+                <button
+                  key={ch}
+                  type="button"
+                  className={channelTab === ch ? 'active' : ''}
+                  onClick={() => setChannelTab(ch)}
+                >
+                  {ch === 'all' ? 'All' : ch}
+                </button>
               ))}
-            </select>
-          </label>
-          {filtered.length ? (
-            filtered.map((i) => (
-              <button
-                key={i.id}
-                className={selected?.id === i.id ? 'selected' : ''}
-                onClick={() => setParams({ invoice: String(i.id) })}
-              >
-                <div className="split">
-                  <strong>
-                    {i.buyer}
-                    {i.unread_count > 0 && <span className="unread-dot">{i.unread_count}</span>}
-                  </strong>
-                  <small>{inr(i.outstanding)}</small>
-                </div>
-                <small className="channel-label">
-                  {i.latest?.transport === 'WhatsApp' ? (
-                    <MessageCircle size={11} />
-                  ) : (
-                    <Mail size={11} />
-                  )}
-                  {i.number} · {i.latest?.transport || i.preferred_channel || 'Gmail'}
-                  {i.latest?.transport === 'WhatsApp' && i.latest?.provider_status
-                    ? ` (${i.latest.provider_status})`
-                    : ''}
-                  {' · '}
-                  {i.effective_mode === 'automatic' ? 'Auto' : 'Manual'} ·{' '}
-                  {stamp(i.latest?.created_at || i.created_at)}
-                </small>
-                <span>{i.latest?.normalized_body || i.latest?.body || 'Email awaiting approval'}</span>
-              </button>
-            ))
-          ) : (
-            <Empty>No matching conversations.</Empty>
-          )}
+            </div>
+            <label className="dp-inbox-status">
+              <span>Status</span>
+              <select aria-label="Conversations" value={filter} onChange={(e) => set(e.target.value)}>
+                {[
+                  'All conversations',
+                  'Unread',
+                  'Awaiting approval',
+                  'Automatically handled',
+                  'Owner review required',
+                  'Processing error',
+                ].map((x) => (
+                  <option key={x}>{x}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <div className="dp-threadlist-items">
+            {filtered.length ? (
+              filtered.map((i) => (
+                <button
+                  key={i.id}
+                  type="button"
+                  className={'dp-thread-item ' + (selected?.id === i.id ? 'selected' : '')}
+                  onClick={() => setParams({ invoice: String(i.id) })}
+                >
+                  <div className="dp-thread-row-top">
+                    <strong className="dp-thread-buyer">
+                      {i.buyer}
+                      {i.unread_count > 0 && <span className="unread-dot">{i.unread_count}</span>}
+                    </strong>
+                    <span className="dp-thread-amt">{inr(i.outstanding)}</span>
+                  </div>
+                  <div className="dp-thread-row-meta">
+                    <span className="dp-ch-chip">
+                      {i.latest?.transport === 'WhatsApp' ? (
+                        <MessageCircle size={11} />
+                      ) : (
+                        <Mail size={11} />
+                      )}
+                      {i.number} · {i.latest?.transport || i.preferred_channel || 'Gmail'}
+                      {i.latest?.transport === 'WhatsApp' && i.latest?.provider_status
+                        ? ` (${i.latest.provider_status})`
+                        : ''}
+                    </span>
+                    <span className="dp-thread-mode">
+                      {i.effective_mode === 'automatic' ? 'Auto' : 'Manual'} ·{' '}
+                      {stamp(i.latest?.created_at || i.created_at)}
+                    </span>
+                  </div>
+                  <p className="dp-thread-preview">
+                    {i.latest?.normalized_body || i.latest?.body || 'Email awaiting approval'}
+                  </p>
+                </button>
+              ))
+            ) : (
+              <Empty>No matching conversations.</Empty>
+            )}
+          </div>
         </section>
         {selected ? (
           <Thread
@@ -1635,7 +1675,9 @@ export function InboxPage() {
             }}
           />
         ) : (
-          <Empty>Your invoice conversations appear here.</Empty>
+          <div className="dp-inbox-empty">
+            <Empty>Your invoice conversations appear here.</Empty>
+          </div>
         )}
       </div>
       {confirmClearAll && (
