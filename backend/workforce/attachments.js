@@ -79,10 +79,11 @@ export async function getAttachmentForBusiness(businessId, attachmentId, db) {
 
 export async function deleteUnusedAttachment(businessId, attachmentId) {
   const linked = await one(
-    'SELECT id FROM workforce_notifications WHERE business_id=? AND attachment_id=? LIMIT 1',
-    [businessId, attachmentId],
+    `SELECT id FROM workforce_notifications WHERE business_id=? AND attachment_id=?
+     UNION ALL SELECT id FROM ops_tasks WHERE business_id=? AND (attachment_id=? OR submission_id=?) LIMIT 1`,
+    [businessId, attachmentId, businessId, attachmentId, attachmentId],
   )
-  requireThat(!linked, 409, 'Attachment is already linked to a sent or scheduled notification.')
+  requireThat(!linked, 409, 'Attachment is already linked to a task or notification.')
   const r = await query('DELETE FROM workforce_attachments WHERE business_id=? AND id=?', [
     businessId,
     attachmentId,
@@ -95,6 +96,7 @@ export async function cleanupExpiredWorkforceAttachments() {
   await query(
     `DELETE a FROM workforce_attachments a
      WHERE a.expires_at IS NOT NULL AND a.expires_at < UTC_TIMESTAMP()
+       AND NOT EXISTS (SELECT 1 FROM ops_tasks t WHERE t.business_id=a.business_id AND (t.attachment_id=a.id OR t.submission_id=a.id))
        AND NOT EXISTS (SELECT 1 FROM workforce_notifications n WHERE n.attachment_id=a.id)`,
   ).catch(() => {})
   await query(

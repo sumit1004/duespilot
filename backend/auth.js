@@ -58,6 +58,11 @@ function addAllowedOrigin(origins, rawUrl) {
 }
 export function auth(app) {
   requireThat(
+    env.NODE_ENV !== 'production' || env.COOKIE_SECURE === 'true',
+    500,
+    'Production requires HTTPS and COOKIE_SECURE=true.',
+  )
+  requireThat(
     env.SESSION_SECRET?.length >= 32,
     500,
     'Set a random SESSION_SECRET of at least 32 characters.',
@@ -163,10 +168,20 @@ export function auth(app) {
       403,
       'Current password is incorrect.',
     )
-    await query('UPDATE users SET password_hash=? WHERE id=?', [
-      await bcrypt.hash(v.password, 12),
-      u.id,
-    ])
+    const hash = await bcrypt.hash(v.password, 12)
+    await tx(async (db) => {
+      const update = await query(
+        'UPDATE users SET password_hash=? WHERE id=? AND password_hash=?',
+        [hash, u.id, u.password_hash],
+        db,
+      )
+      requireThat(update.affectedRows, 409, 'Your password changed. Sign in again.')
+      await query(
+        "DELETE FROM sessions WHERE JSON_UNQUOTE(JSON_EXTRACT(data,'$.user'))=?",
+        [String(u.id)],
+        db,
+      )
+    })
     res.json(await signIn(req, { user: u.id, b: req.b }))
   })
 }

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { tx, one, query, exclusive, requireThat, fail, activity } from './db.js'
 import { invoices, details, settings, editable, task, cancelDrafts, reminder } from './ledger.js'
-import { today, shiftDate, cents, reminderBlock } from './domain.js'
+import { today, shiftDate, cents, decimal, date, reminderBlock } from './domain.js'
 import { report } from './files.js'
 import {
   callGeminiWithGuards,
@@ -11,7 +11,6 @@ import {
   buildCacheKey,
   getCachedAiResult,
   setCachedAiResult,
-  readAiConfig,
   resolveModelsForWorkspace,
 } from './ai.js'
 import {
@@ -21,7 +20,7 @@ import {
   compactInvoiceContext,
 } from './normalize.js'
 import { renderEmailTemplate } from './templates.js'
-import { evaluateCommunicationPolicy, getEffectiveRecoveryMode } from './policy.js'
+import { evaluateCommunicationPolicy } from './policy.js'
 import { selectResponseChannel } from './whatsappRecovery.js'
 import {
   getOrCreatePaymentLink,
@@ -30,7 +29,7 @@ import {
   registerSettlementListener,
 } from './razorpay.js'
 
-const PROMPT_VERSION = 'v2.0-hybrid'
+const PROMPT_VERSION = 'v2.1-scoped'
 const short = z.string().trim().min(1).max(600)
 const definition = (description, shape = {}) => ({ description, schema: z.object(shape).strict() })
 
@@ -54,10 +53,10 @@ const tools = {
   ),
   save_payment_commitment: definition(
     'Save explicit dated promise with amount and YYYY-MM-DD date.',
-    { amount: z.string().regex(/^\d{1,12}(\.\d{1,2})?$/), promised_on: z.string().regex(/^\d{4}-\d{2}-\d{2}$/) },
+    { amount: z.string().regex(/^\d{1,12}(\.\d{1,2})?$/), promised_on: date },
   ),
   schedule_followup: definition('Schedule next reminder review date (YYYY-MM-DD).', {
-    due: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    due: date,
   }),
   pause_reminders: definition('Place invoice on hold.', { reason: short }),
   request_payment_verification: definition('Open review for an unverified buyer payment claim.', {
@@ -106,6 +105,7 @@ const PAID_ALLOWED_TOOLS = new Set([
   'create_payment_reconciliation_review',
 ])
 const NON_TX_TOOLS = new Set(['get_or_create_payment_link', 'prepare_payment_link'])
+const MANUAL_TOOLS = new Set(['get_overdue_invoices', 'pause_reminders', 'schedule_followup'])
 
 const declarations = Object.entries(tools).map(([name, d]) => {
   const json = z.toJSONSchema(d.schema)
@@ -519,8 +519,9 @@ async function executeDeterministicRun(b, id, s, i, trigger, emailId, det, payme
 
 export async function executeTool(db, b, id, run, name, raw, trigger, meta = {}) {
   const canonicalName = name === 'prepare_payment_link' ? 'get_or_create_payment_link' : name
-  requireThat(Object.hasOwn(tools, canonicalName), 400, 'Unknown action.')
-  const a = tools[canonicalName].schema.parse(raw || {})
+  requireThat(typeof canonicalName === 'string' && Object.hasOwn(tools, canonicalName), 400, 'Unknown action.')
+  requireThat(trigger === 'Manual' || !MANUAL_TOOLS.has(canonicalName), 403, 'This action requires an owner run.')
+  const a = tools[canonicalName].schema.parse(raw ?? {})
   const i = await editable(db, b, id),
     s = await settings(b, db)
   const allowSettled = trigger === 'PaymentReceived' && PAID_ALLOWED_TOOLS.has(canonicalName)
@@ -608,7 +609,7 @@ export async function executeTool(db, b, id, run, name, raw, trigger, meta = {})
         )
         if (!draftBody.includes(attachedLink.short_url)) {
           const linkNote = attachedLink.is_tranche
-            ? `\n\nInvoice: ${i.number}\nTotal remaining balance: INR ${i.outstanding}\nInstallment payment link amount: INR ${attachedLink.amount} (gateway per-transaction limit; remaining INR ${(Number(i.outstanding) - Number(attachedLink.amount)).toFixed(2)} can be paid next)\nYou can complete the payment using this secure Razorpay link:\n${attachedLink.short_url}`
+            ? `\n\nInvoice: ${i.number}\nTotal remaining balance: INR ${i.outstanding}\nInstallment payment link amount: INR ${attachedLink.amount} (gateway per-transaction limit; remaining INR ${decimal(cents(i.outstanding) - (BigInt(attachedLink.amount_paise) - BigInt(attachedLink.amount_paid_paise)))} can be paid next)\nYou can complete the payment using this secure Razorpay link:\n${attachedLink.short_url}`
             : `\n\nInvoice: ${i.number}\nOutstanding amount: INR ${i.outstanding}\nYou can complete the payment using this secure Razorpay link:\n${attachedLink.short_url}`
           draftBody = `${draftBody.trim()}${linkNote}`
         } else if (attachedLink.is_tranche && !/installment|tranche|50,000|50000/i.test(draftBody)) {
@@ -633,6 +634,7 @@ export async function executeTool(db, b, id, run, name, raw, trigger, meta = {})
         settings: s,
         invoice: i,
         kind: effectiveKind,
+        processingSource: 'AI',
         subject: a.subject,
         body: draftBody,
         recipient: draftAddress,
@@ -642,6 +644,7 @@ export async function executeTool(db, b, id, run, name, raw, trigger, meta = {})
         incomingEmail,
         isAmbiguous: effectiveKind === 'Clarification' && Boolean(i.clarify),
       })
+      requireThat(policy.decision !== 'block', 409, policy.reason)
       const r = await query(
         `INSERT INTO approvals(
           business_id,invoice_id,kind,address,recipient_phone,channel,subject,body,reason,document_id,payment_link_id,balance,
@@ -874,11 +877,13 @@ export async function executeTool(db, b, id, run, name, raw, trigger, meta = {})
         settings: s,
         invoice: i,
         kind: 'Acknowledgement',
+        processingSource: 'AI',
         subject: a.subject,
         body: ackBody,
         recipient: ackAddress,
         channel: ackChannel,
       })
+      requireThat(policy.decision !== 'block', 409, policy.reason)
       const r = await query(
         `INSERT INTO approvals(
           business_id,invoice_id,kind,address,recipient_phone,channel,subject,body,reason,document_id,payment_link_id,balance,
@@ -939,7 +944,7 @@ export async function executeTool(db, b, id, run, name, raw, trigger, meta = {})
     b,
     id,
     name,
-    a.summary || a.reason || tools[name].description,
+    a.summary || a.reason || tools[canonicalName].description,
     run,
     safeArgs,
     Array.isArray(result)
@@ -994,6 +999,13 @@ export async function runAgent(b, id, trigger = 'Manual', emailId = null, explic
       'Agent paused or invoice closed.',
     )
 
+    if (trigger === 'Reply' || emailId) {
+      requireThat(
+        trigger === 'Reply' && i.emails.some((e) => e.id === emailId && e.direction === 'Incoming'),
+        409,
+        'Reply does not belong to the selected invoice.',
+      )
+    }
     const previous = emailId
       ? await one('SELECT id,state,processing_source FROM agent_runs WHERE business_id=? AND email_id=?', [
           b,
@@ -1059,6 +1071,7 @@ export async function runAgent(b, id, trigger = 'Manual', emailId = null, explic
 
       if (cachedPlan?.calls?.length) {
         usedModel = cachedPlan.model || primaryModel
+        requireThat(Array.isArray(cachedPlan.calls) && cachedPlan.calls.length <= 36, 409, 'Invalid cached plan.')
         for (const call of cachedPlan.calls) {
           const result = NON_TX_TOOLS.has(call.name)
             ? await executeTool(undefined, b, id, run, call.name, call.args, trigger, {
@@ -1124,7 +1137,7 @@ export async function runAgent(b, id, trigger = 'Manual', emailId = null, explic
             contents: history,
             config: {
               systemInstruction: policy,
-              tools: [{ functionDeclarations: declarations }],
+              tools: [{ functionDeclarations: declarations.filter((d) => trigger === 'Manual' || !MANUAL_TOOLS.has(d.name)) }],
               temperature: 0.2,
             },
             ignoreCircuit: explicitRetry && j === 0,
@@ -1251,7 +1264,7 @@ export async function runAgent(b, id, trigger = 'Manual', emailId = null, explic
             break
           }
         }
-        if (!finalText && performed === 0) {
+        if ((!finalText && performed === 0) || (trigger === 'Reply' && !replyHandled)) {
           throw fail(502, 'Agent stopped at its tool limit. Review the recorded actions.')
         }
         if (recordedCallsForCache.length && replyHandled) {

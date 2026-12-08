@@ -270,6 +270,7 @@ async function submitApprovalInternal(b, id, version, makeTransport = smtp, opts
         settings: s,
         invoice: invLocked,
         kind: d.kind,
+        processingSource: d.processing_source,
         channel: d.transport === 'WhatsApp' ? 'whatsapp' : 'gmail',
         subject: d.subject,
         body: d.body,

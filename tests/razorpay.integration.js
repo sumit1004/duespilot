@@ -297,6 +297,55 @@ test('Razorpay end-to-end payment links, webhooks, refunds, disputes, mail, and 
       assert.equal(state.createCalls, 1)
     })
 
+    await t.test('a signed callback or event cannot apply an unrelated capture based on notes', async () => {
+      const link = (await call(cAuth, 'get', `/invoices/${inv1Id}/payment-links`)).body.links[0]
+      const payment = {
+        id: 'pay_unrelated', amount: 100, currency: 'INR', status: 'captured',
+        notes: { invoice_id: String(inv1Id), workspace_id: String(bAuth), reference_id: link.reference_id },
+      }
+      state.payments.set(payment.id, payment)
+      const params = {
+        razorpay_payment_link_id: link.provider_payment_link_id,
+        razorpay_payment_link_reference_id: link.reference_id,
+        razorpay_payment_link_status: 'paid',
+        razorpay_payment_id: payment.id,
+      }
+      const callback = () => request(app).get('/api/payment-status').query({
+        ...params, razorpay_signature: signCallback(params, env.RAZORPAY_KEY_SECRET),
+      })
+      const previousMode = env.RAZORPAY_MODE
+      try {
+        env.RAZORPAY_MODE = 'live'
+        assert.equal((await callback()).body.verified, false)
+      } finally {
+        env.RAZORPAY_MODE = previousMode
+      }
+      assert.equal((await callback()).body.verified, false)
+      const event = JSON.stringify({
+        event: 'payment.captured', account_id: 'acc_qa_primary', payload: { payment: { entity: payment } },
+      })
+      const result = await request(app).post('/api/webhooks/razorpay')
+        .set('Content-Type', 'application/json')
+        .set('X-Razorpay-Signature', signWebhook(event, env.RAZORPAY_WEBHOOK_SECRET))
+        .set('X-Razorpay-Event-Id', 'evt_unrelated')
+        .send(event)
+      assert.equal(result.body.processed, false)
+      const remote = state.links.get(link.provider_payment_link_id)
+      try {
+        remote.payments = [{ payment_id: payment.id }]
+        state.payments.set(payment.id, { ...payment, id: 'pay_different' })
+        assert.equal((await callback()).body.verified, false)
+        state.payments.set(payment.id, { ...payment, currency: 'USD' })
+        assert.equal((await callback()).body.verified, false)
+        state.payments.set(payment.id, { ...payment, amount: 1.5 })
+        assert.equal((await callback()).body.verified, false)
+      } finally {
+        remote.payments = null
+        state.payments.delete(payment.id)
+      }
+      assert.equal((await call(cAuth, 'get', `/invoices/${inv1Id}`)).body.outstanding, '25000.00')
+    })
+
     await t.test('partial payment webhook, duplicate dedup, forged signature rejection, and agent/mail link attachment', async () => {
       const linkData = (await call(cAuth, 'get', `/invoices/${inv1Id}/payment-links`)).body.links[0]
       const pay1Id = 'pay_qa_partial_1'
@@ -649,6 +698,7 @@ test('Razorpay end-to-end payment links, webhooks, refunds, disputes, mail, and 
           reference_id: createdLink.reference_id,
         },
       })
+      state.links.get(createdLink.provider_payment_link_id).payments = [{ payment_id: payOverId }]
       const overEvt = JSON.stringify({
         account_id: 'acc_qa_primary',
         event: 'payment.captured',
@@ -702,6 +752,7 @@ test('Razorpay end-to-end payment links, webhooks, refunds, disputes, mail, and 
       const inv4Id = inv4Res.body.id
       const link4 = (await call(cAuth, 'post', `/invoices/${inv4Id}/payment-link`, {})).body.link
       const pay4Id = 'pay_qa_retry_1'
+      state.links.get(link4.provider_payment_link_id).payments = [{ payment_id: pay4Id }]
       const retryEvt = JSON.stringify({
         account_id: 'acc_qa_primary',
         event: 'payment.captured',

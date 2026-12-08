@@ -17,17 +17,22 @@
     "db:migrate-local": "node backend/scripts/migrate-local.js",
     "db:bind-mailbox": "node backend/scripts/bind.js",
     "db:seed": "node backend/scripts/seed.js",
-    "test": "node --test tests/*.test.js",
-    "test:integration": "node --test tests/integration.js tests/transport.integration.js tests/upload.integration.js tests/razorpay.integration.js tests/autopilot.integration.js tests/workforce.integration.js tests/whatsapp-recovery.integration.js tests/operations.integration.js",
-    "test:workforce-clock": "node tests/workforce-clock.js",
-    "test:browser": "node tests/browser.js",
+    "test": "node --import ./tests/offline.js --test tests/*.test.js",
+    "test:integration": "node --import ./tests/qa.js --test --test-concurrency=1 tests/integration.js tests/*.integration.js",
+    "test:workforce-clock": "node --import ./tests/qa.js tests/workforce-clock.js",
+    "test:browser": "node --import ./tests/qa.js tests/browser.js",
     "test:ai": "node tests/live-ai.js",
-    "test:mail": "node backend/scripts/check-mail.js"
+    "test:mail": "node backend/scripts/check-mail.js",
+    "test:accessibility": "node --import ./tests/qa.js tests/ui-redesign.js after",
+    "test:coverage": "node --import ./tests/qa.js --experimental-test-coverage --test-coverage-include=\"backend/**/*.js\" --test --test-concurrency=1 tests/*.test.js tests/integration.js tests/*.integration.js",
+    "db:qa": "node --import ./tests/qa.js backend/scripts/init.js",
+    "benchmark": "node tests/benchmark.js",
+    "lint": "eslint eslint.config.js tests/offline.js tests/qa.js tests/accessibility.js tests/agent-security.integration.js --max-warnings=0",
+    "lint:all": "eslint backend frontend/src frontend/vite.config.js scripts tests eslint.config.js --max-warnings=0",
+    "format:check": "prettier --check package.json eslint.config.js \"docs/**/*.md\" README.md SECURITY.md tests/qa.js tests/offline.js"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",
-    "@playwright/test": "^1.65.2",
-    "@vitejs/plugin-react": "^6.3.1",
     "bcryptjs": "^3.0.3",
     "csv-parse": "^7.0.3",
     "dotenv": "^18.0.10",
@@ -49,13 +54,24 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-router-dom": "^7.18.7",
-    "supertest": "^7.3.2",
-    "vite": "^8.4.1",
     "whatsapp-web.js": "^1.34.8",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "prettier": "^3.10.2"
+    "@axe-core/playwright": "^4.14.1",
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
+    "prettier": "^3.10.2",
+    "supertest": "^7.3.2",
+    "@playwright/test": "^1.65.2",
+    "vite": "^8.4.1",
+    "@vitejs/plugin-react": "^6.3.1"
+  },
+  "overrides": {
+    "whatsapp-web.js": {
+      "unzipper": "0.12.5"
+    }
   }
 }

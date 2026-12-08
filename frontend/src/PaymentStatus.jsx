@@ -85,6 +85,19 @@ export function PaymentStatus() {
           {d?.isTest && <span className="test-tag">Razorpay Test Mode</span>}
         </div>
 
+        <div className="sr-only" role="status" aria-atomic="true">
+          {state.loading
+            ? 'Verifying payment'
+            : status === 'pending'
+              ? 'Verification pending. Please do not pay again.'
+              : status === 'failed'
+                ? 'Payment failed'
+                : !d?.verified
+                  ? 'Payment verification incomplete'
+                  : status === 'refunded'
+                    ? 'Payment refunded'
+                    : d.isTest ? 'Test payment verified' : 'Payment verified'}
+        </div>
         {state.loading ? (
           <div className="status-body">
             <Clock3 size={28} />

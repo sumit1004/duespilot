@@ -50,6 +50,7 @@ export async function evaluateCommunicationPolicy({
   documentId = null,
   paymentLink = null,
   incomingEmail = null,
+  processingSource,
   hasSensitiveContext = false,
   isAmbiguous = false,
 }) {
@@ -112,6 +113,10 @@ export async function evaluateCommunicationPolicy({
   }
 
   // 3. Automatic mode safety gates — transport, allowlist, sensitive financial, disputes, loops, rate limits
+  // A model can echo attacker-controlled links or payment instructions in otherwise ordinary prose.
+  if (processingSource === 'AI') {
+    return outcome('require_approval', 'Owner review required for model-written messages.')
+  }
   if (effectiveChannel === 'whatsapp') {
     if (!isSessionReady(businessId)) {
       return outcome(

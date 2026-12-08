@@ -822,6 +822,11 @@ footer {
   margin-bottom: 7px;
 }
 
+.auth-card p a {
+  text-decoration: underline;
+  text-underline-offset: 0.16em;
+}
+
 .auth-card>p:last-child {
   margin: 20px 0 0;
   text-align: center;

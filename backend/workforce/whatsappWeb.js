@@ -12,7 +12,10 @@ const { Client, LocalAuth, MessageMedia } = pkg
 const require = createRequire(import.meta.url)
 const execFileAsync = promisify(execFile)
 
-const SESSION_ROOT = path.resolve(process.cwd(), '.local', 'whatsapp-sessions')
+const SESSION_ROOT = path.resolve(
+  process.cwd(), '.local',
+  env.NODE_ENV === 'test' ? 'qa-whatsapp-sessions' : 'whatsapp-sessions',
+)
 const sessions = new Map()
 const incomingHandlers = new Set()
 const ackHandlers = new Set()
@@ -293,6 +296,8 @@ export async function resolveIncomingSenderPhone(client, msg) {
 }
 
 async function clearLocalAuthDir(businessId) {
+  // A simulated logout must never touch a real Chromium profile with the same workspace ID.
+  if (customClientFactory) return
   const dir = path.join(SESSION_ROOT, `session-ws-${Number(businessId)}`)
   await rm(dir, { recursive: true, force: true }).catch(() => {})
 }

@@ -1628,7 +1628,7 @@ export async function attendanceContext(req, res) {
   const token = z
     .string()
     .regex(/^[a-f0-9]{64}$/)
-    .parse(req.body.token)
+    .parse(req.body?.token)
   const row = await one(
     'SELECT b.name company,w.name,a.action,a.origin FROM ops_attendance a JOIN businesses b ON b.id=a.business_id JOIN workforce_workers w ON w.id=a.worker_id LEFT JOIN ops_attendance_settings p ON p.business_id=a.business_id WHERE a.token_hash=? AND a.expires>UTC_TIMESTAMP() AND a.confirmed IS NULL AND a.challenge IS NULL AND w.active=1 AND w.consent=1 AND COALESCE(p.enabled,1)=1',
     [hash(token)],

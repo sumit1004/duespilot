@@ -81,8 +81,15 @@ export function createApp() {
     await query('SELECT 1')
     res.json({ status: 'ready', database: 'connected' })
   })
-  app.post('/api/attendance/context',attendanceContext)
-  app.post('/api/attendance/location',locate)
+  const attendanceLimiter = rateLimit({
+    windowMs: 60000,
+    limit: 60,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: 'Too many attendance verification requests. Please wait a minute and retry.' },
+  })
+  app.post('/api/attendance/context', attendanceLimiter, attendanceContext)
+  app.post('/api/attendance/location', attendanceLimiter, locate)
   auth(app)
   app.use('/api/operations',operations)
   app.use('/api/workforce',workforce)

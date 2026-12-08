@@ -8,11 +8,16 @@ import { env, query, pool } from '../backend/db.js'
 import { createApp } from '../backend/server.js'
 import { setRazorpayClientFactory } from '../backend/razorpay.js'
 import { samplePDF, sampleRow } from './fixtures.js'
+import { auditPage, observeRequests } from './accessibility.js'
 if (!/_(qa|test)$/.test(process.env.DB_NAME || ''))
   throw Error('Set DB_NAME to a dedicated schema ending in _qa or _test before running this suite.')
 // Use a separate local HTTP server, real MySQL, and deterministic offline integration configuration.
 env.GEMINI_API_KEY = ''
 env.LIVE_EMAIL_ENABLED = 'false'
+// First signup in an empty schema gets ID 1, also the default merchant ID.
+env.RAZORPAY_ENABLED = 'false'
+env.RAZORPAY_WORKSPACE_ID = '2147483647'
+env.RAZORPAY_EXPECTED_ACCOUNT_ID = ''
 const server = createApp().listen(0, '127.0.0.1')
 await new Promise((ok) => server.once('listening', ok))
 const origin = 'http://127.0.0.1:' + server.address().port
@@ -26,16 +31,19 @@ const executable =
 let browser, signupEmail
 try {
   browser = await chromium.launch({ executablePath: executable, headless: true })
-  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } })
+  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } })
+  const page = await context.newPage()
   const errors = []
+  observeRequests(page, errors)
   page.on('pageerror', (e) => errors.push(e.message))
   page.on('console', (m) => {
     if (m.type() === 'error') errors.push(m.text())
   })
-  await mkdir('test-results', { recursive: true })
+  const capture = process.env.CAPTURE_TEST_IMAGES === 'true'
+  if (capture) await mkdir('test-results', { recursive: true })
   await page.goto(origin)
   await page.getByRole('heading', { name: /Stop chasing payments/ }).waitFor()
-  await page.screenshot({ path: 'test-results/landing.png' })
+  if (capture) await page.screenshot({ path: 'test-results/landing.png' })
   await page.getByRole('link', { name: 'Get Started Free', exact: true }).first().click()
   signupEmail = randomUUID() + '@example.invalid'
   await page.getByLabel('Full name').fill('Browser Owner')
@@ -44,6 +52,12 @@ try {
   await page.locator('input[name=password]').fill('DemoPass32095')
   await page.getByLabel('Confirm password').fill('DemoPass32095')
   await page.getByRole('button', { name: 'Create workspace' }).click()
+  await page.getByRole('heading', { name: 'Welcome, Browser' }).waitFor()
+  await context.clearCookies()
+  await page.goto(origin + '/login')
+  await page.getByLabel('Email address').fill(signupEmail)
+  await page.locator('input[name=password]').fill('DemoPass32095')
+  await page.getByRole('button', { name: 'Log in' }).click()
   await page.getByRole('heading', { name: 'Welcome, Browser' }).waitFor()
 
   await page.getByRole('link', { name: 'Workforce', exact: true }).click()
@@ -68,6 +82,20 @@ try {
   await manualRow.getByText('Operations').waitFor()
   await manualRow.getByRole('button',{name:'Deactivate'}).click()
   await manualRow.getByRole('button',{name:'Reactivate'}).waitFor()
+  await auditPage(page, 'populated workers', errors)
+  await page.getByRole('navigation', { name: 'Workforce sections' }).getByRole('link', { name: 'Tasks' }).click()
+  const assign = page.getByRole('button', { name: 'Assign task' })
+  await assign.focus()
+  await page.keyboard.press('Enter')
+  const assignment = page.getByRole('dialog', { name: 'Assign task' })
+  await assignment.getByLabel('Task title').fill('Reconcile synthetic fixtures')
+  await assignment.locator('select[name=ids]').selectOption({ index: 0 })
+  await assignment.getByLabel('Deadline in workspace time').fill(new Date(Date.now() + 172800000).toISOString().slice(0, 16))
+  await assignment.getByRole('button', { name: 'Assign task' }).click()
+  await assignment.getByText(/Assigned TASK-/).waitFor()
+  await page.keyboard.press('Escape')
+  await assignment.waitFor({ state: 'hidden' })
+  await page.locator('summary').filter({ hasText: 'Reconcile synthetic fixtures' }).waitFor()
   await page.getByRole('link', { name: 'Notifications', exact: true }).click()
   assert.equal(await page.getByRole('heading', { name: 'Connect WhatsApp' }).count(), 0)
   await page.getByText(/Shared WhatsApp Connection/).first().waitFor()
@@ -127,6 +155,7 @@ try {
     .getByRole('button', { name: 'Record payment', exact: true })
     .click()
   await page.getByText('Partially paid', { exact: true }).waitFor()
+  await auditPage(page, 'partially paid invoice', errors)
   const download = page.waitForEvent('download')
   await page.getByRole('link', { name: 'Export evidence' }).click()
   assert.match((await download).suggestedFilename(), /\.pdf$/)
@@ -142,7 +171,7 @@ try {
   await page.locator('.dp-tabs').getByRole('link',{name:'Attendance',exact:true}).click()
   await page.getByRole('button',{name:'Sync Attendance'}).click()
   await page.getByText(/Mobile attendance/i).first().waitFor()
-  await page.screenshot({ path: 'test-results/settings.png' })
+  if (capture) await page.screenshot({ path: 'test-results/settings.png' })
   await page.goto(origin + '/app/reports')
   await page.getByRole('heading',{name:'Daily Business Report',exact:true}).waitFor()
   await page.reload()
@@ -156,9 +185,9 @@ try {
   await page.goto(origin + '/app/overview')
   await page.getByRole('heading', { name: /Welcome,/ }).waitFor()
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
-  await page.screenshot({ path: 'test-results/mobile-overview.png' })
+  if (capture) await page.screenshot({ path: 'test-results/mobile-overview.png' })
   await page.goto(origin)
-  await page.screenshot({ path: 'test-results/mobile-landing.png' })
+  if (capture) await page.screenshot({ path: 'test-results/mobile-landing.png' })
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
   await page.goto(origin + '/app/overview')
   // Test T: complete universal multi-file upload workflow (CSV + XLSX + PDF) -> review -> edit -> import -> verify dashboard & MySQL
@@ -211,7 +240,7 @@ try {
   // Fix missing email on E2E-CSV-1 (row 1) and confirm ₹0 paid on E2E-PDF-1 (row 4)
   await page.getByLabel('Buyer email row 1').fill('fixedbuyer@example.invalid')
   await page.getByLabel('Opening paid row 4').fill('0')
-  await page.screenshot({ path: 'test-results/upload-preview.png' })
+  if (capture) await page.screenshot({ path: 'test-results/upload-preview.png' })
   await page
     .getByLabel('I verified the opening payment information for all selected invoices.')
     .check()
@@ -249,7 +278,7 @@ try {
   assert.equal(await page.getByText('> Quoted line here').count(), 0)
   await page.getByRole('button', { name: 'Show quoted history' }).click()
   await page.getByText('> Quoted line here').waitFor()
-  await page.screenshot({ path: 'test-results/detail-conversation.png' })
+  if (capture) await page.screenshot({ path: 'test-results/detail-conversation.png' })
 
   await page.getByLabel('Invoice recovery mode').selectOption('manual')
   await page.getByText('Manual override').waitFor()
@@ -278,7 +307,7 @@ try {
   await page.getByRole('heading', { name: 'Gemini AI', exact: true }).waitFor()
   await page.getByRole('heading', { name: 'Razorpay Payments', exact: true }).waitFor()
   await page.getByText('Payment gateway not connected', { exact: true }).first().waitFor()
-  await page.screenshot({ path: 'test-results/settings-ai-autopilot.png' })
+  if (capture) await page.screenshot({ path: 'test-results/settings-ai-autopilot.png' })
   await page.goto(
     origin +
       '/payment/status?razorpay_payment_id=pay_invalid&razorpay_payment_link_id=plink_invalid&razorpay_payment_link_status=paid&razorpay_signature=bad',
@@ -374,6 +403,7 @@ try {
       .digest('hex')
 
     const pubPage = await browser.newPage({ viewport: { width: 1280, height: 800 } })
+    observeRequests(pubPage, errors)
     pubPage.on('pageerror', (e) => errors.push(e.message))
     pubPage.on('console', (m) => {
       if (m.type() === 'error') errors.push(m.text())
@@ -382,7 +412,7 @@ try {
       `${origin}/payment/status?razorpay_payment_id=${payId}&razorpay_payment_link_id=${plinkId}&razorpay_payment_link_reference_id=${refId}&razorpay_payment_link_status=paid&razorpay_signature=${sig}`,
     )
     await pubPage.getByRole('heading', { name: 'Verification pending' }).waitFor()
-    await pubPage.getByText(/Please do not pay again/).waitFor()
+    await pubPage.locator('p').filter({ hasText: /Please do not pay again/ }).waitFor()
 
     // Flip remote payment to captured and let the UI auto-poll to verified without reloading
     publicPayState = 'captured'

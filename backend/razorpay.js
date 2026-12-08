@@ -550,6 +550,36 @@ function makeReferenceId(b, invoiceId) {
   return `DP_${b}_${invoiceId}_${randomBytes(5).toString('hex')}`.slice(0, 40)
 }
 
+// Resolve identity from our own account-scoped row, never from payer-supplied notes.
+async function fetchBoundLink(client, row) {
+  const link = await client.paymentLink.fetch(row.provider_payment_link_id)
+  requireThat(
+    link?.id === row.provider_payment_link_id && link.reference_id === row.reference_id &&
+      link.currency === 'INR' && Number(link.amount) === Number(row.amount_paise),
+    502,
+    'Provider payment link does not match the recorded link.',
+  )
+  return link
+}
+
+function paymentEntries(link) {
+  return Array.isArray(link.payments) ? link.payments : link.payments ? [link.payments] : []
+}
+
+function hasPayment(link, id) {
+  return paymentEntries(link).some((entry) => (entry?.payment_id || entry?.id) === id)
+}
+
+async function fetchBoundPayment(client, id) {
+  const payment = await client.payments.fetch(id)
+  requireThat(payment?.id === id, 502, 'Provider payment ID mismatch.')
+  if (payment.status === 'captured' || payment.status === 'refunded') {
+    requireThat(payment.currency === 'INR', 502, 'Provider payment currency mismatch.')
+    requireThat(Number.isSafeInteger(payment.amount) && payment.amount > 0, 502, 'Invalid payment amount in paise.')
+  }
+  return payment
+}
+
 function isLinkExpired(row) {
   if (!row.expires_at) return false
   const expMs = Date.parse(String(row.expires_at).replace(' ', 'T') + 'Z')
@@ -665,7 +695,7 @@ export async function getOrCreatePaymentLink(b, invoiceId, opts = {}) {
 
     let activeLink = null
     for (const row of existingLinks) {
-      const remote = await client.paymentLink.fetch(row.provider_payment_link_id)
+      const remote = await fetchBoundLink(client, row)
       const synced = await upsertPaymentLinkRecord(undefined, b, invoiceId, cfg, remote)
       await reconcilePaymentLinkPayments(b, invoiceId, cfg, client, remote, 'Razorpay Poll')
       inv = await loadInvoice(b, invoiceId)
@@ -872,7 +902,7 @@ export async function cancelPaymentLink(b, invoiceId, linkId) {
           [b, invoiceId],
         )
     requireThat(row, 404, 'Payment link not found.')
-    const remote = await client.paymentLink.fetch(row.provider_payment_link_id)
+    const remote = await fetchBoundLink(client, row)
     const fresh = await upsertPaymentLinkRecord(undefined, b, invoiceId, cfg, remote)
     await reconcilePaymentLinkPayments(b, invoiceId, cfg, client, remote, 'Razorpay Poll')
 
@@ -1300,15 +1330,10 @@ async function applyVerifiedRefund({ b, invoiceId, cfg, refund, verificationSour
 }
 
 async function reconcilePaymentLinkPayments(b, invoiceId, cfg, client, plink, verificationSource) {
-  const entries = Array.isArray(plink.payments)
-    ? plink.payments
-    : plink.payments
-      ? [plink.payments]
-      : []
-  for (const entry of entries) {
+  for (const entry of paymentEntries(plink)) {
     const payId = entry?.payment_id || entry?.id
     if (!payId) continue
-    const payment = await client.payments.fetch(payId)
+    const payment = await fetchBoundPayment(client, payId)
     if (payment.status === 'captured' || payment.status === 'refunded') {
       await applyVerifiedCapturedPayment({
         b,
@@ -1348,16 +1373,16 @@ export async function syncInvoicePayments(b, invoiceId) {
       [b, invoiceId, cfg.providerAccountId, cfg.mode],
     )
     for (const row of links) {
-      const remote = await client.paymentLink.fetch(row.provider_payment_link_id)
+      const remote = await fetchBoundLink(client, row)
       await upsertPaymentLinkRecord(undefined, b, invoiceId, cfg, remote)
       await reconcilePaymentLinkPayments(b, invoiceId, cfg, client, remote, 'Razorpay Poll')
     }
     const existingPayments = await query(
-      "SELECT DISTINCT provider_payment_id FROM payments WHERE business_id=? AND invoice_id=? AND payment_source='Razorpay' AND provider_payment_id IS NOT NULL",
-      [b, invoiceId],
+      "SELECT DISTINCT provider_payment_id FROM payments WHERE business_id=? AND invoice_id=? AND provider_account_id=? AND provider_mode=? AND payment_source='Razorpay' AND provider_payment_id IS NOT NULL",
+      [b, invoiceId, cfg.providerAccountId, cfg.mode],
     )
     for (const p of existingPayments) {
-      const remotePay = await client.payments.fetch(p.provider_payment_id)
+      const remotePay = await fetchBoundPayment(client, p.provider_payment_id)
       if (Number(remotePay.amount_refunded || 0) > 0 || remotePay.status === 'refunded') {
         await syncPaymentRefunds(b, invoiceId, cfg, client, remotePay, 'Razorpay Poll')
       }
@@ -1383,15 +1408,15 @@ async function resolveInvoiceForWebhookPayload(cfg, payload) {
 
   if (plinkId) {
     const link = await one(
-      'SELECT * FROM payment_links WHERE provider_account_id=? AND provider_mode=? AND provider_payment_link_id=?',
-      [cfg.providerAccountId, cfg.mode, plinkId],
+      'SELECT * FROM payment_links WHERE provider_account_id=? AND provider_mode=? AND provider_payment_link_id=? AND business_id=?',
+      [cfg.providerAccountId, cfg.mode, plinkId, cfg.workspaceId],
     )
     if (link) return { b: link.business_id, invoiceId: link.invoice_id, link }
   }
   if (refId) {
     const link = await one(
-      'SELECT * FROM payment_links WHERE reference_id=? AND business_id=?',
-      [refId, cfg.workspaceId],
+      'SELECT * FROM payment_links WHERE reference_id=? AND business_id=? AND provider_account_id=? AND provider_mode=?',
+      [refId, cfg.workspaceId, cfg.providerAccountId, cfg.mode],
     )
     if (link) return { b: link.business_id, invoiceId: link.invoice_id, link }
   }
@@ -1405,23 +1430,6 @@ async function resolveInvoiceForWebhookPayload(cfg, payload) {
     if (payRow) return { b: payRow.business_id, invoiceId: payRow.invoice_id, link: null }
   }
 
-  const noteWorkspace = Number(paymentEntity?.notes?.workspace_id || plinkEntity?.notes?.workspace_id || 0)
-  const noteInvoiceId = Number(paymentEntity?.notes?.invoice_id || plinkEntity?.notes?.invoice_id || 0)
-  if (noteWorkspace === cfg.workspaceId && noteInvoiceId > 0) {
-    const invRow = await one('SELECT id,business_id FROM invoices WHERE id=? AND business_id=?', [
-      noteInvoiceId,
-      cfg.workspaceId,
-    ])
-    if (invRow) {
-      const knownLink = await one(
-        'SELECT * FROM payment_links WHERE business_id=? AND invoice_id=? ORDER BY id DESC LIMIT 1',
-        [cfg.workspaceId, invRow.id],
-      )
-      if (knownLink || plinkId) {
-        return { b: invRow.business_id, invoiceId: invRow.id, link: knownLink || null }
-      }
-    }
-  }
   return null
 }
 
@@ -1435,6 +1443,13 @@ export async function processWebhookEvent(eventRowId) {
 
   try {
     assertConfiguredAndReady(cfg)
+    requireThat(
+      eventRow.signature_verified && eventRow.business_id === cfg.workspaceId &&
+        eventRow.provider_mode === cfg.mode &&
+        (!cfg.expectedAccountId || eventRow.provider_account_id === cfg.expectedAccountId),
+      403,
+      'Webhook is outside the configured merchant or environment.',
+    )
     const client = getClient(cfg)
     const target = await resolveInvoiceForWebhookPayload(cfg, payload)
     if (!target) {
@@ -1459,9 +1474,9 @@ export async function processWebhookEvent(eventRowId) {
       eventType === 'payment_link.cancelled' ||
       eventType === 'payment_link.expired'
     ) {
-      const targetPlinkId = plinkEntity?.id || link?.provider_payment_link_id
-      if (targetPlinkId) {
-        const remoteLink = await client.paymentLink.fetch(targetPlinkId)
+      if (link) {
+        requireThat(!plinkEntity?.id || plinkEntity.id === link.provider_payment_link_id, 409, 'Webhook link mismatch.')
+        const remoteLink = await fetchBoundLink(client, link)
         await upsertPaymentLinkRecord(undefined, b, invoiceId, cfg, remoteLink)
         await reconcilePaymentLinkPayments(
           b,
@@ -1477,14 +1492,23 @@ export async function processWebhookEvent(eventRowId) {
     if (eventType === 'payment.captured' || eventType === 'payment.failed') {
       const payId = paymentEntity?.id
       if (payId) {
-        const remotePay = await client.payments.fetch(payId)
+        const remotePay = await fetchBoundPayment(client, payId)
         if (remotePay.status === 'captured') {
+          if (!link) {
+            // A payment already recorded for this workspace can arrive again without its link.
+            requireThat(await one(
+              'SELECT id FROM payments WHERE business_id=? AND invoice_id=? AND provider_account_id=? AND provider_mode=? AND provider_payment_id=?',
+              [b, invoiceId, cfg.providerAccountId, cfg.mode, payId],
+            ), 409, 'No recorded link for this payment.')
+          } else {
+            requireThat(hasPayment(await fetchBoundLink(client, link), payId), 409, 'Payment not yet listed on this link.')
+          }
           await applyVerifiedCapturedPayment({
             b,
             invoiceId,
             cfg,
             payment: remotePay,
-            plinkId: plinkEntity?.id || link?.provider_payment_link_id || null,
+            plinkId: link?.provider_payment_link_id || null,
             verificationSource: 'Razorpay Webhook',
           })
         } else if (remotePay.status === 'failed' || eventType === 'payment.failed') {
@@ -1585,7 +1609,7 @@ export async function ingestWebhookEvent(rawBody, headers = {}) {
   }
 
   const incomingAccountId = String(payload?.account_id || '').trim()
-  if (cfg.expectedAccountId && incomingAccountId && incomingAccountId !== cfg.expectedAccountId) {
+  if (cfg.expectedAccountId && incomingAccountId !== cfg.expectedAccountId) {
     throw fail(403, 'Webhook account_id does not match configured Razorpay merchant account.')
   }
 
@@ -1840,6 +1864,9 @@ export async function getReceiptStatusByToken(token) {
   await upsertPaymentLinkRecord(undefined, cfg.workspaceId, linkRow.invoice_id, cfg, remoteLink)
 
   if (remotePay.status === 'captured') {
+    if (!hasPayment(remoteLink, remotePay.id)) {
+      return { verified: false, status: 'unverified', ...baseFlags, message: 'Payment is not listed on this payment link.' }
+    }
     await applyVerifiedCapturedPayment({
       b: cfg.workspaceId,
       invoiceId: linkRow.invoice_id,
@@ -1924,7 +1951,7 @@ export async function verifyAndRecordCallback(params = {}) {
   try {
     const client = getClient(cfg)
     remoteLink = await client.paymentLink.fetch(plinkId)
-    remotePay = await client.payments.fetch(paymentId)
+    remotePay = await fetchBoundPayment(client, paymentId)
   } catch {
     const inv = await loadInvoice(cfg.workspaceId, linkRow.invoice_id)
     return buildPublicReceiptPayload(
@@ -1939,6 +1966,17 @@ export async function verifyAndRecordCallback(params = {}) {
   await upsertPaymentLinkRecord(undefined, cfg.workspaceId, linkRow.invoice_id, cfg, remoteLink)
 
   if (remotePay.status === 'captured') {
+    if (!hasPayment(remoteLink, remotePay.id)) {
+      const inv = await loadInvoice(cfg.workspaceId, linkRow.invoice_id)
+      return buildPublicReceiptPayload(
+        cfg,
+        linkRow,
+        inv,
+        { ...remotePay, status: 'authorized' },
+        'Razorpay API Status Check',
+        receiptToken,
+      )
+    }
     await applyVerifiedCapturedPayment({
       b: cfg.workspaceId,
       invoiceId: linkRow.invoice_id,

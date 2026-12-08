@@ -75,6 +75,7 @@
 .dp-threadlist-controls{display:flex;flex-direction:column;gap:10px;padding:14px;border-bottom:1px solid var(--line);background:white;flex-shrink:0}
 .dp-inbox-search{display:flex;align-items:center;gap:8px;flex:0 0 auto;border:1px solid #cfdcd5;border-radius:9px;padding:0 12px;height:38px;background:#fafcfb;color:var(--muted);width:100%;max-width:none}
 .dp-inbox-search:focus-within{border-color:var(--primary);background:white}
+.dp-shell .dp-inbox-search:focus-within,.dp-shell .conv-search:focus-within{outline:3px solid var(--dark);outline-offset:2px}
 .dp-inbox-search input{border:0;background:transparent;width:100%;font-size:13.5px;color:var(--ink);padding:0;min-width:0}
 .dp-inbox-search input:focus-visible{outline:none}
 .dp-shell .channel-tabs.dp-seg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:3px;padding:3px;background:#eef3f0;border-radius:9px;width:100%}

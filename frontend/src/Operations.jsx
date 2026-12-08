@@ -346,7 +346,7 @@ export function AttendanceLink() {
           </span>
         </div>
         <h1 style={{ fontSize: 22, marginBottom: 6 }}>Verify attendance location</h1>
-        {loading && <p>Loading attendance request…</p>}
+        {loading && <p role="status">Loading attendance request…</p>}
         {loadErr && <Notice bad>{loadErr}</Notice>}
         {!loading && context && (
           <>
