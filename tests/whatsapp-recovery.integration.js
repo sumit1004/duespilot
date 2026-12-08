@@ -6,7 +6,7 @@ import request from 'supertest'
 import * as XLSX from 'xlsx'
 import { PDFParse } from 'pdf-parse'
 import { createApp } from '../backend/server.js'
-import { env, query, one, pool } from '../backend/db.js'
+import { env, query, one, pool, exclusive } from '../backend/db.js'
 import { samplePDF, sampleRow } from './fixtures.js'
 import { setAiClientFactory } from '../backend/ai.js'
 import { setRazorpayClientFactory, reconcilePendingPayments } from '../backend/razorpay.js'
@@ -75,6 +75,11 @@ function makeFakeWaClient(sentMessages, onSend) {
       client.emit('ready')
     }, 10)
   }
+  client.getContactLidAndPhone = async (ids) =>
+    ids.map((id) => ({
+      lid: id,
+      pn: id === '134347365552361@lid' ? '919555544444@c.us' : '',
+    }))
   client.getNumberId = async (digits) => ({ _serialized: `${digits}@c.us`, user: digits })
   client.sendMessage = async (chatId, content, options = {}) => {
     if (onSend?.failNext) {
@@ -725,6 +730,68 @@ test('End-to-end two-way WhatsApp buyer recovery, Razorpay settlement, multi-cha
     const updatedPlain = await details(b, rPlain.body.id)
     assert.equal(updatedPlain.buyer_phone, '+919555544444')
     assert.equal(updatedPlain.preferred_channel, 'both')
+
+    // 18. Regression: exact failing @lid ID, lock release after exception, concurrent duplicate, unresolved @lid rejection & diagnostics
+    await assert.rejects(
+      exclusive('duespilot:wa-in:' + b + ':false_134347365552361@lid_EXC_TEST', async () => {
+        throw new Error('Simulated lock body failure')
+      }),
+      /Simulated lock body failure/,
+    )
+    const reacquired = await exclusive('duespilot:wa-in:' + b + ':false_134347365552361@lid_EXC_TEST', async () => 'released_cleanly')
+    assert.equal(reacquired, 'released_cleanly')
+
+    // Reconnect client after prior disconnect test -> listener works after restart/reconnect without duplicate dispatch
+    const rConn2 = await call(c1, 'post', '/workforce/whatsapp/connect', {})
+    assert.equal(rConn2.status, 200)
+    const client2 = waClients.get(b)
+    await waitFor(async () => (await getSessionStatus(b)).connected)
+
+    // Unresolved @lid sender ignored safely without guessing LID digits, diagnostic recorded
+    client2.emit('message', {
+      id: { _serialized: 'false_999888777666@lid_UNRESOLVED_XYZ' },
+      from: '999888777666@lid',
+      fromMe: false,
+      body: 'Secret unresolved message',
+      type: 'chat',
+      timestamp: Math.floor(Date.now() / 1000),
+    })
+    await new Promise((r) => setTimeout(r, 80))
+    const diagUnresolved = await getSessionStatus(b)
+    assert.match(diagUnresolved.diagnostics.lastIncomingError, /@lid contact could not be resolved/i)
+    assert.equal((await query("SELECT id FROM emails WHERE business_id=? AND message_id LIKE '%UNRESOLVED_XYZ%'", [b])).length, 0)
+
+    // Exact failing @lid message ID concurrent duplicate -> processed once, raw message_id preserved, zero lock-length errors
+    const exactLidMsgId = 'false_134347365552361@lid_ACE03A729884B824F47AEBE43192C95D'
+    client2.emit('message', {
+      id: { _serialized: exactLidMsgId },
+      from: '134347365552361@lid',
+      fromMe: false,
+      body: 'What is my balance please?',
+      type: 'chat',
+      timestamp: Math.floor(Date.now() / 1000),
+    })
+    client2.emit('message', {
+      id: { _serialized: exactLidMsgId },
+      from: '134347365552361@lid',
+      fromMe: false,
+      body: 'What is my balance please?',
+      type: 'chat',
+      timestamp: Math.floor(Date.now() / 1000),
+    })
+    const lidReply = await waitFor(() =>
+      sentMessages.find((m) => m.chatId === '919555544444@c.us' && /verified ledger/i.test(m.content || '')),
+    )
+    assert.ok(lidReply, 'Expected resolved @lid buyer balance enquiry reply')
+    const persistedLidEmails = await query('SELECT id FROM emails WHERE business_id=? AND message_id=?', [
+      b,
+      'wa:' + exactLidMsgId,
+    ])
+    assert.equal(persistedLidEmails.length, 1)
+    const diagOk = await getSessionStatus(b)
+    assert.equal(diagOk.diagnostics.listenerActive, true)
+    assert.ok(diagOk.diagnostics.lastProcessedAt)
+    assert.equal(diagOk.diagnostics.incomingFailures, 0)
   } finally {
     setWhatsAppWebFactory(null)
     setAiClientFactory(null)

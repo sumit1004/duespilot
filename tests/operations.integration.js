@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto'
 import request from 'supertest'
 import { PDFParse } from 'pdf-parse'
 import { createApp } from '../backend/server.js'
+import { createAttendanceGatewayApp } from '../backend/attendanceGateway.js'
 import { query, one, pool, env } from '../backend/db.js'
 import { setAiClientFactory } from '../backend/ai.js'
 import { setWhatsAppWebFactory } from '../backend/workforce/whatsappWeb.js'
@@ -433,6 +434,144 @@ test('Business operations end-to-end: tasks, smart attendance, copilot, owner co
       [b],
     )
     assert.equal(dailyRows.length, 1)
+
+    // 7. Regression: Attendance gateway route isolation, 5 deterministic Hindi/English phrases (0 Gemini), duplicate check-in & check-out, expired/inaccurate/wrong-worker checks
+    const gwApp = createAttendanceGatewayApp()
+    const gw = request(gwApp)
+    assert.equal((await gw.get('/health/attendance')).status, 200)
+    assert.equal((await gw.get('/api/auth/me')).status, 404)
+    assert.equal((await gw.get('/api/invoices')).status, 404)
+    assert.equal((await gw.get('/api/workforce')).status, 404)
+    assert.equal((await gw.get('/api/operations')).status, 404)
+    assert.equal((await gw.get('/')).status, 404)
+
+    // Already checked in worker sending duplicate Check in -> rejected without Gemini calls
+    setAiClientFactory(() => ({
+      models: {
+        async generateContent() {
+          throw new Error('Gemini must NOT be called for routine attendance')
+        },
+      },
+    }))
+    await routeOperations({
+      businessId: b,
+      senderPhone: '+919811122233',
+      msg: { id: { _serialized: 'w_dup_in_1' }, body: 'Check in' },
+    })
+    await drain()
+    assert.ok(sent.some((m) => m.chatId === '919811122233@c.us' && /already checked in today/i.test(m.text)))
+
+    // Register a second worker to test inaccurate/expired/wrong-worker confirmation + Hindi attendance phrases -> Check out
+    const w2Res = await call(c, 'post', '/workforce/workers', {
+      code: 'WK-ATT-2',
+      name: 'Priya S',
+      mobile: '+919811122244',
+      department: 'Field',
+      designation: 'Executive',
+      language: 'Hindi',
+      consent: true,
+      active: true,
+      salary: '15000',
+      pay_day: 1,
+    })
+    assert.equal(w2Res.status, 201, w2Res.text)
+    const priyaId = (await one("SELECT id FROM workforce_workers WHERE business_id=? AND code='WK-ATT-2'", [b])).id
+
+    for (const [idx, phrase] of ['Attendance', 'Main office aa gaya', 'Attendance laga do'].entries()) {
+      await routeOperations({
+        businessId: b,
+        senderPhone: '+919811122244',
+        msg: { id: { _serialized: `w2_phrase_${idx}` }, body: phrase },
+      })
+    }
+    await drain()
+    const priyaLinks = sent.filter((m) => m.chatId === '919811122244@c.us' && /\/attendance#([a-f0-9]{64})/.test(m.text))
+    assert.equal(priyaLinks.length, 3)
+    const priyaToken = priyaLinks[2].text.match(/\/attendance#([a-f0-9]{64})/)[1]
+
+    // Prior invalidated token rejected (410)
+    const oldToken = priyaLinks[0].text.match(/\/attendance#([a-f0-9]{64})/)[1]
+    assert.equal((await gw.post('/api/attendance/context').send({ token: oldToken })).status, 410)
+
+    // Inaccurate location rejected via gateway (422)
+    assert.equal((await gw.post('/api/attendance/context').send({ token: priyaToken })).status, 200)
+    const inaccRes = await gw.post('/api/attendance/location').send({
+      token: priyaToken,
+      lat: 28.61395,
+      lng: 77.20905,
+      accuracy: 95,
+      timestamp: Date.now(),
+    })
+    assert.equal(inaccRes.status, 422)
+    assert.match(inaccRes.body.error, /accuracy insufficient/i)
+
+    // Valid location via gateway -> 8-hex challenge
+    const gwOk = await gw.post('/api/attendance/location').send({
+      token: priyaToken,
+      lat: 28.61395,
+      lng: 77.20905,
+      accuracy: 15,
+      timestamp: Date.now(),
+    })
+    assert.equal(gwOk.status, 200, gwOk.text)
+    const pChall = gwOk.body.challenge
+
+    // Wrong worker cannot confirm Priya's attendance challenge
+    await routeOperations({
+      businessId: b,
+      senderPhone: '+919811122233',
+      msg: { id: { _serialized: 'wrong_worker_confirm_1' }, body: `CONFIRM ${pChall}` },
+    })
+    assert.equal((await query('SELECT id FROM ops_attendance WHERE business_id=? AND worker_id=? AND confirmed IS NOT NULL', [b, priyaId])).length, 0)
+
+    // Priya confirms -> recorded, replay rejected, then Check out full cycle
+    await routeOperations({
+      businessId: b,
+      senderPhone: '+919811122244',
+      msg: { id: { _serialized: 'priya_confirm_in' }, body: `CONFIRM ${pChall}` },
+    })
+    await routeOperations({
+      businessId: b,
+      senderPhone: '+919811122244',
+      msg: { id: { _serialized: 'priya_confirm_replay' }, body: `CONFIRM ${pChall}` },
+    })
+    assert.equal((await query("SELECT id FROM ops_attendance WHERE business_id=? AND worker_id=? AND action='in' AND confirmed IS NOT NULL", [b, priyaId])).length, 1)
+
+    await routeOperations({
+      businessId: b,
+      senderPhone: '+919811122244',
+      msg: { id: { _serialized: 'priya_checkout_req' }, body: 'Check out' },
+    })
+    await drain()
+    const outLink = sent.filter((m) => m.chatId === '919811122244@c.us' && /Check-out/.test(m.text)).pop()
+    const outToken = outLink.text.match(/\/attendance#([a-f0-9]{64})/)[1]
+    const outLoc = await gw.post('/api/attendance/location').send({
+      token: outToken,
+      lat: 28.61395,
+      lng: 77.20905,
+      accuracy: 15,
+      timestamp: Date.now(),
+    })
+    assert.equal(outLoc.status, 200)
+    await routeOperations({
+      businessId: b,
+      senderPhone: '+919811122244',
+      msg: { id: { _serialized: 'priya_confirm_out' }, body: `CONFIRM ${outLoc.body.challenge}` },
+    })
+    assert.equal((await query("SELECT id FROM ops_attendance WHERE business_id=? AND worker_id=? AND action='out' AND confirmed IS NOT NULL", [b, priyaId])).length, 1)
+
+    // Expired token rejected cleanly (410)
+    await routeOperations({
+      businessId: b,
+      senderPhone: '+919811122244',
+      msg: { id: { _serialized: 'priya_exp_in' }, body: 'Check in' },
+    })
+    await drain()
+    const expLink = sent.filter((m) => m.chatId === '919811122244@c.us' && /Check-in/.test(m.text)).pop()
+    const expToken = expLink.text.match(/\/attendance#([a-f0-9]{64})/)[1]
+    await query('UPDATE ops_attendance SET expires=UTC_TIMESTAMP()-INTERVAL 1 MINUTE WHERE business_id=? AND worker_id=? AND confirmed IS NULL', [b, priyaId])
+    assert.equal((await gw.post('/api/attendance/context').send({ token: expToken })).status, 410)
+    assert.equal((await gw.post('/api/attendance/location').send({ token: expToken, lat: 28.61395, lng: 77.20905, accuracy: 15, timestamp: Date.now() })).status, 410)
   } finally {
     setWhatsAppWebFactory(null)
     setAiClientFactory(null)

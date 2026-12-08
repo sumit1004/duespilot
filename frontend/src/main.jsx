@@ -33,8 +33,9 @@ function App() {
       })
       .catch((e) => error(e.message))
   useEffect(() => {
+    if (loc.pathname === '/attendance') return
     load()
-  }, [])
+  }, [loc.pathname === '/attendance'])
   useEffect(() => {
     if (!loc.hash) window.scrollTo(0, 0)
   }, [loc.pathname])

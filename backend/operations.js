@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import { randomBytes, randomUUID, createHash } from 'node:crypto'
 import { z } from 'zod'
-import { tx, query, one, requireThat, env } from './db.js'
+import { tx, query, one, requireThat, env, exclusive, getWhatsAppLockName } from './db.js'
 import { settings, campaign } from './workforce/service.js'
 import {
   getAttachmentForBusiness,
@@ -261,6 +261,12 @@ export async function locate(req, res) {
       db,
     )
     return {
+      ok: true,
+      challenge: code,
+      action: r.action,
+      office: r.office,
+      name: r.name,
+      distanceMeters: Math.round(distance),
       summary:
         'Location check passed for ' +
         r.name +
@@ -813,12 +819,12 @@ api.post('/copilot', async (req, res) => {
 })
 
 export async function routeOperations({ businessId: b, msg, senderPhone: phone }) {
-  const rawId = msg?.id?._serialized || msg?.id?.id
+  const rawId = String(msg?.id?._serialized || msg?.id?.id || '').trim()
   if (!phone || !rawId) return false
   const body = String(msg.body || '')
       .trim()
       .slice(0, 4000),
-    k = hash(String(rawId))
+    k = hash(rawId)
   const person = await one(
     'SELECT id FROM workforce_workers WHERE business_id=? AND mobile=? AND active=1 AND consent=1',
     [b, phone],
@@ -843,82 +849,103 @@ export async function routeOperations({ businessId: b, msg, senderPhone: phone }
     'SELECT id FROM live_invoice_balances WHERE business_id=? AND buyer_phone=? AND archived=0 AND whatsapp_consent=1 LIMIT 1',
     [b, phone],
   )
-  if (
-    !ownerCommand &&
-    (!person || (buyer && !ref && !/^(check in|check out|confirm [a-f0-9]{8})$/i.test(body)))
-  )
-    return false
-  const claim = await query(
-    "INSERT IGNORE INTO ops_inbox(business_id,provider_id,phone,body,state) VALUES(?,?,?,?,'Processing')",
-    [b, rawId, phone, /^(verify|confirm) /i.test(body) ? 'Verification response' : body],
-  )
-  if (!claim.affectedRows) return true
+  const isExplicitAttendance =
+    /^(check[ -]?in|check[ -]?out|attendance(?: (?:laga do|mark karo))?|i have arrived|main office aa gaya|confirm [a-f0-9]{8})[.!? ]*$/i.test(
+      body,
+    )
+  if (!ownerCommand && (!person || (buyer && !ref && !isExplicitAttendance))) return false
   try {
-    await tx(async (db) => {
-      const s = await settings(b, db, true),
-        c = await config(b, db),
-        w =
-          person &&
-          (await one(
-            'SELECT * FROM workforce_workers WHERE id=? AND business_id=? AND active=1 AND consent=1 AND mobile=? FOR UPDATE',
-            [person.id, b, phone],
-            db,
-          ))
-      if (!ownerCommand && !w) return
-      const inserted = await event(
-        db,
-        b,
-        k,
-        ownerCommand ? 'Owner command' : 'Worker message',
-        /^(verify|confirm) /i.test(body) ? 'Verification response' : body,
-        w?.id || null,
+    return await exclusive(getWhatsAppLockName(b, rawId, 'ops'), async () => {
+      const claim = await query(
+        "INSERT IGNORE INTO ops_inbox(business_id,provider_id,phone,body,state) VALUES(?,?,?,?,'Processing')",
+        [b, rawId, phone, /^(verify|confirm) /i.test(body) ? 'Verification response' : body],
       )
-      if (!inserted.affectedRows) return
-      if (ownerCommand) {
-        if (c.owner_phone !== phone) return
-        if (/^VERIFY /i.test(body)) {
-          await query(
-            'UPDATE ops_config SET owner_verified=1,challenge=NULL WHERE business_id=? AND owner_phone=? AND expires>UTC_TIMESTAMP() AND challenge=?',
-            [b, phone, hash(body.slice(7).trim())],
+      if (!claim.affectedRows) return true
+      try {
+        await tx(async (db) => {
+          const s = await settings(b, db, true),
+            c = await config(b, db),
+            w =
+              person &&
+              (await one(
+                'SELECT * FROM workforce_workers WHERE id=? AND business_id=? AND active=1 AND consent=1 AND mobile=? FOR UPDATE',
+                [person.id, b, phone],
+                db,
+              ))
+          if (!ownerCommand && !w) return
+          const inserted = await event(
             db,
+            b,
+            k,
+            ownerCommand ? 'Owner command' : 'Worker message',
+            /^(verify|confirm) /i.test(body) ? 'Verification response' : body,
+            w?.id || null,
           )
-          return
-        }
-        if (!c.owner_verified || s.paused) return
-        const stable =
-          k.slice(0, 8) +
-          '-' +
-          k.slice(8, 12) +
-          '-4' +
-          k.slice(13, 16) +
-          '-8' +
-          k.slice(17, 20) +
-          '-' +
-          k.slice(20, 32)
-        const response = await copilot(db, s, body.slice(8), stable)
-        await ownerMessage(db, s, c, 'copilot:' + k, response, 'whatsapp_web', 'explicit')
-        return
-      }
-      if (s.paused) return
-      const reply = (body, file = null) =>
-        message(db, s, w.id, 'reply:' + k, 'Workforce response', body, file)
-      const check =
-        /^(check[ -]?in|check[ -]?out|i have arrived|main office aa gaya|attendance mark karo)[.!]?$/i.exec(
-          body,
-        )
-      if (check) {
-        const origin = env.ATTENDANCE_PUBLIC_ORIGIN
-        if (
-          !(await attendancePolicy(b, db)).enabled ||
-          !c.office ||
-          !origin ||
-          !/^https:\/\//i.test(origin)
-        ) {
-          await reply('Contact the owner to configure the office and public HTTPS attendance link.')
-          return
-        }
+          if (!inserted.affectedRows) return
+          if (ownerCommand) {
+            if (c.owner_phone !== phone) return
+            if (/^VERIFY /i.test(body)) {
+              await query(
+                'UPDATE ops_config SET owner_verified=1,challenge=NULL WHERE business_id=? AND owner_phone=? AND expires>UTC_TIMESTAMP() AND challenge=?',
+                [b, phone, hash(body.slice(7).trim())],
+                db,
+              )
+              return
+            }
+            if (!c.owner_verified || s.paused) return
+            const stable =
+              k.slice(0, 8) +
+              '-' +
+              k.slice(8, 12) +
+              '-4' +
+              k.slice(13, 16) +
+              '-8' +
+              k.slice(17, 20) +
+              '-' +
+              k.slice(20, 32)
+            const response = await copilot(db, s, body.slice(8), stable)
+            await ownerMessage(db, s, c, 'copilot:' + k, response, 'whatsapp_web', 'explicit')
+            return
+          }
+          if (s.paused) return
+          const reply = (body, file = null) =>
+            message(db, s, w.id, 'reply:' + k, 'Workforce response', body, file)
+          const check =
+            /^(check[ -]?in|check[ -]?out|attendance(?: (?:laga do|mark karo))?|i have arrived|main office aa gaya)[.!? ]*$/i.exec(
+              body,
+            )
+          if (check) {
+            const origin = String(env.ATTENDANCE_PUBLIC_ORIGIN || '').trim()
+            if (!(await attendancePolicy(b, db)).enabled) {
+              await reply('Attendance verification is currently disabled by the owner.')
+              return
+            }
+            if (!c.office) {
+              await reply('Contact the owner to configure the office attendance location first.')
+              return
+            }
+            if (!origin || !/^https:\/\//i.test(origin)) {
+              await reply(
+                'Public HTTPS attendance verification is unavailable right now. Ask the owner to enable the HTTPS attendance gateway or record an attendance exception.',
+              )
+              return
+            }
         const token = randomBytes(32).toString('hex'),
           action = /out/i.test(check[1]) ? 'out' : 'in'
+        const todayLocal = localMinute(s.timezone).slice(0, 10)
+        const prevToday = await one(
+          'SELECT action FROM ops_attendance WHERE business_id=? AND worker_id=? AND local_day=? AND confirmed IS NOT NULL ORDER BY confirmed DESC,id DESC LIMIT 1',
+          [b, w.id, todayLocal],
+          db,
+        )
+        if (action === 'in' && prevToday?.action === 'in') {
+          await reply('You are already checked in today (' + todayLocal + '). Send Check out when leaving.')
+          return
+        }
+        if (action === 'out' && (!prevToday || prevToday.action === 'out')) {
+          await reply('No active check-in found for today (' + todayLocal + '). Send Check in first.')
+          return
+        }
         await query(
           'UPDATE ops_attendance SET expires=UTC_TIMESTAMP() WHERE business_id=? AND worker_id=? AND confirmed IS NULL',
           [b, w.id],
@@ -1124,7 +1151,12 @@ export async function routeOperations({ businessId: b, msg, senderPhone: phone }
     ])
     throw err
   }
-  return true
+      return true
+    })
+  } catch (err) {
+    if (err?.status === 409) return true
+    throw err
+  }
 }
 export async function operationsTick(b) {
   await tx(async (db) => {
@@ -1571,7 +1603,7 @@ export async function attendanceContext(req, res) {
     .regex(/^[a-f0-9]{64}$/)
     .parse(req.body.token)
   const row = await one(
-    'SELECT b.name company,w.name,a.action FROM ops_attendance a JOIN businesses b ON b.id=a.business_id JOIN workforce_workers w ON w.id=a.worker_id LEFT JOIN ops_attendance_settings p ON p.business_id=a.business_id WHERE a.token_hash=? AND a.expires>UTC_TIMESTAMP() AND a.confirmed IS NULL AND w.active=1 AND w.consent=1 AND COALESCE(p.enabled,1)=1',
+    'SELECT b.name company,w.name,a.action FROM ops_attendance a JOIN businesses b ON b.id=a.business_id JOIN workforce_workers w ON w.id=a.worker_id LEFT JOIN ops_attendance_settings p ON p.business_id=a.business_id WHERE a.token_hash=? AND a.expires>UTC_TIMESTAMP() AND a.confirmed IS NULL AND a.challenge IS NULL AND w.active=1 AND w.consent=1 AND COALESCE(p.enabled,1)=1',
     [hash(token)],
   )
   requireThat(row, 410, 'Attendance request unavailable or expired.')

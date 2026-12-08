@@ -74,6 +74,12 @@ function getOrCreateEntry(businessId) {
       client: null,
       initPromise: null,
       destroying: false,
+      lastIncomingAt: null,
+      lastIncomingKind: '',
+      lastProcessedAt: null,
+      lastProcessedModule: '',
+      incomingFailures: 0,
+      lastIncomingError: '',
     }
     sessions.set(id, entry)
   }
@@ -156,6 +162,17 @@ function buildStatusView(entry, dbRow = null) {
     phoneNumber: entry.phoneNumber || (connected ? dbRow?.wa_web_number || '' : ''),
     lastError: entry.lastError || (!connected && dbRow?.wa_web_error ? dbRow.wa_web_error : ''),
     updatedAt: entry.updatedAt || dbRow?.wa_web_updated_at || null,
+    diagnostics: {
+      listenerAttached: Boolean(entry.client && entry.client._dpListenersAttached),
+      listenerActive: Boolean(entry.client && connected && incomingHandlers.size > 0),
+      handlerCount: incomingHandlers.size,
+      lastIncomingAt: entry.lastIncomingAt,
+      lastIncomingKind: entry.lastIncomingKind,
+      lastProcessedAt: entry.lastProcessedAt,
+      lastProcessedModule: entry.lastProcessedModule,
+      incomingFailures: entry.incomingFailures || 0,
+      lastIncomingError: entry.lastIncomingError || '',
+    },
     unofficialNotice:
       'Uses WhatsApp Web linked-device automation (whatsapp-web.js). This is not an official Meta API and may require re-linking if WhatsApp logs out the device.',
   }
@@ -182,6 +199,54 @@ export async function getSessionQr(businessId) {
     qrExpiresInSeconds: st.qrExpiresInSeconds,
     lastError: st.lastError,
   }
+}
+
+export async function resolveIncomingSenderPhone(client, msg) {
+  const from = String(msg?.from || '').trim()
+  if (!from) return { senderPhone: '', method: 'missing_from' }
+  if (from.endsWith('@c.us')) {
+    const digits = from.slice(0, -5).replace(/\D/g, '')
+    if (digits.length >= 8 && digits.length <= 15) {
+      return { senderPhone: `+${digits}`, method: 'c.us' }
+    }
+    return { senderPhone: '', method: 'invalid_cus' }
+  }
+  if (from.endsWith('@lid')) {
+    const lidUser = from.slice(0, -4).replace(/\D/g, '')
+    if (typeof client?.getContactLidAndPhone === 'function') {
+      const mappings = await client.getContactLidAndPhone([from]).catch(() => null)
+      const hit = Array.isArray(mappings)
+        ? mappings.find((m) => String(m?.pn || '').endsWith('@c.us'))
+        : null
+      if (hit?.pn) {
+        const digits = String(hit.pn).slice(0, -5).replace(/\D/g, '')
+        if (digits.length >= 8 && digits.length <= 15) {
+          return { senderPhone: `+${digits}`, method: 'lid_pn_lookup' }
+        }
+      }
+    }
+    if (typeof msg?.getContact === 'function') {
+      const contact = await msg.getContact().catch(() => null)
+      const server = String(contact?.id?.server || '')
+      if (server === 'c.us') {
+        const digits = String(contact?.number || contact?.id?.user || '').replace(/\D/g, '')
+        if (digits.length >= 8 && digits.length <= 15 && digits !== lidUser) {
+          return { senderPhone: `+${digits}`, method: 'contact_cus' }
+        }
+      }
+    }
+    return { senderPhone: '', method: 'lid_unresolved' }
+  }
+  if (typeof msg?.getContact === 'function') {
+    const contact = await msg.getContact().catch(() => null)
+    if (contact?.id?.server === 'c.us') {
+      const digits = String(contact?.number || contact?.id?.user || '').replace(/\D/g, '')
+      if (digits.length >= 8 && digits.length <= 15) {
+        return { senderPhone: `+${digits}`, method: 'contact_cus' }
+      }
+    }
+  }
+  return { senderPhone: '', method: 'unsupported_jid' }
 }
 
 async function clearLocalAuthDir(businessId) {
@@ -342,48 +407,69 @@ export async function initSession(businessId) {
         }
       })
 
-      client.on('message', async (msg) => {
-        if (entry.destroying || entry.client !== client) return
-        try {
-          if (!msg || msg.fromMe || msg.isStatus || msg.broadcast) return
-          const from = String(msg.from || '')
-          if (
-            !from ||
-            from === 'status@broadcast' ||
-            from.endsWith('@g.us') ||
-            from.endsWith('@newsletter')
-          ) {
-            return
-          }
-          const ignoredTypes = new Set([
-            'e2e_notification',
-            'notification_template',
-            'call_log',
-            'gp2',
-            'protocol',
-            'revoked',
-          ])
-          if (msg.type && ignoredTypes.has(String(msg.type).toLowerCase())) return
-
-          let digits = ''
-          if (from.endsWith('@c.us')) {
-            digits = from.slice(0, -5).replace(/\D/g, '')
-          } else if (typeof msg.getContact === 'function') {
-            const contact = await msg.getContact().catch(() => null)
-            digits = String(contact?.number || '').replace(/\D/g, '')
-          }
-          const senderPhone = digits ? `+${digits}` : ''
-          for (const fn of incomingHandlers) {
-            try {
-              await fn({ businessId: b, msg, senderPhone })
-            } catch (err) {
-              console.error('Incoming WhatsApp handler error:', sanitizeWaError(err))
+      if (!client._dpListenersAttached) {
+        client._dpListenersAttached = true
+        client.on('message', async (msg) => {
+          if (entry.destroying || entry.client !== client) return
+          try {
+            if (!msg || msg.fromMe || msg.isStatus || msg.broadcast) return
+            const from = String(msg.from || '')
+            if (
+              !from ||
+              from === 'status@broadcast' ||
+              from.endsWith('@g.us') ||
+              from.endsWith('@newsletter')
+            ) {
+              return
             }
+            const ignoredTypes = new Set([
+              'e2e_notification',
+              'notification_template',
+              'call_log',
+              'gp2',
+              'protocol',
+              'revoked',
+            ])
+            if (msg.type && ignoredTypes.has(String(msg.type).toLowerCase())) return
+
+            entry.lastIncomingAt = new Date().toISOString()
+            entry.lastIncomingKind = from.endsWith('@lid') ? 'lid' : from.endsWith('@c.us') ? 'c.us' : 'other'
+
+            const { senderPhone, method } = await resolveIncomingSenderPhone(client, msg)
+            if (!senderPhone) {
+              if (method === 'lid_unresolved') {
+                entry.lastIncomingError =
+                  'Incoming @lid contact could not be resolved to a verified phone number.'
+                console.warn(
+                  'Incoming WhatsApp @lid sender unresolved safely for workspace',
+                  b,
+                )
+              }
+              return
+            }
+            for (const fn of incomingHandlers) {
+              try {
+                const res = await fn({ businessId: b, msg, senderPhone, resolutionMethod: method })
+                if (res && res.handled) {
+                  entry.lastProcessedAt = new Date().toISOString()
+                  entry.lastProcessedModule = res.module || 'Incoming handler'
+                }
+              } catch (err) {
+                if (err?.status === 409) continue
+                const safeErr = sanitizeWaError(err)
+                entry.incomingFailures = (entry.incomingFailures || 0) + 1
+                entry.lastIncomingError = safeErr
+                console.error('Incoming WhatsApp handler error:', safeErr)
+              }
+            }
+          } catch (err) {
+            const safeErr = sanitizeWaError(err)
+            entry.incomingFailures = (entry.incomingFailures || 0) + 1
+            entry.lastIncomingError = safeErr
+            console.error('Incoming WhatsApp message dispatch failed:', safeErr)
           }
-        } catch (err) {
-          console.error('Incoming WhatsApp message dispatch failed:', sanitizeWaError(err))
-        }
-      })
+        })
+      }
 
       await client.initialize()
       return getSessionStatus(b)

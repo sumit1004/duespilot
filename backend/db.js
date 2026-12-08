@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import dotenv from 'dotenv'
 import mysql from 'mysql2/promise'
 import { fileURLToPath } from 'node:url'
@@ -99,15 +100,49 @@ export async function tx(fn) {
     db.release()
   }
 }
+export function boundedLockKey(key) {
+  const raw = String(key || '').trim()
+  if (!raw) throw Error('Advisory lock key is required.')
+  if (raw.length <= 64) return raw
+  const colonIdx = raw.lastIndexOf(':')
+  const prefix = colonIdx > 0 && colonIdx <= 20 ? raw.slice(0, colonIdx) : 'duespilot:lock'
+  const hash = createHash('sha256').update(raw).digest('base64url')
+  return `${prefix}:${hash}`.slice(0, 64)
+}
+export function getWhatsAppLockName(workspaceId, messageId, scope = 'in') {
+  const wsId = Number(workspaceId)
+  if (!Number.isInteger(wsId) || wsId <= 0) throw Error('Valid numeric workspace ID is required for lock.')
+  const msgKey = String(messageId || '').trim()
+  if (!msgKey) throw Error('WhatsApp provider message ID is required for lock.')
+  const safeScope = scope === 'ops' ? 'ops' : 'in'
+  const key = JSON.stringify([String(wsId), msgKey])
+  const hash = createHash('sha256').update(key).digest('base64url')
+  return `duespilot:wa-${safeScope}:${hash}`
+}
 export async function exclusive(key, fn) {
   // Long model and mailbox waits must leave pool connections available for transactions.
+  const lockKey = boundedLockKey(key)
   const db = await mysql.createConnection(database)
+  let acquired = false
+  let releaseFailed = false
   try {
-    const lock = await one('SELECT GET_LOCK(?,0) acquired', [key], db)
-    if (!lock.acquired) throw fail(409, 'Work is already in progress.')
+    const lock = await one('SELECT GET_LOCK(?,0) acquired', [lockKey], db)
+    if (Number(lock?.acquired) !== 1) throw fail(409, 'Work is already in progress.')
+    acquired = true
     return await fn()
   } finally {
-    await db.end()
+    if (acquired) {
+      try {
+        await db.execute('SELECT RELEASE_LOCK(?)', [lockKey])
+      } catch {
+        releaseFailed = true
+      }
+    }
+    if (releaseFailed) {
+      db.destroy()
+    } else {
+      await db.end().catch(() => db.destroy())
+    }
   }
 }
 export function fail(status, message) {

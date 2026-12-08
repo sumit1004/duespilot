@@ -19,7 +19,7 @@ import {
   Smartphone,
   FileBarChart2,
 } from 'lucide-react'
-import { PageHead, useData, Load, api, Field, Button, Notice, Badge, useApp, Modal } from './common'
+import { PageHead, useData, Load, api, Field, Button, Notice, Badge, useApp, Modal, stamp } from './common'
 import './workforce.css'
 
 export function Settings({category}) {
@@ -876,6 +876,36 @@ function WhatsAppSettingsCard({ initialWa, refresh, notify }) {
         </p>
       )}
 
+      <details style={{ marginTop: 12 }}>
+        <summary>Incoming listener & diagnostics</summary>
+        <div className="factgrid" style={{ marginTop: 10 }}>
+          <div>
+            <small>Connection status</small>
+            {statusLabel}
+          </div>
+          <div>
+            <small>Incoming listener status</small>
+            {wa.diagnostics?.listenerActive ? 'Active (Listening)' : wa.diagnostics?.listenerAttached ? 'Standby (Waiting for ready session)' : 'Inactive'}
+          </div>
+          <div>
+            <small>Last incoming event</small>
+            {wa.diagnostics?.lastIncomingAt ? `${stamp(wa.diagnostics.lastIncomingAt)}${wa.diagnostics.lastIncomingKind ? ` (${wa.diagnostics.lastIncomingKind})` : ''}` : 'None recorded yet'}
+          </div>
+          <div>
+            <small>Last processed business message</small>
+            {wa.diagnostics?.lastProcessedAt ? `${stamp(wa.diagnostics.lastProcessedAt)}${wa.diagnostics.lastProcessedModule ? ` · ${wa.diagnostics.lastProcessedModule}` : ''}` : 'None recorded yet'}
+          </div>
+          <div>
+            <small>Incoming processing failures</small>
+            {wa.diagnostics?.incomingFailures ?? 0}
+          </div>
+          <div>
+            <small>Last sanitized error</small>
+            {wa.diagnostics?.lastIncomingError || wa.lastError || 'None'}
+          </div>
+        </div>
+      </details>
+
       {confirmDisconnect && (
         <Modal title="Disconnect WhatsApp session?" onClose={() => setConfirmDisconnect(false)}>
           <p>
@@ -980,9 +1010,16 @@ function OperationsSettingsCards({ category,ops, busy, setBusy, setErr, setNotic
           </h2>
           <Badge>{ops.attendancePolicy?.enabled ? 'Enabled' : 'Disabled'}</Badge>
         </div>
-        {!ops.attendancePublicOriginConfigured && (
+        {!ops.attendancePublicOriginConfigured ? (
           <Notice>
-            ATTENDANCE_PUBLIC_ORIGIN is not set to a public HTTPS URL. Office settings and manual attendance exceptions work locally, while phone GPS verification links require an HTTPS public origin.
+            ATTENDANCE_PUBLIC_ORIGIN is not set to a public HTTPS URL. Office settings and manual attendance exceptions work locally, while phone GPS verification links require running the attendance gateway (npm run attendance:gateway) behind an HTTPS tunnel and configuring ATTENDANCE_PUBLIC_ORIGIN.
+          </Notice>
+        ) : (
+          <Notice>
+            Public HTTPS attendance origin active: {ops.attendancePublicOriginHint}
+            {/trycloudflare\.com/i.test(ops.attendancePublicOriginHint || '')
+              ? ' (Temporary Quick Tunnel URL — update ATTENDANCE_PUBLIC_ORIGIN and restart the backend if the tunnel restarts).'
+              : ''}
           </Notice>
         )}
         <form

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
-import { one, query, tx, exclusive, activity } from './db.js'
+import { one, query, tx, exclusive, activity, getWhatsAppLockName } from './db.js'
+export { getWhatsAppLockName }
 import { cents, today, normalizePhoneNumber } from './domain.js'
 import { invoice, settings, task, cancelDrafts } from './ledger.js'
 import { persistIncoming } from './mail.js'
@@ -73,11 +74,11 @@ export async function handleIncomingBuyerWhatsApp({ businessId: b, msg, senderPh
   const rawPhone = normalizePhoneNumber(senderPhone || '')
   if (!rawPhone) return { ignored: true, reason: 'no_phone' }
 
-  const rawId = String(msg?.id?._serialized || msg?.id?.id || '')
+  const rawId = String(msg?.id?._serialized || msg?.id?.id || '').trim()
   if (!rawId) return { ignored: true, reason: 'no_message_id' }
   const messageId = ('wa:' + rawId).slice(0, 400)
 
-  return exclusive(`duespilot:wa-in:${b}:${rawId.slice(0, 80)}`, async () => {
+  return exclusive(getWhatsAppLockName(b, rawId, 'in'), async () => {
     const existing = await one(
       'SELECT id FROM emails WHERE business_id=? AND message_id=?',
       [b, messageId],
@@ -229,6 +230,15 @@ import {routeOperations} from './operations.js'
 export function registerWhatsAppBuyerListeners() {
   if (listenersRegistered) return
   listenersRegistered = true
-  registerIncomingMessageHandler(async incoming=>{if(!await routeOperations(incoming))await handleIncomingBuyerWhatsApp(incoming)})
+  registerIncomingMessageHandler(async (incoming) => {
+    const opsHandled = await routeOperations(incoming)
+    if (opsHandled) return { handled: true, module: 'Operations / Workforce' }
+    const buyerRes = await handleIncomingBuyerWhatsApp(incoming)
+    return {
+      handled: Boolean(buyerRes?.matched || buyerRes?.multiInvoiceClarification || buyerRes?.optOutRequested),
+      module: 'Buyer Recovery',
+      ignoredReason: buyerRes?.reason || '',
+    }
+  })
   registerAckHandler(applyBuyerWhatsAppAck)
 }

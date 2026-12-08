@@ -9,6 +9,7 @@
     "dev": "node scripts/dev.js",
     "build": "vite build frontend",
     "start": "node backend/server.js",
+    "attendance:gateway": "node backend/attendanceGateway.js",
     "db:workforce": "node backend/scripts/init-workforce.js",
     "db:init": "node backend/scripts/init.js",
     "db:migrate-local": "node backend/scripts/migrate-local.js",

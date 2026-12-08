@@ -292,53 +292,142 @@ export function OperationsTab({ tab, workers }) {
 }
 export function AttendanceLink() {
   const [context, setContext] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [loadErr, setLoadErr] = useState('')
+  const [resData, setResData] = useState(null)
+  const [errMsg, setErrMsg] = useState('')
+  const [copied, setCopied] = useState(false)
+
   useEffect(() => {
-    api('/attendance/context', 'POST', { token: location.hash.slice(1) })
-      .then(setContext)
-      .catch((e) => show(e.message))
+    const token = location.hash.slice(1).trim()
+    if (!token) {
+      setLoadErr('Attendance verification link is missing its token. Open the full link from WhatsApp.')
+      setLoading(false)
+      return
+    }
+    api('/attendance/context', 'POST', { token })
+      .then((ctx) => {
+        setContext(ctx)
+        setLoadErr('')
+      })
+      .catch((e) => setLoadErr(e.message || 'Attendance request unavailable or expired.'))
+      .finally(() => setLoading(false))
   }, [])
-  const [result, show] = useState('')
+
+  function formatGeoError(e) {
+    if (e && typeof e.code === 'number') {
+      if (e.code === 1) {
+        return "Location permission was denied. If you opened this link inside WhatsApp's in-app browser, tap the menu (⋮) and choose 'Open in Chrome' or your phone's default browser, allow Location permission, and tap Verify Location again."
+      }
+      if (e.code === 2) {
+        return 'Location signal is currently unavailable. Turn on GPS / Location Services on your phone (or open this link in Chrome outside WhatsApp) and try again.'
+      }
+      if (e.code === 3) {
+        return 'Location reading timed out. Move near a window or open area and tap Verify Location again.'
+      }
+    }
+    const msg = String(e?.message || 'Unable to verify location.')
+    if (/Location accuracy insufficient/i.test(msg)) {
+      return msg + ' Step near an open window or outdoors for better GPS accuracy and try again.'
+    }
+    return msg
+  }
+
   return (
     <main className="auth-page">
-      <section className="card">
-        <h1>Verify attendance location</h1>
-        {context && (
-          <p>
-            {context.company} · {context.name} · Check-{context.action}
-          </p>
+      <section className="card" style={{ maxWidth: 460, width: '100%' }}>
+        <div className="brand" style={{ marginBottom: 14 }}>
+          <img src="/mark.svg" alt="" />
+          <span>
+            DuesPilot <b>AI</b>
+          </span>
+        </div>
+        <h1 style={{ fontSize: 22, marginBottom: 6 }}>Verify attendance location</h1>
+        {loading && <p>Loading attendance request…</p>}
+        {loadErr && <Notice bad>{loadErr}</Notice>}
+        {!loading && context && (
+          <>
+            <p style={{ margin: '8px 0 12px' }}>
+              <strong>{context.company}</strong> · {context.name} ·{' '}
+              <Badge>Check-{context.action}</Badge>
+            </p>
+            <p style={{ color: 'var(--muted)', fontSize: 13.5, lineHeight: 1.5 }}>
+              Tap <strong>Verify Location</strong> below to share a single current GPS reading for
+              your check-{context.action}. DuesPilot checks distance once on the server and never
+              continuously tracks your location.
+            </p>
+            {!resData && (
+              <Button
+                kind="primary"
+                onClick={async () => {
+                  setErrMsg('')
+                  try {
+                    if (!navigator.geolocation) {
+                      throw Error(
+                        'Location access requires a modern browser over HTTPS. Open this link in Chrome or Safari.',
+                      )
+                    }
+                    const p = await new Promise((ok, no) =>
+                      navigator.geolocation.getCurrentPosition(ok, no, {
+                        enableHighAccuracy: true,
+                        maximumAge: 0,
+                        timeout: 20000,
+                      }),
+                    )
+                    const r = await api('/attendance/location', 'POST', {
+                      token: location.hash.slice(1).trim(),
+                      lat: p.coords.latitude,
+                      lng: p.coords.longitude,
+                      accuracy: p.coords.accuracy,
+                      timestamp: Math.round(p.timestamp),
+                    })
+                    setResData(r)
+                  } catch (e) {
+                    setErrMsg(formatGeoError(e))
+                  }
+                }}
+              >
+                Verify Location
+              </Button>
+            )}
+            {errMsg && <Notice bad>{errMsg}</Notice>}
+            {resData && (
+              <div
+                style={{
+                  marginTop: 14,
+                  padding: 14,
+                  borderRadius: 10,
+                  background: '#edf8f2',
+                  border: '1px solid #b7dec9',
+                }}
+              >
+                <Notice>{resData.summary}</Notice>
+                {resData.challenge && (
+                  <div style={{ marginTop: 10 }}>
+                    <p style={{ margin: '0 0 8px', fontWeight: 600 }}>
+                      Return to your registered WhatsApp chat and reply:
+                    </p>
+                    <div className="split" style={{ gap: 8 }}>
+                      <code style={{ fontSize: 16, fontWeight: 700, padding: '6px 10px', background: 'white', borderRadius: 6, border: '1px solid var(--line)' }}>
+                        CONFIRM {resData.challenge}
+                      </code>
+                      <Button
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard?.writeText(`CONFIRM ${resData.challenge}`)
+                            setCopied(true)
+                          } catch {}
+                        }}
+                      >
+                        {copied ? 'Copied' : 'Copy reply'}
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </>
         )}
-        <p>
-          Share one location reading for this attendance request. You will confirm the result in
-          your registered WhatsApp conversation.
-        </p>
-        <Button
-          onClick={async () => {
-            try {
-              if (!navigator.geolocation)
-                throw Error('Use a browser with location access over HTTPS.')
-              const p = await new Promise((ok, no) =>
-                navigator.geolocation.getCurrentPosition(ok, no, {
-                  enableHighAccuracy: true,
-                  maximumAge: 0,
-                  timeout: 20000,
-                }),
-              )
-              const r = await api('/attendance/location', 'POST', {
-                token: location.hash.slice(1),
-                lat: p.coords.latitude,
-                lng: p.coords.longitude,
-                accuracy: p.coords.accuracy,
-                timestamp: Math.round(p.timestamp),
-              })
-              show(r.summary)
-            } catch (e) {
-              show(e.message)
-            }
-          }}
-        >
-          Verify location
-        </Button>
-        <Notice>{result}</Notice>
       </section>
     </main>
   )
