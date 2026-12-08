@@ -2,8 +2,7 @@ import PDFDocument from 'pdfkit'
 import { existsSync } from 'node:fs'
 import { PDFParse } from 'pdf-parse'
 import { z } from 'zod'
-import { GoogleGenAI } from '@google/genai'
-import { env, requireThat, fail } from './db.js'
+import { env, requireThat } from './db.js'
 import { details } from './ledger.js'
 import {
   DEFAULT_PRIMARY_MODEL,

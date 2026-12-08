@@ -30,7 +30,7 @@ flowchart LR
   GW --> API
 ```
 
-The frontend is React and CSS. The backend is Node.js, Express and MySQL. Google technologies used are Gemini for bounded interpretation and optional Cloudflare Quick Tunnel support for local attendance links. No production deployment URL is claimed here because none was verified in this audit.
+The frontend is React and CSS. The backend is Node.js, Express and MySQL. Google technology used is Gemini for bounded interpretation. Cloudflare Quick Tunnel is an independent optional transport for local attendance links. No production deployment URL is claimed here because none was verified in this audit.
 
 ## Security and financial safeguards
 
@@ -74,7 +74,7 @@ Use only a fresh local schema ending in `_qa` or `_test` for integration and bro
 
 ## Deployment and submission
 
-Cloud Run is a possible next target for the Express service, subject to private MySQL connectivity, Secret Manager configuration, durable WhatsApp session storage, a single scheduler and stable HTTPS. See [DEPLOYMENT.md](DEPLOYMENT.md). Repository branch count, size, eligibility, organizer authorization, public deployment and external posts require owner and organizer action. No external submission or public post was made by this audit.
+The latest isolated serial integration run passed 50/50 subtests, with 36/36 unit tests, browser regression, accessibility checks, build, focused lint, formatting and synthetic benchmarks also passing. Cloud Run is a possible next target for the Express service, subject to private MySQL connectivity, Secret Manager configuration, durable WhatsApp session storage, a single scheduler and stable HTTPS. See [DEPLOYMENT.md](DEPLOYMENT.md). Repository branch count, size, eligibility, organizer authorization, public deployment and external posts require owner and organizer action. No external submission or public post was made by this audit.
 
 ## License
 

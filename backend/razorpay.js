@@ -1775,6 +1775,11 @@ function buildPublicReceiptPayload(cfg, linkRow, inv, remotePay, verificationMet
 
 export async function getReceiptStatusByToken(token) {
   const cfg = readRazorpayConfig()
+  const baseFlags = {
+    webhookEnabled: cfg.webhookEnabled,
+    pollingEnabled: cfg.pollingEnabled,
+    pollingIntervalSeconds: cfg.reconcileIntervalSeconds,
+  }
   if (!cfg.enabled || !cfg.keyId || !cfg.keySecret || cfg.modeMismatch) {
     return {
       verified: false,

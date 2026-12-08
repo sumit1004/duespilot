@@ -12,7 +12,8 @@ flowchart LR
   API --> WA[WhatsApp Web]
   API --> Razorpay[Razorpay Test or Live]
   Worker[Attendance browser] --> Gateway[Attendance gateway]
-  Gateway --> API
+  Gateway --> Attendance[Attendance handlers]
+  Attendance --> MySQL
 ```
 
 The project is one Node.js process serving the API, compiled frontend and scheduled jobs. `scripts/dev.js` coordinates local schema initialization, Vite, the restricted attendance gateway and an optional Cloudflare Quick Tunnel. MySQL stores sessions, invoices, documents, ledger entries, communications, agent actions, workforce records and scheduled state.
@@ -24,7 +25,7 @@ The project is one Node.js process serving the API, compiled frontend and schedu
 - `backend/routes.js` owns receivables, imports, documents and invoice APIs. `ledger.js`, `mail.js`, `razorpay.js` and `whatsappRecovery.js` own business workflows.
 - `backend/agent.js` combines deterministic recovery actions with bounded Gemini interpretation. `operations.js` contains Copilot, reports, cash flow, tasks and attendance.
 - `backend/workforce` contains workers, payroll, notification scheduling, attachments and the shared WhatsApp Web session.
-- `backend/attendanceGateway.js` is intentionally a reduced public surface. It does not mount owner routes or authentication.
+- `backend/attendanceGateway.js` is intentionally a reduced public surface. It does not mount owner routes or authentication. Its attendance endpoints import the handlers from `operations.js` and access the same database-backed services directly rather than proxying through a private HTTP API.
 
 ## Failure handling
 

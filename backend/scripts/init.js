@@ -5,6 +5,16 @@ import { pool, getDatabaseConfig, describeDatabaseError } from '../db.js'
 
 const escapeId = (name) => '`' + String(name).replace(/`/g, '``') + '`'
 
+export function classifyLegacyInvoiceEnvironment({ paymentModes = [], linkModes = [] } = {}) {
+  const modes = [...paymentModes, ...linkModes]
+    .map((mode) => String(mode || '').trim().toLowerCase())
+    .filter((mode) => mode === 'test' || mode === 'live')
+  const unique = new Set(modes)
+  if (unique.size === 1 && unique.has('test')) return 'test'
+  if (unique.size === 1 && unique.has('live')) return 'live'
+  return 'review'
+}
+
 export async function ensureDatabase() {
   const cfg = getDatabaseConfig({ includeDatabase: false })
   const dbName = getDatabaseConfig({ includeDatabase: true }).database
@@ -124,11 +134,9 @@ async function migrateExistingTables(dbName) {
     [dbName],
   )
   const existingInvCols = new Set(invCols.map((c) => c.COLUMN_NAME))
-  if (!existingInvCols.has('is_test')) {
+  const addedInvoiceIsTest = !existingInvCols.has('is_test')
+  if (addedInvoiceIsTest) {
     await pool.query('ALTER TABLE invoices ADD COLUMN is_test BOOLEAN NOT NULL DEFAULT FALSE AFTER notes')
-    await pool.query(
-      "UPDATE invoices i JOIN buyers b ON b.id=i.buyer_id SET i.is_test=1 WHERE b.name LIKE '%(Demo)%' OR i.number LIKE 'DP-LIVE-%'",
-    )
   }
   const [linkCols] = await pool.query(
     `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'payment_links'`,
@@ -138,6 +146,34 @@ async function migrateExistingTables(dbName) {
   if (!existingLinkCols.has('is_test')) {
     await pool.query('ALTER TABLE payment_links ADD COLUMN is_test BOOLEAN NOT NULL DEFAULT FALSE AFTER provider_mode')
     await pool.query("UPDATE payment_links SET is_test=1 WHERE provider_mode='test'")
+  }
+  if (addedInvoiceIsTest) {
+    const [invoiceMetadata] = await pool.query(
+      `SELECT i.id,
+              GROUP_CONCAT(DISTINCT CASE WHEN p.is_test=1 OR p.provider_mode='test' THEN 'test' WHEN p.provider_mode='live' THEN 'live' END) payment_modes,
+              GROUP_CONCAT(DISTINCT CASE WHEN l.is_test=1 OR l.provider_mode='test' THEN 'test' WHEN l.provider_mode='live' THEN 'live' END) link_modes
+       FROM invoices i
+       LEFT JOIN payments p ON p.invoice_id=i.id
+       LEFT JOIN payment_links l ON l.invoice_id=i.id
+       GROUP BY i.id`,
+    )
+    let reviewCount = 0
+    for (const row of invoiceMetadata) {
+      const classification = classifyLegacyInvoiceEnvironment({
+        paymentModes: String(row.payment_modes || '').split(',').filter(Boolean),
+        linkModes: String(row.link_modes || '').split(',').filter(Boolean),
+      })
+      if (classification === 'test') {
+        await pool.query('UPDATE invoices SET is_test=1 WHERE id=? AND is_test=0', [row.id])
+      } else if (classification === 'review') {
+        reviewCount += 1
+      }
+    }
+    if (reviewCount) {
+      console.warn(
+        `Invoice environment migration left ${reviewCount} invoice(s) unchanged because verified provider metadata was missing or mixed. Owner review is required.`,
+      )
+    }
   }
   if (!existingLinkCols.has('is_tranche')) {
     await pool.query('ALTER TABLE payment_links ADD COLUMN is_tranche BOOLEAN NOT NULL DEFAULT FALSE AFTER accept_partial')

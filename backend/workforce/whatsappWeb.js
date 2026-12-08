@@ -21,6 +21,11 @@ const incomingHandlers = new Set()
 const ackHandlers = new Set()
 let customClientFactory = null
 
+function maxConcurrentSessions() {
+  const fallback = env.NODE_ENV === 'test' ? 32 : 8
+  return Math.max(1, Number(env.WA_MAX_CONCURRENT_SESSIONS || fallback))
+}
+
 export function registerIncomingMessageHandler(fn) {
   if (typeof fn === 'function') incomingHandlers.add(fn)
   return () => incomingHandlers.delete(fn)
@@ -686,6 +691,7 @@ async function createWhatsAppClient(b) {
 
 export async function initSession(businessId, { mode = 'connect', keepRetryCount = false } = {}) {
   const b = Number(businessId)
+  requireThat(Number.isInteger(b) && b > 0, 400, 'Invalid workspace for WhatsApp Web session.')
   const entry = getOrCreateEntry(b)
   if (entry.status === 'connected' && entry.client) {
     return getSessionStatus(b)
@@ -693,6 +699,14 @@ export async function initSession(businessId, { mode = 'connect', keepRetryCount
   if (entry.initPromise) {
     return entry.initPromise
   }
+  const activeSessions = [...sessions.values()].filter((candidate) =>
+    candidate.businessId !== b && (candidate.client || candidate.initPromise),
+  ).length
+  requireThat(
+    activeSessions < maxConcurrentSessions(),
+    429,
+    'The WhatsApp browser session limit is reached. Disconnect an unused workspace session and retry.',
+  )
 
   clearRetryTimer(entry)
   if (!keepRetryCount) entry.retryAttempt = 0

@@ -26,6 +26,53 @@ const MODEL_ALIASES = new Map([
 export const DEFAULT_PRIMARY_MODEL = 'gemini-3.5-flash-lite'
 export const DEFAULT_FALLBACK_MODEL = 'gemini-3.6-flash'
 
+const aiWaiters = []
+let activeAiCalls = 0
+const aiCallTimes = []
+
+function aiLimits() {
+  const testMode = env.NODE_ENV === 'test'
+  return {
+    concurrency: Math.max(1, Number(env.AI_MAX_CONCURRENCY || (testMode ? 32 : 4))),
+    queue: Math.max(1, Number(env.AI_MAX_QUEUE || (testMode ? 256 : 64))),
+    workspaceDaily: Math.max(1, Number(env.AI_WORKSPACE_DAILY_LIMIT || (testMode ? 10000 : 240))),
+    globalHourly: Math.max(1, Number(env.AI_GLOBAL_HOURLY_LIMIT || (testMode ? 100000 : 1000))),
+  }
+}
+
+async function withAiSlot(task) {
+  const { concurrency, queue, globalHourly } = aiLimits()
+  const cutoff = Date.now() - 60 * 60 * 1000
+  while (aiCallTimes[0] && aiCallTimes[0] < cutoff) aiCallTimes.shift()
+  if (aiCallTimes.length >= globalHourly) {
+    throw Object.assign(fail(429, 'Gemini provider usage limit reached for this server. Retry later.'), {
+      httpStatus: 429,
+      code: 'AI_GLOBAL_LIMIT',
+      retryable: true,
+      retryAfterSeconds: 60,
+    })
+  }
+  if (activeAiCalls >= concurrency) {
+    if (aiWaiters.length >= queue) {
+      throw Object.assign(fail(429, 'Gemini request queue is full. Retry after the current work finishes.'), {
+        httpStatus: 429,
+        code: 'AI_QUEUE_FULL',
+        retryable: true,
+        retryAfterSeconds: 15,
+      })
+    }
+    await new Promise((resolve) => aiWaiters.push(resolve))
+  }
+  activeAiCalls += 1
+  aiCallTimes.push(Date.now())
+  try {
+    return await task()
+  } finally {
+    activeAiCalls -= 1
+    aiWaiters.shift()?.()
+  }
+}
+
 export function normalizeModelId(raw) {
   const s = String(raw || '').trim()
   if (!s) return ''
@@ -294,6 +341,17 @@ export async function callGeminiWithGuards({
 }) {
   const { cfg, primaryModel, fallbackModel, rawConfiguredModel, state } =
     await resolveModelsForWorkspace(businessId)
+  if (businessId) {
+    const usage = await one(
+      'SELECT COUNT(*) n FROM ai_requests WHERE business_id=? AND created_at>=UTC_TIMESTAMP()-INTERVAL 1 DAY',
+      [businessId],
+    )
+    requireThat(
+      Number(usage?.n || 0) < aiLimits().workspaceDaily,
+      429,
+      'This workspace has reached its daily Gemini request budget. Retry tomorrow or ask the owner to adjust the limit.',
+    )
+  }
   const activePrimary = modelOverride ? normalizeModelId(modelOverride) : primaryModel
 
   if (!validateModelFormat(rawConfiguredModel) && !modelOverride && !validateModelFormat(activePrimary)) {
@@ -355,11 +413,13 @@ export async function callGeminiWithGuards({
         ...config,
         ...(config.maxOutputTokens ? {} : { maxOutputTokens: cfg.maxOutputTokens }),
       }
-      const response = await client.models.generateContent({
-        model: m,
-        contents,
-        config: mergedConfig,
-      })
+      const response = await withAiSlot(() =>
+        client.models.generateContent({
+          model: m,
+          contents,
+          config: mergedConfig,
+        }),
+      )
       const durationMs = Date.now() - started
       const usage = response?.usageMetadata || {}
       await logAiRequest({

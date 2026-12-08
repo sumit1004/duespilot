@@ -1,4 +1,5 @@
 import { Router } from 'express'
+import { rateLimit } from 'express-rate-limit'
 import multer from 'multer'
 import { extname } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -59,15 +60,61 @@ import {
 
 const file = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: MAX_FILE_BYTES, files: 1, fields: 16 },
+  limits: { fileSize: MAX_FILE_BYTES, files: 1, fields: 16, parts: 18, headerPairs: 200 },
 }).single('file')
 const batchFiles = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: MAX_FILE_BYTES, files: MAX_FILES_PER_BATCH, fields: 8 },
+  limits: {
+    fileSize: MAX_FILE_BYTES,
+    files: MAX_FILES_PER_BATCH,
+    fields: 8,
+    parts: MAX_FILES_PER_BATCH + 8,
+    headerPairs: 200,
+  },
 }).fields([
   { name: 'files', maxCount: MAX_FILES_PER_BATCH },
   { name: 'file', maxCount: MAX_FILES_PER_BATCH },
 ])
+const uploadRateLimit = rateLimit({
+  windowMs: 60_000,
+  limit: 30,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'Too many upload requests. Please wait before trying again.' },
+})
+const uploadBodyLimit = (limit) => (req, res, next) => {
+  const length = Number(req.headers['content-length'])
+  if (Number.isFinite(length) && length > limit + 256 * 1024) {
+    return res.status(413).json({ error: `Upload request exceeds the ${Math.round(limit / (1024 * 1024))} MB limit.` })
+  }
+  next()
+}
+function createDocumentLimiter(concurrency, maxQueue) {
+  let active = 0
+  const pending = []
+  const drain = () => {
+    while (active < concurrency && pending.length) {
+      const item = pending.shift()
+      active += 1
+      Promise.resolve().then(item.task).then(item.resolve, item.reject).finally(() => {
+        active -= 1
+        drain()
+      })
+    }
+  }
+  return (task) => new Promise((resolve, reject) => {
+    if (pending.length >= maxQueue) {
+      reject(Object.assign(new Error('Document processing queue is full. Retry shortly.'), { status: 429, expose: true }))
+      return
+    }
+    pending.push({ task, resolve, reject })
+    drain()
+  })
+}
+const documentLimiter = createDocumentLimiter(
+  Math.max(1, Number(env.DOCUMENT_PROCESS_CONCURRENCY || 2)),
+  Math.max(1, Number(env.DOCUMENT_PROCESS_QUEUE || 24)),
+)
 const api = Router()
 // Keep quarantined invoices inaccessible even to direct document and mutation URLs.
 api.param('id', async (req, res, next, id) => {
@@ -321,7 +368,7 @@ api.get('/invoices', async (req, res) => res.json(await invoices(req.b)))
 api.post('/invoices', async (req, res) =>
   res.status(201).json({ id: await tx((db) => createInvoice(db, req.b, req.body)) }),
 )
-api.post('/invoices/extract', file, async (req, res) => {
+api.post('/invoices/extract', uploadRateLimit, uploadBodyLimit(MAX_FILE_BYTES), file, async (req, res) => {
   const f = upload(req.file, true)
   const result = await extractPDF(f.bytes)
   const doc = await query(
@@ -488,7 +535,7 @@ function finalizeBatchView(batchId, files, rawRecords, workspaceInvoices, import
   }
 }
 
-api.post('/invoices/upload/preview', batchFiles, async (req, res) => {
+api.post('/invoices/upload/preview', uploadRateLimit, uploadBodyLimit(MAX_BATCH_BYTES), batchFiles, async (req, res) => {
   await query('DELETE FROM upload_batches WHERE expires_at < UTC_TIMESTAMP()')
   const incoming = [...(req.files?.files || []), ...(req.files?.file || [])]
   requireThat(incoming.length > 0, 400, 'Select at least one invoice file to upload.')
@@ -534,7 +581,7 @@ api.post('/invoices/upload/preview', batchFiles, async (req, res) => {
   requireThat(totalBytes <= MAX_BATCH_BYTES, 413, 'Total batch size exceeds the 50 MB limit.')
 
   const processed = await runWithConcurrency(incoming, 2, (fileObj) =>
-    processSingleUploadedFile(req.b, fileObj, batchId),
+    documentLimiter(() => processSingleUploadedFile(req.b, fileObj, batchId)),
   )
 
   const combinedFiles = [...existingFiles, ...processed.map((p) => p.file)]
@@ -922,21 +969,18 @@ api.post('/invoices/upload/confirm', async (req, res) => {
   res.status(outcome.already_imported ? 200 : 201).json(outcome)
 })
 
-api.post('/invoices/import', file, async (req, res) => {
+api.post('/invoices/import', uploadRateLimit, uploadBodyLimit(MAX_FILE_BYTES), file, async (req, res) => {
   if (req.file) {
     requireThat(req.file.size <= MAX_FILE_BYTES, 413, 'File exceeds the 10 MB limit.')
     const format = detectFileFormat(req.file.buffer, req.file.originalname)
     const fileId = randomUUID()
-    const extracted =
+    const extracted = await documentLimiter(() =>
       format === 'CSV'
-        ? await extractCsvRecords(req.file.buffer, req.file.originalname, fileId, {
-            allowAI: false,
-          })
+        ? extractCsvRecords(req.file.buffer, req.file.originalname, fileId, { allowAI: false })
         : format === 'XLSX' || format === 'XLS'
-          ? await extractExcelRecords(req.file.buffer, req.file.originalname, fileId, format, {
-              allowAI: false,
-            })
-          : await extractPdfRecords(req.file.buffer, req.file.originalname, fileId, null)
+          ? extractExcelRecords(req.file.buffer, req.file.originalname, fileId, format, { allowAI: false })
+          : extractPdfRecords(req.file.buffer, req.file.originalname, fileId, null),
+    )
     const workspaceInvoices = await query(
       'SELECT id,number,buyer,email,total FROM live_invoice_balances WHERE business_id=?',
       [req.b],

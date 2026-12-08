@@ -26,4 +26,4 @@ The original build passed. Unit tests passed 31/31 and integration tests passed 
   - `npm run test:browser` (`duespilot_ui_qa`): `Browser PASS` (`0` console/page errors).
   - `node tests/ui-redesign.js after` (`duespilot_ui_qa`): Passed all 21 routes (`overview`, `invoices`, `inbox`, `recovery`, `workforce/{workers,tasks,attendance,payroll,notifications}`, `copilot`, `cash-flow`, `reports`, `activity`, `impact`, `settings{,/integrations,/automation,/attendance,/owner,/reports,/account}`), 6 `.dp-nav` links, active link count `=== 1`, browser back/forward/reload, and zero horizontal overflow across `1440`, `1280`, `1024`, `768`, and `390`px viewports.
   - `npm run test:mail`: Verified `SMTP Connected` and `IMAP Connected`.
-  - Live `duespilot` Workspace 1 verified untouched (`DP-LIVE-2003`, `wa_web_status='connected'`, 1 worker).
+  - Isolated QA fixture workspace verified intact. Private invoice, worker and WhatsApp identifiers are redacted.

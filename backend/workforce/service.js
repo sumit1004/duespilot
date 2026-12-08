@@ -167,6 +167,17 @@ export async function campaign(db, s, v, rule = 'explicit', optional = false) {
     422,
     'Select a standard approved WhatsApp template.',
   )
+  const queueLimit = Math.max(1, Number(env.WORKFORCE_QUEUE_LIMIT || (env.NODE_ENV === 'test' ? 50000 : 5000)))
+  const queued = await one(
+    "SELECT COUNT(*) n FROM workforce_notification_recipients WHERE business_id=? AND state IN ('Queued','Processing','Scheduled')",
+    [b],
+    db,
+  )
+  requireThat(
+    Number(queued?.n || 0) + selected.length <= queueLimit,
+    429,
+    'The workspace notification queue is full. Wait for existing work to finish before adding more.',
+  )
   let attachmentId = v.attachment_id || null
   if (attachmentId) {
     const att = await getAttachmentForBusiness(b, attachmentId, db)

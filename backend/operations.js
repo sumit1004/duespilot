@@ -1,7 +1,8 @@
 import { Router } from 'express'
+import { rateLimit } from 'express-rate-limit'
 import { randomBytes, randomUUID, createHash } from 'node:crypto'
 import { z } from 'zod'
-import { tx, query, one, requireThat, env, exclusive, getWhatsAppLockName } from './db.js'
+import { tx, query, one, requireThat, exclusive, getWhatsAppLockName } from './db.js'
 import { settings, campaign } from './workforce/service.js'
 import {
   getAttachmentForBusiness,
@@ -22,6 +23,20 @@ import {
 const hash = (v) => createHash('sha256').update(v).digest('hex')
 const api = Router(),
   key = () => randomUUID()
+const copilotRateLimit = rateLimit({
+  windowMs: 60_000,
+  limit: 30,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'Too many Copilot requests. Please wait before trying again.' },
+})
+const invoiceInstruction = /^(?:(?:(?:show|list)\s+)?(?:(?:open|pending|overdue|outstanding)\s+)?invoices|pending invoices dikhao)$/i
+const reportInstruction = /^(?:(?:(?:show|generate)\s+)?(?:(?:business|daily)\s+)?(?:report|summary|cash flow|payroll)|daily report generate karo|aaj business ka status batao|aaj ki business report generate karo)$/i
+const sumMoney = (...values) => decimal(values.reduce((sum, value) => sum + cents(value ?? 0), 0n))
+export function matchDeterministicCopilotInstruction(raw) {
+  const text = String(raw || '').trim()
+  return { invoice: invoiceInstruction.test(text), report: reportInstruction.test(text) }
+}
 export default api
 async function config(b, db) {
   await query(
@@ -742,7 +757,7 @@ async function copilot(db, s, raw, k) {
         .map((t) => 'TASK-' + t.id + ' ' + t.name + ' · ' + t.title + ' · ' + t.state)
         .join('\n') || 'No open tasks.'
     )
-  if (/^(show |list )?(pending |overdue |outstanding )?invoices|pending invoices dikhao$/i.test(text))
+  if (invoiceInstruction.test(text))
     return (
       (await financial(b, db)).priorities
         .filter(
@@ -771,7 +786,7 @@ async function copilot(db, s, raw, k) {
   }
   if (/^(cash flow status batao|show cash flow|cash flow summary)$/i.test(text)) {
     const fin = await financial(b, db)
-    return `Cash Flow (${fin.day}): Snapshot INR ${fin.cash ?? 'not set'} · Expected commitments INR ${fin.expected} · Payroll & expenses INR ${(Number(fin.payroll) + Number(fin.estimatedPayroll) + Number(fin.expenses)).toFixed(2)} · Conservative balance INR ${fin.conservative ?? 'unknown'} · Expected balance INR ${fin.projected ?? 'unknown'}.`
+    return `Cash Flow (${fin.day}): Snapshot INR ${fin.cash ?? 'not set'} · Expected commitments INR ${fin.expected} · Payroll & expenses INR ${sumMoney(fin.payroll, fin.estimatedPayroll, fin.expenses)} · Conservative balance INR ${fin.conservative ?? 'unknown'} · Expected balance INR ${fin.projected ?? 'unknown'}.`
   }
   const hinglishAssign = /^(.+?)\s+ko\s+(.+?)\s+(?:ka|ki)\s+task\s+assign\s+karo$/i.exec(text)
   if (hinglishAssign) {
@@ -807,11 +822,11 @@ async function copilot(db, s, raw, k) {
         .map((w) => w.name + ' · ' + w.department)
         .join('\n') || 'No active workers.'
     )
-  if (/^(show |generate )?(business |daily )?(report|summary|cash flow|payroll)|daily report generate karo|aaj business ka status batao|aaj ki business report generate karo$/i.test(text))
+  if (reportInstruction.test(text))
     return report(b, db)
   return interpret(db, s, text, k)
 }
-api.post('/copilot', async (req, res) => {
+api.post('/copilot', copilotRateLimit, async (req, res) => {
   const k = z.uuid().parse(req.body.key)
   const summary = await tx(async (db) => {
     const s = await settings(req.b, db, true)

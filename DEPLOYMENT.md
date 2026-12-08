@@ -2,21 +2,21 @@
 
 Serve the Vite build and API through one persistent Express process. MySQL holds invoice files, sessions, ledger entries and scheduled work. The process needs outbound Gmail TLS on 465 and 993, Gemini HTTPS on 443, and private MySQL connectivity.
 
-## Local production build
+## Local build and production cookie requirements
 
 From PowerShell at the repository root:
 
 ```powershell
 npm ci
 npm run build
-$env:NODE_ENV='production'
+$env:NODE_ENV='development'
 $env:HOST='127.0.0.1'
 $env:PORT='5000'
 $env:FRONTEND_URL='http://localhost:5000'
 npm start
 ```
 
-Open http://localhost:5000. Use /health/live for process liveness and /health/ready for database readiness. Keep the laptop awake, Windows MySQL running and the Node process supervised. Configure a service manager with the repository as the working directory and restart on failure. Shutdown stops job intake, drains in-flight work and closes the pool.
+Open http://localhost:5000 for a local development-mode smoke check. Production mode must use an HTTPS reverse proxy, an HTTPS `FRONTEND_URL` and `COOKIE_SECURE=true`; do not run a production session over plain HTTP. Use `/health/live` for process liveness and `/health/ready` for database readiness. Keep the laptop awake, Windows MySQL running and the Node process supervised. Configure a service manager with the repository as the working directory and restart on failure. Shutdown stops job intake, drains in-flight work and closes the pool.
 
 ## Database and backups
 
@@ -30,7 +30,7 @@ Note for Razorpay live webhooks and buyer payment callbacks:
 - `POST /api/webhooks/razorpay` must be reachable over HTTPS by Razorpay webhook servers without interactive Cloudflare Access prompts (configure an Access bypass policy strictly scoped to `/api/webhooks/razorpay` and optionally buyer-facing `/payment/status` and `/api/payment-status`, relying on HMAC-SHA256 signature verification with `RAZORPAY_WEBHOOK_SECRET` and `RAZORPAY_KEY_SECRET` at the application layer).
 - Register `${PUBLIC_BASE_URL}/api/webhooks/razorpay` in Razorpay Dashboard → Webhooks and complete `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, and `RAZORPAY_EXPECTED_ACCOUNT_ID` in `backend/.env`. See [RAZORPAY_SETUP.md](RAZORPAY_SETUP.md).
 
-From a second device, verify that anonymous users encounter Access, sign in with the authorized account, refresh a protected deep link, and repeat the invoice approval and real buyer reply workflow. Check that private documents require workspace authentication, sync advances with the browser closed, and balances and attachments persist after a controlled restart. For rollback, stop the tunnel connector and restore the local origin and HTTP cookie setting.
+From a second device, verify that anonymous users encounter Access, sign in with the authorized account, refresh a protected deep link, and repeat the invoice approval and real buyer reply workflow. Check that private documents require workspace authentication, sync advances with the browser closed, and balances and attachments persist after a controlled restart. For rollback, stop the tunnel connector and restore the local development origin. Do not weaken the production secure-cookie setting.
 
 ## Hosting assessment
 
