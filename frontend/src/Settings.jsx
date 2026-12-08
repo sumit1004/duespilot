@@ -6,7 +6,8 @@ import {
   RefreshCw,
   LogOut,
   CreditCard,
-  Copy,
+  Mail,
+  SlidersHorizontal,
   HelpCircle,
   Bot,
   Zap,
@@ -30,6 +31,7 @@ export function Settings({category}) {
     nav = useNavigate(),
     [test, setTest] = useState(null),
     [diagnostic, setDiagnostic] = useState(null),
+    [gmailBusy, setGmailBusy] = useState(false),
     [payGuide, setPayGuide] = useState(false),
     [payBusy, setPayBusy] = useState(false),
     [aiBusy, setAiBusy] = useState(false),
@@ -117,78 +119,100 @@ export function Settings({category}) {
         </button>
       </form>
 {wf&&<form className="card" onSubmit={async e=>{e.preventDefault();try{await api('/workforce/settings','PATCH',{timezone:new FormData(e.currentTarget).get('timezone')});await refreshWf();notify('Timezone saved.')}catch(ex){setErr(ex.message)}}}><Field label="Workspace timezone" name="timezone" defaultValue={wf.settings.timezone} required/><button className="btn">Save timezone</button></form>}</>}
-{category==='integrations'&&<>      <WhatsAppSettingsCard
+{category==='integrations'&&<div className="dp-integrations-grid">
+      <WhatsAppSettingsCard
         initialWa={wf?.whatsapp || s.whatsapp}
         refresh={refreshAll}
         notify={notify}
       />
-      <section id="gmail" className="card">
+      <section id="gmail" className="card dp-service-card">
         <div className="split">
-          <h2>Email connection</h2>
-          <Badge>{s.transport}</Badge>
+          <h2>
+            <Mail size={18} /> Gmail
+          </h2>
+          <div className="buttons">
+            <Badge>{s.transport === 'Gmail' ? 'Connected' : 'Not connected'}</Badge>
+            <details className="dp-overflow">
+              <summary aria-label="Gmail actions">•••</summary>
+              <Button
+                kind="quiet"
+                disabled={gmailBusy || s.transport !== 'Gmail'}
+                onClick={() => setDiagnostic({ address: s.mailbox || '', key: crypto.randomUUID() })}
+              >
+                Send test email
+              </Button>
+            </details>
+          </div>
         </div>
-        <p>
-          {s.mailbox ||
-            'Email is not connected to this workspace. A local administrator can bind a dedicated test mailbox to one live business using its workspace ID.'}
-        </p>
-        <Button
-          disabled={s.transport !== 'Gmail'}
-          onClick={async () => setTest(await api('/settings/test-email', 'POST', {}))}
-        >
-          <ShieldCheck size={16} />
-          Test SMTP and IMAP
-        </Button>
-        <Button
-          disabled={s.transport !== 'Gmail'}
-          onClick={() => setDiagnostic({ address: s.mailbox, key: crypto.randomUUID() })}
-        >
-          Send test email
-        </Button>
-        <Button
-          disabled={s.transport !== 'Gmail'}
-          onClick={async () => {
-            const r = await api('/inbox/sync', 'POST', {})
-            await refresh()
-            notify(r.imported + ' replies imported.')
-          }}
-        >
-          Sync inbox
-        </Button>
-        <p>
-          Last inbox sync (UTC) · {s.sync?.last_success || 'No successful sync yet'}
-          <br />
-          Last invoice email submission (UTC) · {s.last_submission || 'None yet'}
-        </p>
+        <p>{s.mailbox || 'No Gmail account connected to this workspace.'}</p>
         <Notice bad>{s.sync?.error}</Notice>
+        {test && (
+          <Notice>
+            SMTP: {test.SMTP} · IMAP: {test.IMAP}
+          </Notice>
+        )}
+        <div className="buttons">
+          <Button
+            disabled={gmailBusy || s.transport !== 'Gmail'}
+            onClick={async () => {
+              setGmailBusy(true)
+              try {
+                const r = await api('/inbox/sync', 'POST', {})
+                await refresh()
+                notify(r.imported + ' replies imported.')
+              } finally {
+                setGmailBusy(false)
+              }
+            }}
+          >
+            <RefreshCw size={15} /> Sync Inbox
+          </Button>
+          <Button
+            disabled={gmailBusy || s.transport !== 'Gmail'}
+            onClick={async () => {
+              setGmailBusy(true)
+              try {
+                const res = await api('/settings/test-email', 'POST', {})
+                setTest(res)
+                notify('Gmail connection verified.')
+              } finally {
+                setGmailBusy(false)
+              }
+            }}
+          >
+            <ShieldCheck size={15} /> Test Connection
+          </Button>
+        </div>
         {diagnostic && (
-          <Modal title="Confirm test email" onClose={() => setDiagnostic(null)}>
+          <Modal title="Send test email" onClose={() => setDiagnostic(null)}>
             <Field
               label="Authorized test recipient"
               type="email"
               value={diagnostic.address}
               onChange={(e) => setDiagnostic({ ...diagnostic, address: e.target.value })}
             />
-            <Button
-              onClick={async () => {
-                try {
-                  const r = await api('/settings/send-test', 'POST', {
-                    ...diagnostic,
-                    confirmed: true,
-                  })
-                  notify(r.summary)
-                } finally {
-                  setDiagnostic(null)
-                }
-              }}
-            >
-              Confirm and send test email
-            </Button>
+            <div className="form-actions">
+              <button type="button" onClick={() => setDiagnostic(null)}>
+                Cancel
+              </button>
+              <Button
+                kind="primary"
+                onClick={async () => {
+                  try {
+                    const r = await api('/settings/send-test', 'POST', {
+                      ...diagnostic,
+                      confirmed: true,
+                    })
+                    notify(r.summary)
+                  } finally {
+                    setDiagnostic(null)
+                  }
+                }}
+              >
+                Send test email
+              </Button>
+            </div>
           </Modal>
-        )}
-        {test && (
-          <Notice>
-            SMTP · {test.SMTP} &nbsp; IMAP · {test.IMAP}
-          </Notice>
         )}
       </section>
       <div id="ai">
@@ -206,7 +230,7 @@ export function Settings({category}) {
         />
       </div>
       {payGuide && <RazorpaySetupModal p={s.payment} onClose={() => setPayGuide(false)} />}
-</>}
+</div>}
 {category==='automation'&&<>      <div id="recovery">
         <AutopilotSettingsCard s={s} busy={busy} wait={wait} setErr={setErr} refresh={refreshAll} notify={notify} />
       </div>
@@ -396,86 +420,52 @@ function AiEngineCard({ ai, busy, setBusy, setErr, refresh, notify }) {
     }
   }
   return (
-    <section className="card">
+    <section className="card dp-service-card">
       <div className="split">
         <h2>
-          <Bot size={18} /> AI Engine & optimization
+          <Bot size={18} /> Gemini AI
         </h2>
         <div className="buttons">
-          <Badge>{ai.activeModel}</Badge>
           <Badge>{ai.connectionStatus}</Badge>
+          <details className="dp-overflow">
+            <summary aria-label="Gemini AI actions">•••</summary>
+            <Button
+              type="button"
+              kind="quiet"
+              disabled={busy || !ai.configured}
+              onClick={() => runAiAction('/settings/ai/refresh-models', 'Refreshed available Gemini models.')}
+            >
+              <RefreshCw size={14} /> Refresh models
+            </Button>
+          </details>
         </div>
       </div>
-      <details><summary>Advanced diagnostics</summary><div className="factgrid">
-        <div>
-          <small>Configured provider</small>
-          {ai.provider}
-        </div>
-        <div>
-          <small>Primary & fallback models</small>
-          {ai.activeModel}
-          {ai.fallbackModel ? ` · Fallback: ${ai.fallbackModel}` : ''}
-        </div>
-        <div>
-          <small>Model availability</small>
-          {ai.modelKnownAvailable === true
-            ? 'Verified in project list'
-            : ai.modelKnownAvailable === false
-              ? 'Not listed for this API key'
-              : ai.modelFormatValid
-                ? 'Valid format · Click Refresh'
-                : 'Invalid model ID format'}
-        </div>
-        <div>
-          <small>AI requests today</small>
-          {ai.requestsToday} ({ai.successfulRequests} ok · {ai.failedRequests} failed · {ai.rateLimitErrors} rate-limit)
-        </div>
-        <div>
-          <small>Tokens recorded</small>
-          {ai.inputTokens.toLocaleString('en-IN')} in · {ai.outputTokens.toLocaleString('en-IN')} out
-        </div>
-        <div>
-          <small>AI calls avoided (deterministic)</small>
-          {ai.deterministicOperations} operations
-        </div>
-        <div>
-          <small>Pending AI jobs</small>
-          {ai.pendingJobs} queued
-        </div>
-        <div>
-          <small>Last successful AI request (UTC)</small>
-          {ai.lastSuccessAt || 'None yet'}
-        </div>
-      </div>
-      </details><Notice bad>{ai.lastError}</Notice>
+      <p>Powers smart message drafting, reply understanding, and AI Copilot.</p>
+      <Notice bad>{ai.lastError}</Notice>
       <div className="buttons">
         <Button
           type="button"
           disabled={busy || !ai.configured}
-          onClick={() => runAiAction('/settings/ai/test', 'Gemini API connection verified.')}
+          onClick={() => runAiAction('/settings/ai/test', 'Gemini AI connection verified.')}
         >
-          <ShieldCheck size={15} /> Test AI Connection
+          <ShieldCheck size={15} /> Test Connection
         </Button>
-        <Button
-          type="button"
-          disabled={busy || !ai.configured}
-          onClick={() => runAiAction('/settings/ai/refresh-models', 'Refreshed available Gemini models.')}
-        >
-          <RefreshCw size={15} /> Refresh Model Availability
-        </Button>
-        <Button
-          type="button"
-          disabled={busy || !ai.configured}
-          onClick={() => runAiAction('/settings/ai/retry-jobs', 'Retried pending AI queue.')}
-        >
-          <Play size={15} /> Retry Pending AI Jobs
-        </Button>
+        {(ai.pendingJobs > 0 || ai.failedRequests > 0) && (
+          <Button
+            type="button"
+            disabled={busy || !ai.configured}
+            onClick={() => runAiAction('/settings/ai/retry-jobs', 'Retried failed AI jobs.')}
+          >
+            <Play size={15} /> Retry Failed Jobs
+          </Button>
+        )}
       </div>
     </section>
   )
 }
 
 function RazorpaySettingsCard({ p, busy, setBusy, setErr, refresh, notify, onOpenGuide }) {
+  const [showPrefs, setShowPrefs] = useState(false)
   if (!p) return null
   async function savePaymentPrefs(e) {
     e.preventDefault()
@@ -492,7 +482,8 @@ function RazorpaySettingsCard({ p, busy, setBusy, setErr, refresh, notify, onOpe
           f.defaultInvoiceEnvironment === 'test' && p.mode === 'test' ? 'test' : 'live',
       })
       await refresh()
-      notify('Razorpay collection preferences saved.')
+      setShowPrefs(false)
+      notify('Payment preferences saved.')
     } catch (ex) {
       setErr(ex.message)
     } finally {
@@ -514,133 +505,72 @@ function RazorpaySettingsCard({ p, busy, setBusy, setErr, refresh, notify, onOpe
     }
   }
   return (
-    <section className="card">
+    <section className="card dp-service-card">
       <div className="split">
         <h2>
-          <CreditCard size={18} /> Online payment collection (Razorpay)
+          <CreditCard size={18} /> Razorpay Payments
         </h2>
         <div className="buttons">
           {p.authorized && p.environmentLabel && (
             <Badge>{p.environmentLabel === 'Test' ? 'Test Mode' : 'Live Mode'}</Badge>
           )}
           <Badge>{p.status}</Badge>
+          {p.authorized && (
+            <details className="dp-overflow">
+              <summary aria-label="Razorpay actions">•••</summary>
+              <Button type="button" kind="quiet" onClick={onOpenGuide}>
+                <HelpCircle size={14} /> Setup instructions
+              </Button>
+            </details>
+          )}
         </div>
       </div>
-      <p>{p.summary}</p>
+      {!p.authorized && <p>{p.summary}</p>}
       {p.authorized && p.mode === 'test' && (
         <Notice>
-          <strong>Razorpay Test Mode is active</strong> — No real money will be deducted. Test Mode
-          invoices can generate live Razorpay Test links; verified test payments stay strictly isolated
-          from live business cash and revenue.
+          <strong>Test Mode</strong> — No real money is deducted. Test payments remain isolated from live business revenue.
         </Notice>
       )}
       {p.authorized && p.modeMismatch && (
         <Notice bad>
-          Configuration conflict: <code>RAZORPAY_MODE={p.mode}</code> does not match API Key ID prefix{' '}
-          (<code>{p.keyMode || 'invalid'}</code>). Update <code>backend/.env</code> so mode and key prefix
-          align cleanly.
+          Mode mismatch: update <code>backend/.env</code> so Razorpay mode and API key prefix match.
         </Notice>
       )}
-      {p.authorized && p.pollingEnabled && p.pollingWorkerRunning && (
-        <div className="poll-banner">
-          Automatic payment verification is active through Razorpay API polling. Webhooks are not
-          required for local development.
+      <Notice bad>{p.lastError}</Notice>
+      {p.authorized && (
+        <div className="buttons">
+          <Button
+            type="button"
+            disabled={busy || !p.enabled}
+            onClick={() =>
+              runPayAction(
+                '/settings/payments/sync',
+                'Payment links and recent transactions synced.',
+              )
+            }
+          >
+            <RefreshCw size={15} /> Sync Payments
+          </Button>
+          <Button
+            type="button"
+            disabled={busy}
+            onClick={() =>
+              runPayAction(
+                '/settings/payments/test-connection',
+                'Razorpay connection verified.',
+              )
+            }
+          >
+            <ShieldCheck size={15} /> Test Connection
+          </Button>
+          <Button type="button" onClick={() => setShowPrefs(true)}>
+            <SlidersHorizontal size={15} /> Payment Preferences
+          </Button>
         </div>
       )}
-      {p.authorized && (
-        <>
-          <div className="factgrid">
-            <div>
-              <small>Provider & environment</small>
-              {p.provider || 'Razorpay'} · {p.environmentLabel || 'Live'}
-            </div>
-            <div>
-              <small>Authorized workspace</small>
-              {p.workspaceName} (ID {p.workspaceId})
-            </div>
-            <div>
-              <small>API connectivity</small>
-              {p.connected ? 'Verified' : p.status}
-            </div>
-            <div>
-              <small>API Key ID</small>
-              {p.keyHint || 'Not set in backend/.env'}
-            </div>
-            <div>
-              <small>Verification method</small>
-              {p.verificationMethod}
-            </div>
-            <div>
-              <small>Polling worker & interval</small>
-              {p.pollingEnabled
-                ? `${p.pollingStatus || 'Active'} · Every ${p.pollingIntervalSeconds}s`
-                : 'Disabled'}
-            </div>
-            <div>
-              <small>Webhook configuration</small>
-              {p.webhookStatus || (p.webhookConfigured ? 'Configured' : 'Not configured')}
-            </div>
-            <div>
-              <small>Last verified (UTC)</small>
-              {p.lastVerifiedAt || 'Not verified yet'}
-            </div>
-            <div>
-              <small>Last reconciliation (UTC)</small>
-              {p.lastReconciledAt || 'Pending first check'}
-            </div>
-            <div>
-              <small>Next scheduled check (UTC)</small>
-              {p.nextPollAt || 'Pending'}
-            </div>
-          </div>
-          {p.webhookEnabled && p.webhookUrl && (
-            <div className="copyline">
-              <span>
-                <small>Webhook URL</small>
-                <code>{p.webhookUrl}</code>
-              </span>
-              <Button
-                type="button"
-                onClick={async () => {
-                  await navigator.clipboard.writeText(p.webhookUrl)
-                  notify('Webhook URL copied.')
-                }}
-              >
-                <Copy size={14} /> Copy URL
-              </Button>
-            </div>
-          )}
-          <Notice bad>{p.lastError}</Notice>
-          <div className="buttons">
-            <Button
-              type="button"
-              disabled={busy}
-              onClick={() =>
-                runPayAction(
-                  '/settings/payments/test-connection',
-                  'Razorpay API credentials verified.',
-                )
-              }
-            >
-              <ShieldCheck size={15} /> Test Connection
-            </Button>
-            <Button
-              type="button"
-              disabled={busy || !p.enabled}
-              onClick={() =>
-                runPayAction(
-                  '/settings/payments/sync',
-                  'Payment links and recent transactions synced.',
-                )
-              }
-            >
-              <RefreshCw size={15} /> Sync Payments Now
-            </Button>
-            <Button type="button" kind="quiet" onClick={onOpenGuide}>
-              <HelpCircle size={15} /> Setup Instructions
-            </Button>
-          </div>
-          <form onSubmit={savePaymentPrefs} className="prefs-form">
+      {showPrefs && (
+        <Modal title="Payment Preferences" onClose={() => setShowPrefs(false)}>
+          <form onSubmit={savePaymentPrefs}>
             <div className="formgrid">
               <Field
                 label="Payment link expiry (days)"
@@ -689,11 +619,16 @@ function RazorpaySettingsCard({ p, busy, setBusy, setErr, refresh, notify, onOpe
               />
               Prepare owner-approved acknowledgement email on verified payment
             </label>
-            <button className="btn primary" disabled={busy}>
-              <Save size={15} /> Save payment preferences
-            </button>
+            <div className="form-actions">
+              <button type="button" onClick={() => setShowPrefs(false)}>
+                Cancel
+              </button>
+              <button className="btn primary" disabled={busy}>
+                <Save size={15} /> Save Payment Preferences
+              </button>
+            </div>
           </form>
-        </>
+        </Modal>
       )}
     </section>
   )
@@ -752,6 +687,7 @@ function WhatsAppSettingsCard({ initialWa, refresh, notify }) {
   const [busy, setBusy] = useState(false)
   const [confirmDisconnect, setConfirmDisconnect] = useState(false)
   const [confirmReset, setConfirmReset] = useState(false)
+  const [showDiagnostics, setShowDiagnostics] = useState(false)
   const [err, setErr] = useState('')
   const wa = liveWa || initialWa || {}
   const polling = ACTIVE_WA_POLL_STATES.includes(wa.status)
@@ -885,42 +821,30 @@ function WhatsAppSettingsCard({ initialWa, refresh, notify }) {
   }
 
   return (
-    <section id="whatsapp" className="card">
-      <div className="wf-conn-head">
-        <div className="wf-wa-head">
-          <span className="wf-wa-icon">
-            <MessageCircle size={18} />
-          </span>
-          <div>
-            <h2>WhatsApp Connection</h2>
-            <small>{wa.sessionState || statusLabel} · Shared single session</small>
-          </div>
+    <section id="whatsapp" className="card dp-service-card">
+      <div className="split">
+        <h2>
+          <MessageCircle size={18} /> WhatsApp
+        </h2>
+        <div className="buttons">
+          <span className={'wf-pill ' + statusClass}>{statusLabel}</span>
+          <details className="dp-overflow">
+            <summary aria-label="WhatsApp actions">•••</summary>
+            <Button type="button" kind="quiet" onClick={() => setShowDiagnostics(true)}>
+              Troubleshooting details
+            </Button>
+          </details>
         </div>
-        <span className={'wf-pill ' + statusClass}>{statusLabel}</span>
       </div>
 
       {wa.connected ? (
-        <div className="wf-conn-meta">
-          <div>
-            <span>Connected account</span>
-            {wa.accountName || 'Linked WhatsApp account'}
-          </div>
-          <div>
-            <span>Phone number</span>
-            {wa.phoneNumber || 'Connected'}
-          </div>
-          <div>
-            <span>Session status</span>
-            {wa.sessionState || 'Connected & Ready'}
-          </div>
-          <div>
-            <span>Shared modules</span>
-            Receivables, Workforce, Tasks, Attendance, Owner Commands & Reports
-          </div>
-        </div>
+        <p>
+          {wa.accountName || 'Linked WhatsApp account'}
+          {wa.phoneNumber ? ` · ${wa.phoneNumber}` : ''}
+        </p>
       ) : (
-        <p style={{ marginTop: 10 }}>
-          Connect one linked WhatsApp Web session to power buyer recovery, worker notifications, task updates, attendance confirmations, owner commands and reports.
+        <p>
+          Link one WhatsApp Web session for buyer recovery, worker updates, and attendance.
         </p>
       )}
 
@@ -954,7 +878,7 @@ function WhatsAppSettingsCard({ initialWa, refresh, notify }) {
           </>
         ) : (
           <Button kind="quiet danger" disabled={busy} onClick={() => setConfirmDisconnect(true)}>
-            Disconnect / Logout
+            Disconnect
           </Button>
         )}
         {polling && (
@@ -981,40 +905,41 @@ function WhatsAppSettingsCard({ initialWa, refresh, notify }) {
       )}
 
       {wa.unofficialNotice && (
-        <p style={{ marginTop: 12 }}>
+        <p style={{ marginTop: 10 }}>
           <small>{wa.unofficialNotice}</small>
         </p>
       )}
 
-      <details style={{ marginTop: 12 }}>
-        <summary>Incoming listener & diagnostics</summary>
-        <div className="factgrid" style={{ marginTop: 10 }}>
-          <div>
-            <small>Connection status</small>
-            {statusLabel}
+      {showDiagnostics && (
+        <Modal title="WhatsApp troubleshooting" onClose={() => setShowDiagnostics(false)}>
+          <div className="factgrid">
+            <div>
+              <small>Connection status</small>
+              {statusLabel}
+            </div>
+            <div>
+              <small>Incoming listener</small>
+              {wa.diagnostics?.listenerActive ? 'Active (Listening)' : wa.diagnostics?.listenerAttached ? 'Standby' : 'Inactive'}
+            </div>
+            <div>
+              <small>Last incoming event</small>
+              {wa.diagnostics?.lastIncomingAt ? stamp(wa.diagnostics.lastIncomingAt) : 'None yet'}
+            </div>
+            <div>
+              <small>Last processed message</small>
+              {wa.diagnostics?.lastProcessedAt ? stamp(wa.diagnostics.lastProcessedAt) : 'None yet'}
+            </div>
+            <div>
+              <small>Incoming failures</small>
+              {wa.diagnostics?.incomingFailures ?? 0}
+            </div>
+            <div>
+              <small>Last error</small>
+              {wa.diagnostics?.lastIncomingError || wa.lastError || 'None'}
+            </div>
           </div>
-          <div>
-            <small>Incoming listener status</small>
-            {wa.diagnostics?.listenerActive ? 'Active (Listening)' : wa.diagnostics?.listenerAttached ? 'Standby (Waiting for ready session)' : 'Inactive'}
-          </div>
-          <div>
-            <small>Last incoming event</small>
-            {wa.diagnostics?.lastIncomingAt ? `${stamp(wa.diagnostics.lastIncomingAt)}${wa.diagnostics.lastIncomingKind ? ` (${wa.diagnostics.lastIncomingKind})` : ''}` : 'None recorded yet'}
-          </div>
-          <div>
-            <small>Last processed business message</small>
-            {wa.diagnostics?.lastProcessedAt ? `${stamp(wa.diagnostics.lastProcessedAt)}${wa.diagnostics.lastProcessedModule ? ` · ${wa.diagnostics.lastProcessedModule}` : ''}` : 'None recorded yet'}
-          </div>
-          <div>
-            <small>Incoming processing failures</small>
-            {wa.diagnostics?.incomingFailures ?? 0}
-          </div>
-          <div>
-            <small>Last sanitized error</small>
-            {wa.diagnostics?.lastIncomingError || wa.lastError || 'None'}
-          </div>
-        </div>
-      </details>
+        </Modal>
+      )}
 
       {confirmDisconnect && (
         <Modal title="Disconnect WhatsApp session?" onClose={() => setConfirmDisconnect(false)}>
@@ -1131,73 +1056,34 @@ function OperationsSettingsCards({ category,ops, busy, setBusy, setErr, setNotic
   }
   return (
     <>
-      {category==='attendance'&&<section id="attendance" className="card">
+      {category==='attendance'&&<>
+      <section id="attendance" className="card">
         <div className="split">
           <h2>
-            <MapPin size={18} /> Attendance configuration
+            <MapPin size={18} /> Mobile Attendance
           </h2>
-          <div className="buttons">
-            <Badge>{attReady ? 'Mobile attendance ready' : 'Mobile link unavailable'}</Badge>
-            <Badge>{ops.attendancePolicy?.enabled ? 'Policy enabled' : 'Policy disabled'}</Badge>
-          </div>
+          <Badge>{attReady ? 'Ready' : 'Unavailable'}</Badge>
         </div>
-        <div className="factgrid" style={{ marginTop: 12 }}>
-          <div>
-            <small>Gateway status</small>
-            {rt.gatewayStatus === 'online' ? 'Online (port 5080)' : 'Offline'}
-          </div>
-          <div>
-            <small>Tunnel status</small>
-            {rt.tunnelStatus === 'connected'
-              ? 'Connected (Quick Tunnel)'
-              : rt.tunnelStatus === 'not_required'
-                ? 'Static HTTPS (No tunnel required)'
-                : rt.tunnelStatus === 'reconnecting'
-                  ? 'Reconnecting...'
-                  : rt.tunnelStatus === 'disconnected'
-                    ? 'Disconnected'
-                    : 'Not configured'}
-          </div>
-          <div>
-            <small>Current public HTTPS origin</small>
-            {rt.publicOrigin || ops.attendancePublicOriginHint || 'Not configured'}
-          </div>
-          <div>
-            <small>Last successful health check</small>
-            {rt.lastHealthyAt ? stamp(rt.lastHealthyAt) : 'Not verified yet'}
-          </div>
-          <div>
-            <small>Mobile attendance readiness</small>
-            {attReady ? 'Ready (WhatsApp links active)' : 'Unavailable'}
-          </div>
-        </div>
-        <div className="buttons" style={{ marginTop: 10, marginBottom: 10 }}>
+        <p>
+          {attReady
+            ? 'Workers can check in and check out via WhatsApp location links.'
+            : 'Mobile attendance links are currently unavailable.'}
+        </p>
+        {!attReady && rt.lastError && <Notice bad>{rt.lastError}</Notice>}
+        <div className="buttons">
           <Button
             type="button"
             disabled={busy}
             onClick={() =>
-              postOps('/attendance-runtime/check', {}, 'Verified mobile attendance gateway & tunnel status.')
+              postOps('/attendance-runtime/check', {}, 'Mobile attendance status refreshed.')
             }
           >
-            <RefreshCw size={14} /> Check tunnel health
+            <RefreshCw size={14} /> Sync Attendance
           </Button>
         </div>
-        {!attReady ? (
-          <Notice bad={Boolean(rt.lastError)}>
-            {rt.lastError ||
-              'ATTENDANCE_PUBLIC_ORIGIN is not set or the public tunnel is unreachable.'}{' '}
-            Office settings and manual attendance exceptions work locally; for live mobile GPS links in
-            development run <code>npm run dev:attendance</code>, or set a stable public HTTPS origin in
-            production.
-          </Notice>
-        ) : (
-          <Notice>
-            Mobile GPS verification links are active via {rt.publicOrigin || ops.attendancePublicOriginHint}.
-            {rt.mode === 'quick-tunnel'
-              ? ' Quick Tunnel URLs are managed automatically by npm run dev:attendance.'
-              : ''}
-          </Notice>
-        )}
+      </section>
+      <section className="card">
+        <h2>Office configuration</h2>
         <form
           onSubmit={(e) => {
             e.preventDefault()
@@ -1225,7 +1111,7 @@ f.elements.lat.value=pos.coords.latitude
 f.elements.lng.value=pos.coords.longitude
 f.dispatchEvent(new Event('input',{bubbles:true}))
 }}>Use my current location</Button>
-<Field label="Latitude" name="lat" type="number" step="any" required defaultValue={ops.config?.lat ?? ''} />
+            <Field label="Latitude" name="lat" type="number" step="any" required defaultValue={ops.config?.lat ?? ''} />
             <Field label="Longitude" name="lng" type="number" step="any" required defaultValue={ops.config?.lng ?? ''} />
             <Field label="Allowed radius (m)" name="radius" type="number" min="10" max="5000" required defaultValue={ops.config?.radius ?? 100} />
             <Field label="Maximum uncertainty (m)" name="accuracy" type="number" min="1" max="200" required defaultValue={ops.config?.accuracy ?? 50} />
@@ -1235,7 +1121,7 @@ f.dispatchEvent(new Event('input',{bubbles:true}))
           </Button>
         </form>
         <form
-          style={{ marginTop: 14 }}
+          style={{ marginTop: 18, paddingTop: 16, borderTop: '1px solid var(--line)' }}
           onSubmit={(e) => {
             e.preventDefault()
             const f = new FormData(e.currentTarget)
@@ -1264,7 +1150,8 @@ f.dispatchEvent(new Event('input',{bubbles:true}))
             Save attendance policy
           </Button>
         </form>
-      </section>}
+      </section>
+      </>}
 
       {category==='owner'&&<section id="owner-commands" className="card">
         <div className="split">

@@ -135,15 +135,30 @@
 .dp-event summary strong,.dp-campaign summary strong{color:var(--ink);font-size:14px}
 .dp-event summary strong:before,.dp-campaign summary strong:before{content:"›";margin-right:10px;color:var(--primary)}
 .dp-event[open] summary strong:before,.dp-campaign[open] summary strong:before{content:"⌄"}
-.dp-copilot{max-width:920px;margin:auto}
-.dp-chat{display:flex;flex-direction:column;min-height:60vh}
-.dp-log{max-height:54vh;overflow:auto;flex:1;padding:12px}
-.dp-starters{max-width:560px;margin:6vh auto;text-align:center}
-.dp-starters .buttons{justify-content:center}
-.dp-question{margin-left:auto;width:fit-content;max-width:80%;background:var(--mint);padding:12px 16px;border-radius:12px}
-.dp-answer{padding:12px 0}
-.dp-chat form{border:1px solid #c5d7cd;padding:8px;display:grid;justify-items:end;border-radius:12px}
-.dp-shell .dp-chat textarea{width:100%;border:none;resize:vertical}
+.dp-copilot{max-width:860px;margin:auto}
+.dp-chat{display:flex;flex-direction:column;min-height:64vh;gap:12px}
+.dp-log{max-height:56vh;overflow:auto;flex:1;padding:12px 6px}
+.dp-starters{max-width:640px;margin:3vh auto;text-align:center}
+.dp-copilot-welcome{margin-bottom:20px}
+.dp-copilot-badge{display:inline-flex;align-items:center;justify-content:center;width:42px;height:42px;border-radius:12px;background:var(--mint);color:var(--primary);margin-bottom:10px}
+.dp-copilot-welcome h2{margin:0 0 6px;font-size:20px}
+.dp-copilot-welcome p{margin:0;color:var(--muted)}
+.dp-starter-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;text-align:left}
+.dp-starter-card{padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:#fff;color:var(--ink);font:inherit;font-size:14px;font-weight:500;cursor:pointer;text-align:left;transition:border-color .15s,background .15s}
+.dp-starter-card:hover:not(:disabled){border-color:var(--primary);background:var(--mint)}
+.dp-starter-card:disabled{opacity:.6;cursor:not-allowed}
+.dp-turn{margin-bottom:16px}
+.dp-question{margin:0 0 8px auto;width:fit-content;max-width:80%;background:var(--mint);padding:11px 15px;border-radius:12px;font-weight:500}
+.dp-answer{padding:10px 14px;border:1px solid var(--line);border-radius:12px;background:#fafcfb}
+.dp-answer-head{margin-bottom:6px}
+.dp-thinking{color:var(--muted);font-size:14px;padding:6px 4px}
+.dp-composer{border:1px solid #c5d7cd;padding:8px 10px;display:flex;align-items:flex-end;gap:10px;border-radius:12px;background:#fff}
+.dp-shell .dp-chat textarea{width:100%;border:none;resize:none;padding:4px 2px;font:inherit;outline:none;background:transparent}
+.dp-send-btn{display:inline-flex;align-items:center;justify-content:center;min-width:40px;min-height:38px;padding:0 12px;border-radius:10px;flex-shrink:0}
+.dp-integrations-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:stretch}
+.dp-service-card{display:flex;flex-direction:column;gap:12px;margin:0}
+.dp-service-card h2{display:inline-flex;align-items:center;gap:8px;margin:0;font-size:17px}
+.dp-service-card>.buttons{margin-top:auto}
 .dp-settings{max-width:1040px}
 .dp-settings .card{padding:24px}
 .dp-settings form .btn{margin:6px 6px 0 0}
@@ -153,7 +168,7 @@
 .dp-shell details summary{cursor:pointer}
 .dp-shell .wf-page .card>details{padding:12px 0}
 @media(max-width:1100px){.dp-shell{grid-template-columns:203px minmax(0,1fr)}.appbody.dp-content{padding:20px}.dp-tabs{gap:8px 16px}.dp-shell .metrics,.dp-kpis{gap:10px}.dp-shell .metrics>div,.dp-kpis>a{padding:14px}.dp-shell .metrics.dp-task-counts{grid-template-columns:repeat(3,minmax(0,1fr))}}
-@media(max-width:900px){.dp-shell{display:block}.dp-shell .dp-menu{display:inline-flex}.dp-rail{display:none}.dp-bar{padding:0 16px}.dp-columns,.dp-report{grid-template-columns:1fr;gap:0}.dp-tabs{gap:4px 16px}.dp-tabs a{padding:8px 0}.dp-shell .metrics,.dp-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.dp-shell .inboxgrid{grid-template-columns:1fr;height:auto;max-height:none}.dp-shell .threadlist{max-height:360px;border-right:0;border-bottom:1px solid var(--line)}.dp-shell .thread{height:auto}.dp-shell .thread .conv-scroll{max-height:460px}.dp-shell .conv-bubble{max-width:92%}}
+@media(max-width:900px){.dp-shell{display:block}.dp-shell .dp-menu{display:inline-flex}.dp-rail{display:none}.dp-bar{padding:0 16px}.dp-columns,.dp-report,.dp-integrations-grid,.dp-starter-grid{grid-template-columns:1fr;gap:12px}.dp-tabs{gap:4px 16px}.dp-tabs a{padding:8px 0}.dp-shell .metrics,.dp-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.dp-shell .inboxgrid{grid-template-columns:1fr;height:auto;max-height:none}.dp-shell .threadlist{max-height:360px;border-right:0;border-bottom:1px solid var(--line)}.dp-shell .thread{height:auto}.dp-shell .thread .conv-scroll{max-height:460px}.dp-shell .conv-bubble{max-width:92%}}
 @media(max-width:760px){.dp-shell .inboxgrid.show-list .threadlist{max-height:none;border-bottom:0}.dp-shell .inboxgrid.show-thread .thread .dp-thread-head,.dp-shell .inboxgrid.show-thread .thread .conv-toolbar,.dp-shell .inboxgrid.show-thread .thread .conv-scroll,.dp-shell .inboxgrid.show-thread .thread .composer-shell,.dp-shell .inboxgrid.show-thread .thread .dp-thread-reviews{padding-inline:14px}}
 @media(max-width:560px){.appbody.dp-content{padding:18px 14px}.dp-shell h1{font-size:25px}.dp-shell .card{padding:16px}.dp-shell .tablecard{padding:0}.dp-shell .metrics.dp-task-counts{grid-template-columns:repeat(2,minmax(0,1fr))}.dp-kpis span{font-size:12px}.dp-kpis svg{display:none}.dp-event summary,.dp-campaign summary{grid-template-columns:1fr 1fr}.dp-shell .btn{min-height:42px}.dp-bar{font-size:12px;gap:6px}.dp-bar .dp-ask{font-size:0;gap:0}.dp-shell .pagehead .buttons{flex-wrap:wrap}.dp-tabs a{font-size:13px}.dp-shell .listrow{flex-wrap:wrap}.dp-shell .card .toolbar{padding:10px 0}.dp-shell .tablecard .toolbar{padding:12px}}
 

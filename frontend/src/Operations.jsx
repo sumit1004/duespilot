@@ -1,6 +1,7 @@
 import {friendly,workspaceDay,stamp,inr,day,localStamp} from './common'
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
+import { Bot, RotateCcw, Send } from 'lucide-react'
 import { api, useData, Load, Button, Field, Notice, PageHead, Badge, Empty } from './common'
 const endpoint = '/operations'
 function Form({ children, label, submit, onResult }) {
@@ -443,12 +444,11 @@ const SECTION_TABS = {
 
 const COPILOT_EXAMPLES = [
   'Aaj business ka status batao',
-  'Pending invoices dikhao',
-  'Aaj ki attendance batao',
-  'Pending salary kitni hai?',
-  'Cash flow status batao',
-  'Daily report generate karo',
+  'Show pending invoices',
+  "Show today's attendance",
+  'Show pending salaries',
   'Show open tasks',
+  'Generate daily business report',
 ]
 
 
@@ -650,25 +650,162 @@ function ImpactEstimate({ data }) {
 
 
 
-function Copilot(){
- const [draft,set]=useState(()=>new URLSearchParams(location.search).get('q')||''),[history,update]=useState([]),[busy,wait]=useState(false)
- async function run(text,id=crypto.randomUUID()){
- if(!text||busy)return
- wait(true)
- const item={text,id}
- try{
- const workforce=/^(?:show|list|what).*pending salar|^(?:notify .+ about |(?:send|schedule) .+ to (?:all (?:active )?(?:staff|workers|employees)|.+ department)\b)/i.test(text)
- const r=await api(workforce?'/workforce/assistant':'/operations/copilot','POST',{instruction:text,key:id})
- const summary=r.summary||r.message
- update(prev=>[...prev,{...item,summary,status:r.status||(/queued/i.test(summary)?'Queued':/scheduled/i.test(summary)?'Scheduled':'Completed')}]);set('')
- }catch(e){update(prev=>[...prev,{...item,status:'Failed',summary:e.message}])}finally{wait(false)}
- }
- return <div className="dp-copilot"><PageHead title="AI Copilot" action={<Link className="textlink" to="/app/settings/owner">WhatsApp access</Link>}/>
- <section className="card dp-chat"><div className="dp-log" role="log" ref={node=>{if(node)node.scrollTop=node.scrollHeight}}>
- {!history.length&&<div className="dp-starters"><h2>What would you like to do?</h2><p>Ask in English, Hindi or Hinglish.</p><div className="buttons">{[...COPILOT_EXAMPLES,'Assign a task to…'].map(t=><button key={t} className="btn" onClick={()=>set(t)}>{t}</button>)}</div></div>}
- {history.map((m,i)=><div key={i}><p className="dp-question">{m.text}</p><div className="dp-answer"><Badge>{friendly(m.status)}</Badge><p className="pre">{m.summary}</p>{m.status==='Failed'&&<Button disabled={busy} onClick={()=>run(m.text,m.id)}>Retry</Button>}</div></div>)}
- {busy&&<p role="status">Processing your instruction…</p>}</div>
- <form onSubmit={e=>{e.preventDefault();run(draft.trim())}}><textarea aria-label="Owner instruction" placeholder="Ask about your business or give an instruction…" rows="3" disabled={busy} value={draft} onChange={e=>set(e.target.value)}/><button className="btn primary" disabled={busy||!draft.trim()}>Run instruction</button></form></section></div>
+function Copilot() {
+  const [draft, set] = useState(() => new URLSearchParams(location.search).get('q') || ''),
+    [history, update] = useState([]),
+    [busy, wait] = useState(false),
+    busyRef = useRef(false)
+
+  async function submitInstruction(rawText, id = crypto.randomUUID(), clearDraft = false) {
+    const text = String(rawText || '').trim()
+    if (!text || busyRef.current) return
+    busyRef.current = true
+    wait(true)
+    if (clearDraft) set('')
+    const item = { text, id }
+    try {
+      const workforce =
+        /^(?:show|list|what).*pending salar|^(?:notify .+ about |(?:send|schedule) .+ to (?:all (?:active )?(?:staff|workers|employees)|.+ department)\b)/i.test(
+          text,
+        )
+      const r = await api(workforce ? '/workforce/assistant' : '/operations/copilot', 'POST', {
+        instruction: text,
+        key: id,
+      })
+      const summary = r.summary || r.message
+      const status =
+        r.status ||
+        (/queued/i.test(summary)
+          ? 'Queued'
+          : /scheduled/i.test(summary)
+            ? 'Scheduled'
+            : 'Completed')
+      update((prev) => [...prev, { ...item, summary, status }])
+    } catch (e) {
+      update((prev) => [...prev, { ...item, status: 'Failed', summary: e.message }])
+    } finally {
+      busyRef.current = false
+      wait(false)
+    }
+  }
+
+  return (
+    <div className="dp-copilot">
+      <PageHead
+        title="AI Copilot"
+        action={
+          <div className="buttons">
+            {history.length > 0 && (
+              <Button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  if (!busyRef.current) {
+                    update([])
+                    set('')
+                  }
+                }}
+              >
+                <RotateCcw size={14} /> New Chat
+              </Button>
+            )}
+            <Link className="textlink" to="/app/settings/owner">
+              WhatsApp access
+            </Link>
+          </div>
+        }
+      />
+      <section className="card dp-chat">
+        <div
+          className="dp-log"
+          role="log"
+          ref={(node) => {
+            if (node) node.scrollTop = node.scrollHeight
+          }}
+        >
+          {!history.length && (
+            <div className="dp-starters">
+              <div className="dp-copilot-welcome">
+                <span className="dp-copilot-badge">
+                  <Bot size={20} />
+                </span>
+                <h2>How can I help with your business today?</h2>
+                <p>Ask a question or give an instruction in English, Hindi, or Hinglish.</p>
+              </div>
+              <div className="dp-starter-grid">
+                {COPILOT_EXAMPLES.map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    className="dp-starter-card"
+                    disabled={busy}
+                    onClick={() => submitInstruction(t)}
+                  >
+                    {t}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          {history.map((m, i) => (
+            <div key={m.id || i} className="dp-turn">
+              <p className="dp-question">{m.text}</p>
+              <div className="dp-answer">
+                <div className="dp-answer-head">
+                  <Badge>{friendly(m.status)}</Badge>
+                </div>
+                <p className="pre">{m.summary}</p>
+                {m.status === 'Failed' && (
+                  <Button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => submitInstruction(m.text, m.id)}
+                  >
+                    Retry
+                  </Button>
+                )}
+              </div>
+            </div>
+          ))}
+          {busy && (
+            <p className="dp-thinking" role="status">
+              Thinking…
+            </p>
+          )}
+        </div>
+        <form
+          className="dp-composer"
+          onSubmit={(e) => {
+            e.preventDefault()
+            submitInstruction(draft, undefined, true)
+          }}
+        >
+          <textarea
+            aria-label="Message AI Copilot"
+            placeholder="Ask about invoices, attendance, salaries, tasks, or reports…"
+            rows="2"
+            disabled={busy}
+            value={draft}
+            onChange={(e) => set(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault()
+                submitInstruction(draft, undefined, true)
+              }
+            }}
+          />
+          <button
+            type="submit"
+            className="btn primary dp-send-btn"
+            aria-label="Send instruction"
+            disabled={busy || !draft.trim()}
+          >
+            <Send size={16} />
+          </button>
+        </form>
+      </section>
+    </div>
+  )
 }
 function Impact({data}){
  const groups=['Payment recovery','Communication','Workforce operations','Automation efficiency']

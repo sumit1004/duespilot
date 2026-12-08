@@ -554,7 +554,6 @@ function EmailComposer({ i, s, closed, refresh }) {
 export function Conversation({ i, s, closed, refresh }) {
   const [confirmMsg, setConfirmMsg] = useState(null)
   const [search, setSearch] = useState('')
-  const [channelFilter, setChannelFilter] = useState('all')
   const [visibleLimit, setVisibleLimit] = useState(14)
   const scrollRef = useRef(null)
   const didInitialScrollRef = useRef(null)
@@ -580,9 +579,6 @@ export function Conversation({ i, s, closed, refresh }) {
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
     return timeline.filter((item) => {
-      if (channelFilter !== 'all') {
-        if (item.kind !== 'email' || item.email.transport !== channelFilter) return false
-      }
       if (!q) return true
       if (item.kind === 'system_payment') {
         return `${item.payment.provider_payment_id || ''} ${item.payment.amount} ${item.payment.method}`
@@ -593,7 +589,7 @@ export function Conversation({ i, s, closed, refresh }) {
         .toLowerCase()
         .includes(q)
     })
-  }, [timeline, search, channelFilter])
+  }, [timeline, search])
 
   const sliced = filtered.length > visibleLimit ? filtered.slice(-visibleLimit) : filtered
   const hiddenCount = Math.max(0, filtered.length - sliced.length)
@@ -614,19 +610,6 @@ export function Conversation({ i, s, closed, refresh }) {
   return (
     <div className="conv-workspace">
       <div className="conv-toolbar">
-        <div className="channel-tabs dp-seg dp-seg-compact" role="group" aria-label="Filter by channel">
-          <span className="sr-only">In this conversation</span>
-          {['all', 'Gmail', 'WhatsApp'].map((ch) => (
-            <button
-              key={ch}
-              type="button"
-              className={channelFilter === ch ? 'active' : ''}
-              onClick={() => setChannelFilter(ch)}
-            >
-              {ch === 'all' ? 'All' : ch}
-            </button>
-          ))}
-        </div>
         <label className="search conv-search">
           <Search size={14} />
           <input
