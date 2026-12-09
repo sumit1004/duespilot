@@ -60,6 +60,8 @@ export const localDate = () =>
     day: '2-digit',
   }).format(new Date())
 export function useData(path, poll = false) {
+  const app = useApp(),
+    refreshVersion = app?.refreshVersion || 0
   const [data, set] = useState(null),
     [error, err] = useState(''),
     nonce = useRef(0)
@@ -89,7 +91,7 @@ export function useData(path, poll = false) {
       nonce.current++
       clearInterval(id)
     }
-  }, [refresh, poll])
+  }, [refresh, poll, refreshVersion])
   return { data, error, refresh }
 }
 export function Brand() {

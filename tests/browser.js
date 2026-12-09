@@ -60,7 +60,9 @@ try {
   const entryBody = await entry.json().catch(() => ({}))
   assert.equal(entry.status(), 200, `Demo entry failed: HTTP ${entry.status()} ${String(entryBody.error || '').slice(0, 180)} URL=${demoPage.url()}`)
   assert.equal(entryBody.user?.demo, true, `Demo entry returned no authorized demo profile at ${demoPage.url()}`)
-  const authProfile = await demoPage.evaluate(async () => (await fetch('/api/auth/me')).json())
+  const authProfileResponse = await demoPage.request.get(origin + '/api/auth/me')
+  assert.equal(authProfileResponse.status(), 200)
+  const authProfile = await authProfileResponse.json()
   assert.equal(authProfile.user?.demo, true, `Demo cookie was not recognized at ${demoPage.url()}`)
   try {
     await demoPage.getByRole('heading', { name: /Welcome, Demo/ }).waitFor()
@@ -69,7 +71,9 @@ try {
     throw new Error(`Demo dashboard navigation failed at ${demoPage.url()}: ${visible.join(' | ').slice(0, 300)}; ${error.message}`, { cause: error })
   }
   await demoPage.getByRole('status').getByText('Demo Mode — Sample data. No real messages or payments.').waitFor()
-  const demoBefore = await demoPage.evaluate(async () => (await fetch('/api/invoices')).json())
+  const demoBeforeResponse = await demoPage.request.get(origin + '/api/invoices')
+  assert.equal(demoBeforeResponse.status(), 200)
+  const demoBefore = await demoBeforeResponse.json()
   assert.equal(demoBefore.length, 9)
   await demoPage.getByRole('link', { name: 'Workforce', exact: true }).click()
   await demoPage.getByRole('heading', { name: 'Workers', exact: true }).waitFor()
@@ -82,17 +86,28 @@ try {
   await demoPeerPage.getByRole('button', { name: 'Explore Demo' }).first().click()
   assert.equal((await peerEntryResponse).status(), 200)
   await demoPeerPage.getByRole('heading', { name: /Welcome, Demo/ }).waitFor()
+  const [demoIdentityResponse, peerIdentityResponse] = await Promise.all([
+    demoPage.request.get(origin + '/api/auth/me'),
+    demoPeerPage.request.get(origin + '/api/auth/me'),
+  ])
+  assert.equal(demoIdentityResponse.status(), 200)
+  assert.equal(peerIdentityResponse.status(), 200)
   const [demoIdentity, peerIdentity] = await Promise.all([
-    demoPage.evaluate(async () => (await fetch('/api/auth/me')).json()),
-    demoPeerPage.evaluate(async () => (await fetch('/api/auth/me')).json()),
+    demoIdentityResponse.json(),
+    peerIdentityResponse.json(),
   ])
   assert.notEqual(demoIdentity.user.business_id, peerIdentity.user.business_id)
   const workflowResponse = demoPage.waitForResponse((response) => response.url().endsWith('/api/demo/workflow'))
   await demoPage.getByRole('status').getByRole('button', { name: 'Run Demo Workflow' }).click()
   assert.equal((await workflowResponse).status(), 200)
-  const demoAfter = await demoPage.evaluate(async () => (await fetch('/api/invoices')).json())
+  const demoAfterResponse = await demoPage.request.get(origin + '/api/invoices')
+  assert.equal(demoAfterResponse.status(), 200)
+  const demoAfter = await demoAfterResponse.json()
   assert.equal(demoAfter.find((row) => row.number === 'HD-INV-003').outstanding, '2950.00')
   assert.notEqual(demoBeforeOutstanding, '2950.00')
+  await demoPage.getByRole('link', { name: 'Receivables', exact: true }).click()
+  const workflowRow = demoPage.getByRole('row').filter({ hasText: 'HD-INV-003' })
+  await workflowRow.getByText('₹2,950').waitFor()
   await demoPage.getByRole('link', { name: 'AI Copilot', exact: true }).click()
   await demoPage.getByRole('button', { name: 'Show pending invoices', exact: true }).click()
   await demoPage.getByText(/pending invoices/i).first().waitFor()
@@ -102,7 +117,9 @@ try {
   const demoBeforeReset = demoIdentity.user.business_id
   await demoPage.getByRole('status').getByRole('button', { name: 'Reset Demo' }).click()
   await demoPage.getByRole('heading', { name: /Welcome, Demo/ }).waitFor()
-  const demoAfterReset = await demoPage.evaluate(async () => (await fetch('/api/auth/me')).json())
+  const demoAfterResetResponse = await demoPage.request.get(origin + '/api/auth/me')
+  assert.equal(demoAfterResetResponse.status(), 200)
+  const demoAfterReset = await demoAfterResetResponse.json()
   assert.notEqual(demoBeforeReset, demoAfterReset.user.business_id)
   await demoPage.getByRole('status').getByRole('button', { name: 'Exit Demo' }).click()
   await demoPage.getByRole('heading', { name: /Stop chasing payments/ }).waitFor()

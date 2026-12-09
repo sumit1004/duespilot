@@ -63,7 +63,7 @@ const modules=[
 ]
 const titles={'cash-flow':'Cash Flow',settings:'General','settings/owner':'Owner Access'}
 export function Layout(){
- const {user,notify,setUser}=useApp(),location=useLocation(),nav=useNavigate(),[visible,setVisible]=useState(false),[demoBusy,setDemoBusy]=useState(false)
+ const {user,notify,setUser,setRefreshVersion}=useApp(),location=useLocation(),nav=useNavigate(),[visible,setVisible]=useState(false),[demoBusy,setDemoBusy]=useState(false)
  const path=location.pathname.replace(/^\/app\//,'').replace(/\/$/,'')
  const current=path.startsWith('invoices/')?'invoices':path==='business'?'copilot':path==='workforce'?'workforce/workers':path
  const active=modules.find(m=>m[2].includes(current))||modules[0]
@@ -79,11 +79,12 @@ export function Layout(){
    if (path === '/demo/reset') {
     if (!r?.user?.demo) throw new Error('Demo reset authorization was not confirmed.')
     setUser(r.user)
+    setRefreshVersion((version) => version + 1)
     notify(r.summary||'Demo workspace reset.')
     nav('/app/overview',{replace:true})
    } else {
-    sessionStorage.setItem('duespilot.demo.notice',r.summary||'Demo state updated.')
-    window.location.reload()
+    setRefreshVersion((version) => version + 1)
+    notify(r.summary||'Demo state updated.')
    }
   } catch(e){notify(e.message,true)}
   finally { setDemoBusy(false) }

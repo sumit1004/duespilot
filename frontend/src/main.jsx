@@ -23,6 +23,7 @@ function App() {
   const [user, setUser] = useState(undefined),
     [err, error] = useState(''),
     [toast, setToast] = useState(null),
+    [refreshVersion, setRefreshVersion] = useState(0),
     timer = useRef(),
     loc = useLocation()
   const authLoad = useRef(0)
@@ -50,15 +51,8 @@ function App() {
     clearTimeout(timer.current)
     timer.current = setTimeout(() => setToast(null), 8000)
   }
-  useEffect(() => {
-    const message = sessionStorage.getItem('duespilot.demo.notice')
-    if (message) {
-      sessionStorage.removeItem('duespilot.demo.notice')
-      notify(message)
-    }
-  }, [])
   return (
-    <AppContext.Provider value={{ user, setUser, notify }}>
+    <AppContext.Provider value={{ user, setUser, notify, refreshVersion, setRefreshVersion }}>
       <Routes>
         <Route path="/" element={<Landing />} />
         <Route path="/login" element={<AuthPage key="login" />} />
