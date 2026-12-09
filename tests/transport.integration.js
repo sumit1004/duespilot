@@ -62,16 +62,21 @@ test('mail protocol fixtures and approval boundaries', async (t) => {
       'recipient allowlist and approval version enforced before submission',
       async () => {
         draft = (await create()).draft
-        env.ALLOWED_BUYER_EMAILS = 'different@example.invalid'
-        await assert.rejects(
-          approve(owner.b, draft, 1, () => {
-            throw Error('unexpected submission')
-          }),
-          /recipient list/,
-        )
-        env.ALLOWED_BUYER_EMAILS = address
-        await assert.rejects(approve(owner.b, draft, 9), /changed/)
-        assert.equal((await details(owner.b, id)).emails.length, 0)
+        const savedAllowlist = env.ALLOWED_BUYER_EMAILS
+        try {
+          env.ALLOWED_BUYER_EMAILS = 'different@example.invalid'
+          await assert.rejects(
+            approve(owner.b, draft, 1, () => {
+              throw Error('unexpected submission')
+            }),
+            /recipient list/,
+          )
+          env.ALLOWED_BUYER_EMAILS = address
+          await assert.rejects(approve(owner.b, draft, 9), /changed/)
+          assert.equal((await details(owner.b, id)).emails.length, 0)
+        } finally {
+          env.ALLOWED_BUYER_EMAILS = savedAllowlist
+        }
       },
     )
     await t.test('mailbox diagnostics separate missing binding, mismatch, and connected states', () => {
@@ -80,20 +85,47 @@ test('mail protocol fixtures and approval boundaries', async (t) => {
       assert.equal(emailConnectionState({ demo: false, mailbox }).status, 'connected')
     })
     await t.test('draft approval identifies recipient and Gmail connectivity changes separately', async () => {
-      await query('UPDATE invoices SET email=? WHERE business_id=? AND id=?', ['changed@example.invalid', owner.b, id])
-      await assert.rejects(
-        approve(owner.b, draft, 1, () => { throw Error('unexpected submission') }),
-        /Buyer recipient changed/i,
-      )
-      await query('UPDATE invoices SET email=? WHERE business_id=? AND id=?', [address, owner.b, id])
       const savedLive = env.LIVE_EMAIL_ENABLED
-      env.LIVE_EMAIL_ENABLED = 'false'
       try {
+        await query(
+          `UPDATE buyers AS b
+           JOIN invoices AS i
+             ON i.buyer_id = b.id
+            AND i.business_id = b.business_id
+           SET b.email=?
+           WHERE i.business_id=? AND i.id=?`,
+          ['changed@example.invalid', owner.b, id],
+        )
+        await assert.rejects(
+          approve(owner.b, draft, 1, () => {
+            throw Error('unexpected submission')
+          }),
+          /Buyer recipient changed/i,
+        )
+        await query(
+          `UPDATE buyers AS b
+           JOIN invoices AS i
+             ON i.buyer_id = b.id
+            AND i.business_id = b.business_id
+           SET b.email=?
+           WHERE i.business_id=? AND i.id=?`,
+          [address, owner.b, id],
+        )
+        env.LIVE_EMAIL_ENABLED = 'false'
         await assert.rejects(
           approve(owner.b, draft, 1, () => { throw Error('unexpected submission') }),
           /Gmail is disconnected/i,
         )
       } finally {
+        await query(
+          `UPDATE buyers AS b
+           JOIN invoices AS i
+             ON i.buyer_id = b.id
+            AND i.business_id = b.business_id
+           SET b.email=?
+           WHERE i.business_id=? AND i.id=?`,
+          [address, owner.b, id],
+        ).catch(() => {})
         env.LIVE_EMAIL_ENABLED = savedLive
       }
     })
