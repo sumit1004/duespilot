@@ -97,15 +97,11 @@ export function Layout(){
    if (!exit?.ok || exit.demoMode) throw new Error('Demo exit was not confirmed.')
    const r=await api('/auth/me')
    if (r.user?.demo) throw new Error('Demo session is still active.')
-   const nextUser=r.user || null
-   // Leave the protected tree before clearing an anonymous user. This avoids a
-   // transient /login redirect winning over the intentional landing navigation.
-   nav(nextUser ? '/app/overview' : '/', {replace:true})
-   setRefreshVersion((version) => version + 1)
-   setAuthUser(nextUser)
+   window.location.replace(r.user ? '/app/overview' : '/')
+  } catch(e){
+   notify(e.message,true)
+   setDemoBusy(false)
   }
-  catch(e){notify(e.message,true)}
-  finally { setDemoBusy(false) }
  }
  return <div className="dp-shell"><aside className="dp-rail">{links}</aside>
  <dialog className="dp-drawer" ref={drawer} onClose={()=>setVisible(false)} aria-label="Workspace menu">{visible&&<><button className="icon dp-dismiss" aria-label="Close navigation" onClick={()=>drawer.current.close()}><X size={20}/></button>{links}</>}</dialog>
