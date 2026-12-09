@@ -63,7 +63,7 @@ const modules=[
 ]
 const titles={'cash-flow':'Cash Flow',settings:'General','settings/owner':'Owner Access'}
 export function Layout(){
- const {user,notify,setUser,setRefreshVersion}=useApp(),location=useLocation(),nav=useNavigate(),[visible,setVisible]=useState(false),[demoBusy,setDemoBusy]=useState(false)
+ const {user,notify,setAuthUser,setRefreshVersion}=useApp(),location=useLocation(),nav=useNavigate(),[visible,setVisible]=useState(false),[demoBusy,setDemoBusy]=useState(false)
  const path=location.pathname.replace(/^\/app\//,'').replace(/\/$/,'')
  const current=path.startsWith('invoices/')?'invoices':path==='business'?'copilot':path==='workforce'?'workforce/workers':path
  const active=modules.find(m=>m[2].includes(current))||modules[0]
@@ -78,7 +78,7 @@ export function Layout(){
    const r=await api(path,'POST',{})
    if (path === '/demo/reset') {
     if (!r?.user?.demo) throw new Error('Demo reset authorization was not confirmed.')
-    setUser(r.user)
+    setAuthUser(r.user)
     setRefreshVersion((version) => version + 1)
     notify(r.summary||'Demo workspace reset.')
     nav('/app/overview',{replace:true})
@@ -92,7 +92,18 @@ export function Layout(){
  async function exitDemo() {
   if (demoBusy) return
   setDemoBusy(true)
-  try { await api('/demo/exit','POST',{}); const r=await api('/auth/me'); setUser(r.user); nav(r.user?'/app/overview':'/') }
+  try {
+   const exit=await api('/demo/exit','POST',{})
+   if (!exit?.ok || exit.demoMode) throw new Error('Demo exit was not confirmed.')
+   const r=await api('/auth/me')
+   if (r.user?.demo) throw new Error('Demo session is still active.')
+   const nextUser=r.user || null
+   // Leave the protected tree before clearing an anonymous user. This avoids a
+   // transient /login redirect winning over the intentional landing navigation.
+   nav(nextUser ? '/app/overview' : '/', {replace:true})
+   setRefreshVersion((version) => version + 1)
+   setAuthUser(nextUser)
+  }
   catch(e){notify(e.message,true)}
   finally { setDemoBusy(false) }
  }

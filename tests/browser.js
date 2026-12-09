@@ -121,8 +121,34 @@ try {
   assert.equal(demoAfterResetResponse.status(), 200)
   const demoAfterReset = await demoAfterResetResponse.json()
   assert.notEqual(demoBeforeReset, demoAfterReset.user.business_id)
+  const exitResponse = demoPage.waitForResponse((response) => response.url().endsWith('/api/demo/exit') && response.request().method() === 'POST')
   await demoPage.getByRole('status').getByRole('button', { name: 'Exit Demo' }).click()
-  await demoPage.getByRole('heading', { name: /Stop chasing payments/ }).waitFor()
+  const exit = await exitResponse
+  const exitBody = await exit.json().catch(() => ({}))
+  assert.equal(exit.status(), 200, `Demo exit failed: HTTP ${exit.status()} ${String(exitBody.error || '').slice(0, 180)} URL=${demoPage.url()}`)
+  assert.equal(exitBody.ok, true, `Demo exit returned no success confirmation at ${demoPage.url()}`)
+  const authAfterExitResponse = await demoPage.request.get(origin + '/api/auth/me')
+  assert.equal(authAfterExitResponse.status(), 200)
+  const authAfterExit = await authAfterExitResponse.json()
+  assert.equal(authAfterExit.user, null, `Anonymous demo exit restored an unexpected profile at ${demoPage.url()}`)
+  const protectedAfterExit = await demoPage.request.get(origin + '/api/invoices')
+  assert.ok([401, 403].includes(protectedAfterExit.status()), `Demo records remained accessible after exit: HTTP ${protectedAfterExit.status()}`)
+  try {
+    await demoPage.getByRole('heading', { name: /Stop chasing payments/ }).waitFor()
+  } catch (error) {
+    const visible = await demoPage.locator('[role="alert"], .notice.bad').allTextContents()
+    throw new Error(`Demo exit navigation failed: HTTP ${exit.status()} URL=${demoPage.url()} visible=${visible.join(' | ').slice(0, 300)}; ${error.message}`, { cause: error })
+  }
+  assert.equal(new URL(demoPage.url()).pathname, '/')
+  assert.equal(await demoPage.getByText('Demo Mode — Sample data. No real messages or payments.').count(), 0)
+  const peerAfterExit = await demoPeerPage.request.get(origin + '/api/auth/me')
+  assert.equal(peerAfterExit.status(), 200)
+  assert.equal((await peerAfterExit.json()).user?.demo, true)
+  assert.equal((await demoPeerPage.request.get(origin + '/api/invoices')).status(), 200)
+  const peerExitResponse = demoPeerPage.waitForResponse((response) => response.url().endsWith('/api/demo/exit') && response.request().method() === 'POST')
+  await demoPeerPage.getByRole('status').getByRole('button', { name: 'Exit Demo' }).click()
+  assert.equal((await peerExitResponse).status(), 200)
+  await demoPeerPage.getByRole('heading', { name: /Stop chasing payments/ }).waitFor()
   await demoPeerContext.close()
   demoPeerContext = null
   await demoContext.close()
@@ -143,6 +169,25 @@ try {
   await page.locator('input[name=password]').fill('DemoPass32095')
   await page.getByRole('button', { name: 'Log in' }).click()
   await page.getByRole('heading', { name: 'Welcome, Browser' }).waitFor()
+
+  // An owner entering Demo Mode keeps the normal session underneath it; exit must restore it.
+  await page.goto(origin)
+  const ownerDemoEntryResponse = page.waitForResponse((response) => response.url().endsWith('/api/demo/enter') && response.request().method() === 'POST')
+  await page.getByRole('button', { name: 'Explore Demo' }).first().click()
+  const ownerDemoEntry = await ownerDemoEntryResponse
+  assert.equal(ownerDemoEntry.status(), 200)
+  await page.getByRole('heading', { name: /Welcome, Demo/ }).waitFor()
+  const ownerExitResponse = page.waitForResponse((response) => response.url().endsWith('/api/demo/exit') && response.request().method() === 'POST')
+  await page.getByRole('status').getByRole('button', { name: 'Exit Demo' }).click()
+  const ownerExit = await ownerExitResponse
+  assert.equal(ownerExit.status(), 200)
+  const ownerAfterExitResponse = await page.request.get(origin + '/api/auth/me')
+  assert.equal(ownerAfterExitResponse.status(), 200)
+  const ownerAfterExit = await ownerAfterExitResponse.json()
+  assert.notEqual(ownerAfterExit.user?.demo, true)
+  assert.equal(ownerAfterExit.user?.email, signupEmail)
+  await page.getByRole('heading', { name: 'Welcome, Browser' }).waitFor()
+  assert.equal(new URL(page.url()).pathname, '/app/overview')
 
   await page.getByRole('link', { name: 'Workforce', exact: true }).click()
   await page.getByRole('button', { name: 'Import Excel' }).click()

@@ -27,6 +27,12 @@ function App() {
     timer = useRef(),
     loc = useLocation()
   const authLoad = useRef(0)
+  const setAuthUser = (nextUser) => {
+    // Any explicit auth transition (login, demo entry/exit, or reset) wins over
+    // an older /auth/me request that may still be in flight.
+    authLoad.current++
+    setUser(nextUser)
+  }
   const load = () => {
     const request = ++authLoad.current
     return api('/auth/me')
@@ -52,7 +58,7 @@ function App() {
     timer.current = setTimeout(() => setToast(null), 8000)
   }
   return (
-    <AppContext.Provider value={{ user, setUser, notify, refreshVersion, setRefreshVersion }}>
+    <AppContext.Provider value={{ user, setUser, setAuthUser, notify, refreshVersion, setRefreshVersion }}>
       <Routes>
         <Route path="/" element={<Landing />} />
         <Route path="/login" element={<AuthPage key="login" />} />

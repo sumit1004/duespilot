@@ -18,7 +18,7 @@ import {
 import { Brand, Field, Notice, Button, api, useApp } from './common'
 export function Landing() {
   const nav = useNavigate(),
-    { setUser } = useApp(),
+    { setAuthUser } = useApp(),
     [menu, setMenu] = useState(false),
     [demoBusy, setDemoBusy] = useState(false),
     [demoError, setDemoError] = useState('')
@@ -28,7 +28,7 @@ export function Landing() {
     try {
       const r = await api('/demo/enter', 'POST', {})
       if (!r?.user?.demo || !r.demoMode) throw new Error('Demo authorization was not confirmed.')
-      setUser(r.user)
+      setAuthUser(r.user)
       nav('/app/overview')
     } catch (e) {
       setDemoError(e.message)
@@ -205,7 +205,7 @@ export function Landing() {
 }
 export function AuthPage({ signup = false }) {
   const nav = useNavigate(),
-    { setUser } = useApp(),
+    { setAuthUser } = useApp(),
     [show, setShow] = useState(false),
     [err, setErr] = useState(''),
     [busy, setBusy] = useState(false)
@@ -218,7 +218,7 @@ export function AuthPage({ signup = false }) {
     try {
       await api('/auth/me')
       const r = await api('/auth/' + (signup ? 'signup' : 'login'), 'POST', v)
-      setUser(r.user)
+      setAuthUser(r.user)
       nav('/app/overview')
     } catch (e) {
       setErr(e.message)
