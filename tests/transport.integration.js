@@ -7,6 +7,7 @@ import { workspace, sampleRow } from './fixtures.js'
 import { createInvoice, details } from '../backend/ledger.js'
 import { executeTool } from '../backend/agent.js'
 import { approve, syncInbox } from '../backend/mail.js'
+import { emailConnectionState } from '../backend/transport.js'
 import { today, shiftDate } from '../backend/domain.js'
 if (!/_(qa|test)$/.test(process.env.DB_NAME || ''))
   throw Error('Set DB_NAME to a dedicated schema ending in _qa or _test before running this suite.')
@@ -73,6 +74,29 @@ test('mail protocol fixtures and approval boundaries', async (t) => {
         assert.equal((await details(owner.b, id)).emails.length, 0)
       },
     )
+    await t.test('mailbox diagnostics separate missing binding, mismatch, and connected states', () => {
+      assert.equal(emailConnectionState({ demo: false, mailbox: '' }).status, 'mailbox_unbound')
+      assert.equal(emailConnectionState({ demo: false, mailbox: 'other@example.invalid' }).status, 'mailbox_mismatch')
+      assert.equal(emailConnectionState({ demo: false, mailbox }).status, 'connected')
+    })
+    await t.test('draft approval identifies recipient and Gmail connectivity changes separately', async () => {
+      await query('UPDATE invoices SET email=? WHERE business_id=? AND id=?', ['changed@example.invalid', owner.b, id])
+      await assert.rejects(
+        approve(owner.b, draft, 1, () => { throw Error('unexpected submission') }),
+        /Buyer recipient changed/i,
+      )
+      await query('UPDATE invoices SET email=? WHERE business_id=? AND id=?', [address, owner.b, id])
+      const savedLive = env.LIVE_EMAIL_ENABLED
+      env.LIVE_EMAIL_ENABLED = 'false'
+      try {
+        await assert.rejects(
+          approve(owner.b, draft, 1, () => { throw Error('unexpected submission') }),
+          /Gmail is disconnected/i,
+        )
+      } finally {
+        env.LIVE_EMAIL_ENABLED = savedLive
+      }
+    })
     await t.test(
       'one approved submission, recorded only after transport accepts the recipient',
       async () => {

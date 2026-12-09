@@ -17,6 +17,7 @@
     "db:migrate-local": "node backend/scripts/migrate-local.js",
     "db:bind-mailbox": "node backend/scripts/bind.js",
     "db:seed": "node backend/scripts/seed.js",
+    "diagnose:integrations": "node scripts/diagnose-integrations.js",
     "test": "node --import ./tests/offline.js --test tests/*.test.js",
     "test:integration": "node --import ./tests/qa.js --test --test-concurrency=1 tests/integration.js tests/*.integration.js",
     "test:workforce-clock": "node --import ./tests/qa.js tests/workforce-clock.js",

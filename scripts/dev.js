@@ -25,6 +25,23 @@ export function parseCloudflaredUrl(text) {
   return ''
 }
 
+export function assertSafeDevelopmentDatabase({
+  dbName = process.env.DB_NAME || '',
+  nodeEnv = process.env.NODE_ENV || 'development',
+  allowIsolated = process.env.DUESPILOT_ALLOW_ISOLATED_DEV === 'true',
+} = {}) {
+  const database = String(dbName || '').trim()
+  const isolated = /_(?:qa|test)$/i.test(database)
+  if (isolated && nodeEnv !== 'test' && !allowIsolated) {
+    throw new Error(
+      `[Startup] Refusing normal development startup against isolated database '${database}'. ` +
+        'Clear DB_NAME or set DUESPILOT_ALLOW_ISOLATED_DEV=true only for an intentional local inspection. ' +
+        'Use the npm QA/test scripts for isolated verification.',
+    )
+  }
+  return { database, isolated }
+}
+
 export function resolveCloudflaredCommand(customCmd = null) {
   const candidates = []
   if (customCmd) candidates.push(customCmd)
@@ -441,6 +458,14 @@ function forceKillTreeWindows(pid) {
 async function main() {
   const args = new Set(process.argv.slice(2))
   const localOnly = args.has('--local')
+
+  try {
+    const target = assertSafeDevelopmentDatabase()
+    console.log(`[Startup] Database target: ${target.database || '(default)'}`)
+  } catch (err) {
+    console.error(err.message)
+    process.exit(1)
+  }
 
   const host = (process.env.HOST || '127.0.0.1').trim() || '127.0.0.1'
   const port = Number(process.env.PORT || 5000)

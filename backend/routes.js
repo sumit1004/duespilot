@@ -34,7 +34,7 @@ import {
 } from './ingest.js'
 import { runAgent, processAiRetryQueue } from './agent.js'
 import { approve, sendConnectionTest, syncInbox, testMailbox, sendManualEmail, dispatchAutomaticApproval } from './mail.js'
-import { mode } from './transport.js'
+import { mode, emailConnectionState } from './transport.js'
 import { selectResponseChannel } from './whatsappRecovery.js'
 import { getSessionStatus } from './workforce/whatsappWeb.js'
 import {
@@ -167,6 +167,7 @@ async function settingsView(b) {
     }
   }
   const { primaryModel } = await resolveModelsForWorkspace(b)
+  const email = emailConnectionState(s)
   return {
     business_id: b,
     name: s.name,
@@ -177,7 +178,8 @@ async function settingsView(b) {
     recovery_mode: s.recovery_mode === 'automatic' ? 'automatic' : 'manual',
     autopilot_paused: Boolean(s.autopilot_paused),
     transport: mode(s),
-    mailbox: mode(s) === 'Gmail' ? s.mailbox : null,
+    mailbox: email.status === 'connected' ? s.mailbox : null,
+    email,
     interval_days: s.interval_days,
     max_reminders: s.max_reminders,
     last_submission: (
@@ -1653,7 +1655,7 @@ api.post('/invoices/:id/payment-link/retry-generation', async (req, res) => {
             s.name,
           ].join('\n')
           const effMode = getEffectiveRecoveryMode(s, inv)
-          const policyDecision = effMode === 'automatic' ? 'auto_send' : 'manual_review'
+          const policyDecision = effMode.effectiveMode === 'automatic' ? 'auto_send' : 'manual_review'
           const r = await query(
             "INSERT INTO approvals(business_id,invoice_id,kind,address,subject,body,reason,document_id,payment_link_id,balance,transport,policy_decision,policy_reason) VALUES(?,?,'PaymentLink',?,?,?,?,?,?,?,?,?,?)",
             [

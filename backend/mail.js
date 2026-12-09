@@ -155,10 +155,14 @@ async function validateDraft(db, b, d) {
       'WhatsApp is disconnected. Connect WhatsApp in Workforce → Notifications before sending.',
     )
   } else {
+    requireThat(i.email === d.address, 409, 'Buyer recipient changed. Generate a new draft.')
+    const currentTransport = mode(s)
     requireThat(
-      i.email === d.address && mode(s) === d.transport,
+      currentTransport === d.transport,
       409,
-      'Recipient or transport changed. Generate a new draft.',
+      currentTransport === 'Email not connected'
+        ? 'Gmail is disconnected. Reconnect the authorized mailbox before sending.'
+        : 'Email transport changed. Generate a new draft for the selected channel.',
     )
   }
   if (d.kind === 'Reminder') {

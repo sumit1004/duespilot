@@ -141,7 +141,7 @@ export function Settings({category}) {
             <Mail size={18} /> Gmail
           </h2>
           <div className="buttons">
-            <Badge>{s.transport === 'Gmail' ? 'Connected' : 'Not connected'}</Badge>
+            <Badge>{s.transport === 'Gmail' ? 'Connected' : s.email?.label || 'Not connected'}</Badge>
             <details className="dp-overflow">
               <summary aria-label="Gmail actions">•••</summary>
               <Button
@@ -154,7 +154,7 @@ export function Settings({category}) {
             </details>
           </div>
         </div>
-        <p>{s.mailbox || 'No Gmail account connected to this workspace.'}</p>
+        <p>{s.transport === 'Gmail' ? s.mailbox : s.email?.message || 'No Gmail account connected to this workspace.'}</p>
         <Notice bad>{s.sync?.error}</Notice>
         {test && (
           <Notice>

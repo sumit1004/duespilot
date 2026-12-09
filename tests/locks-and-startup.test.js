@@ -1,8 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { readFileSync } from 'node:fs'
+import pkg from 'whatsapp-web.js'
 import { boundedLockKey, getWhatsAppLockName, env } from '../backend/db.js'
-import { resolveIncomingSenderPhone, getAuthTimeoutMs } from '../backend/workforce/whatsappWeb.js'
-import { waitForBackendReady } from '../scripts/dev.js'
+import {
+  resolveIncomingSenderPhone,
+  getAuthTimeoutMs,
+  isAutoRestoreEnabled,
+} from '../backend/workforce/whatsappWeb.js'
+import { installFramenavigatedGuard, isRecoverableFrameError } from '../backend/workforce/whatsappCompat.js'
+import { buildIntegrationDiagnostics } from '../scripts/diagnose-integrations.js'
+import { assertSafeDevelopmentDatabase, waitForBackendReady } from '../scripts/dev.js'
 import { parseCloudflaredUrl, waitForHealthCheck } from '../scripts/dev-attendance.js'
 import {
   normalizeHttpsOrigin,
@@ -96,6 +105,25 @@ test('waitForBackendReady polls until backend responds ready, and aborts on earl
   )
 })
 
+test('development startup refuses inherited QA databases unless explicitly allowed', () => {
+  assert.throws(
+    () => assertSafeDevelopmentDatabase({ dbName: 'duespilot_final_qa', nodeEnv: 'development' }),
+    /Refusing normal development startup/i,
+  )
+  assert.deepEqual(
+    assertSafeDevelopmentDatabase({ dbName: 'duespilot_final_qa', nodeEnv: 'test' }),
+    { database: 'duespilot_final_qa', isolated: true },
+  )
+  assert.deepEqual(
+    assertSafeDevelopmentDatabase({ dbName: 'duespilot', nodeEnv: 'development' }),
+    { database: 'duespilot', isolated: false },
+  )
+  assert.deepEqual(
+    assertSafeDevelopmentDatabase({ dbName: 'duespilot_final_qa', nodeEnv: 'development', allowIsolated: true }),
+    { database: 'duespilot_final_qa', isolated: true },
+  )
+})
+
 test('getAuthTimeoutMs honors defaults and valid WA_AUTH_TIMEOUT_MS overrides cleanly', () => {
   const saved = env.WA_AUTH_TIMEOUT_MS
   try {
@@ -109,6 +137,159 @@ test('getAuthTimeoutMs honors defaults and valid WA_AUTH_TIMEOUT_MS overrides cl
     if (saved === undefined) delete env.WA_AUTH_TIMEOUT_MS
     else env.WA_AUTH_TIMEOUT_MS = saved
   }
+})
+
+test('WA_AUTO_RESTORE=false preserves saved sessions for manual connection', () => {
+  const saved = env.WA_AUTO_RESTORE
+  try {
+    env.WA_AUTO_RESTORE = 'false'
+    assert.equal(isAutoRestoreEnabled(), false)
+    env.WA_AUTO_RESTORE = 'true'
+    assert.equal(isAutoRestoreEnabled(), true)
+    delete env.WA_AUTO_RESTORE
+    assert.equal(isAutoRestoreEnabled(), true)
+  } finally {
+    if (saved === undefined) delete env.WA_AUTO_RESTORE
+    else env.WA_AUTO_RESTORE = saved
+  }
+})
+
+test('integration diagnostics use db_name and never expose provider secrets', () => {
+  const source = readFileSync(new URL('../scripts/diagnose-integrations.js', import.meta.url), 'utf8')
+  assert.match(source, /SELECT DATABASE\(\) AS db_name/)
+  assert.doesNotMatch(source, /SELECT DATABASE\(\) AS database\b/)
+  const result = buildIntegrationDiagnostics({
+    dbRow: { db_name: 'duespilot_final_qa' },
+    workspaces: [{ id: 7, name: 'Owner workspace', demo: 0, mailbox: 'Owner@Example.test' }],
+    envValues: {
+      NODE_ENV: 'test',
+      EMAIL_USER: 'owner@example.test',
+      EMAIL_APP_PASSWORD: 'super-secret-app-password',
+      LIVE_EMAIL_ENABLED: 'true',
+    },
+    razorpay: {
+      keyId: 'rzp_test_secret-id',
+      keySecret: 'super-secret-key',
+      enabled: true,
+      mode: 'test',
+      workspaceId: 7,
+    },
+  })
+  assert.equal(result.database.name, 'duespilot_final_qa')
+  assert.equal(result.gmail.credentialsConfigured, true)
+  assert.equal(result.workspaces[0].mailboxMatchesConfigured, true)
+  assert.equal(result.workspaces[0].razorpayAuthorized, true)
+  const output = JSON.stringify(result)
+  assert.doesNotMatch(output, /super-secret|rzp_test_secret-id|owner@example\.test/i)
+})
+
+test('WhatsApp framenavigated adapter handles detached frames, stale pages, and concurrent reinjection', async () => {
+  class FakePage {
+    constructor({ detached = false, evaluateResult = false, evaluateError = null, injectDelayMs = 0 } = {}) {
+      this.listeners = new Map()
+      this.detached = detached
+      this.evaluateResult = evaluateResult
+      this.evaluateError = evaluateError
+      this.injectDelayMs = injectDelayMs
+      this.evaluateCalls = 0
+      this.injectCalls = 0
+    }
+
+    on(name, handler) {
+      this.listeners.set(name, handler)
+    }
+
+    async emitFrame(frame = {}) {
+      return this.listeners.get('framenavigated')?.({
+        isDetached: () => Boolean(frame.detached),
+        parentFrame: () => frame.parentFrame || null,
+        url: () => frame.url || 'https://web.whatsapp.com/',
+      })
+    }
+
+    isClosed() {
+      return this.detached
+    }
+
+    async evaluate() {
+      this.evaluateCalls += 1
+      if (this.evaluateError) throw this.evaluateError
+      return this.evaluateResult
+    }
+  }
+
+  class FakeClient extends EventEmitter {
+    // The source markers intentionally model the upstream 1.34.8 method shape:
+    // framenavigated -> this.pupPage.evaluate -> this.inject.
+    _registerFramenavigatedHandler() {
+      return ['framenavigated', this.pupPage.evaluate, this.inject]
+    }
+
+    async inject() {
+      this.injectCalls += 1
+    }
+  }
+
+  assert.throws(
+    () => installFramenavigatedGuard(FakeClient, { version: '1.34.9' }),
+    /Unsupported whatsapp-web\.js compatibility patch version/i,
+  )
+  installFramenavigatedGuard(FakeClient, { version: '1.34.8' })
+  assert.equal(isRecoverableFrameError(new Error('Attempted to use detached Frame')), true)
+  assert.equal(isRecoverableFrameError(new Error('ordinary provider error')), false)
+
+  const page = new FakePage({ evaluateError: new Error('Attempted to use detached Frame') })
+  const client = new FakeClient()
+  const errors = []
+  client.on('dp_frame_error', (error) => errors.push(error))
+  client.pupPage = page
+  client._dpDuesPilotActive = true
+  client._registerFramenavigatedHandler()
+  await page.emitFrame({ parentFrame: {} })
+  assert.equal(page.evaluateCalls, 0)
+  await page.emitFrame()
+  assert.equal(page.evaluateCalls, 1)
+  assert.equal(errors.length, 1)
+  assert.match(errors[0].message, /detached Frame/i)
+
+  const stalePage = new FakePage({ evaluateResult: false })
+  const replacementPage = new FakePage({ evaluateResult: false })
+  const staleClient = new FakeClient()
+  staleClient.pupPage = stalePage
+  staleClient._dpDuesPilotActive = true
+  staleClient._registerFramenavigatedHandler()
+  staleClient.pupPage = replacementPage
+  await stalePage.emitFrame()
+  assert.equal(stalePage.evaluateCalls, 0)
+
+  const concurrentPage = new FakePage({ evaluateResult: false, injectDelayMs: 20 })
+  const concurrentClient = new FakeClient()
+  concurrentClient.pupPage = concurrentPage
+  concurrentClient._dpDuesPilotActive = true
+  concurrentClient.inject = async () => {
+    concurrentPage.injectCalls += 1
+    await new Promise((resolve) => setTimeout(resolve, concurrentPage.injectDelayMs))
+  }
+  concurrentClient._registerFramenavigatedHandler()
+  await Promise.all([concurrentPage.emitFrame(), concurrentPage.emitFrame()])
+  assert.equal(concurrentPage.injectCalls, 1)
+
+  const { Client } = pkg
+  const actualClient = Object.create(Client.prototype)
+  actualClient._events = Object.create(null)
+  actualClient._eventsCount = 0
+  actualClient.emit = EventEmitter.prototype.emit
+  actualClient.on = EventEmitter.prototype.on
+  const actualPage = new FakePage({ evaluateError: new Error('Execution context was destroyed') })
+  const actualErrors = []
+  actualClient.pupPage = actualPage
+  actualClient._dpDuesPilotActive = true
+  actualClient._framenavigatedRegistered = false
+  actualClient.on('dp_frame_error', (error) => actualErrors.push(error))
+  actualClient._registerFramenavigatedHandler()
+  await actualPage.emitFrame()
+  assert.equal(actualPage.evaluateCalls, 1)
+  assert.equal(actualErrors.length, 1)
 })
 
 test('parseCloudflaredUrl, waitForHealthCheck, and attendanceRuntime IPC/disconnect tracking work cleanly', async () => {

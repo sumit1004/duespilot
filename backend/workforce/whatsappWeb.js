@@ -7,6 +7,7 @@ import { createRequire } from 'node:module'
 import pkg from 'whatsapp-web.js'
 import QRCode from 'qrcode'
 import { env, query, one, requireThat } from '../db.js'
+import { installFramenavigatedGuard, isRecoverableFrameError } from './whatsappCompat.js'
 
 const { Client, LocalAuth, MessageMedia } = pkg
 const require = createRequire(import.meta.url)
@@ -20,6 +21,8 @@ const sessions = new Map()
 const incomingHandlers = new Set()
 const ackHandlers = new Set()
 let customClientFactory = null
+
+installFramenavigatedGuard(Client)
 
 function maxConcurrentSessions() {
   const fallback = env.NODE_ENV === 'test' ? 32 : 8
@@ -73,6 +76,10 @@ export function getAuthTimeoutMs() {
   return Number.isFinite(raw) && raw >= 15000 ? raw : 120000
 }
 
+export function isAutoRestoreEnabled() {
+  return String(env.WA_AUTO_RESTORE ?? 'true').trim().toLowerCase() !== 'false'
+}
+
 const MAX_RECONNECT_ATTEMPTS = 3
 let retryDelaysMs = [2000, 5000, 10000]
 export function setRetryDelaysForTest(delays) {
@@ -109,6 +116,7 @@ function getOrCreateEntry(businessId) {
       updatedAt: null,
       client: null,
       initPromise: null,
+      failurePromise: null,
       destroying: false,
       retryAttempt: 0,
       retryTimer: null,
@@ -142,6 +150,42 @@ async function persistSessionDb(businessId, patch) {
 function sanitizeWaError(err) {
   const raw = String(err?.message || err || 'WhatsApp Web session error').trim()
   return raw.slice(0, 280)
+}
+
+async function recoverFromAsyncClientFailure(entry, client, b, error) {
+  if (entry.client !== client || entry.destroying || entry.failurePromise) return
+  entry.failurePromise = (async () => {
+    const reason = sanitizeWaError(error)
+    console.error(
+      `WhatsApp Web asynchronous ${isRecoverableFrameError(error) ? 'frame' : 'provider'} failure for workspace`,
+      b,
+      reason,
+    )
+    entry.destroying = true
+    entry.client = null
+    entry.qrDataUrl = ''
+    entry.qrExpiresAt = null
+    entry.status = 'reconnecting'
+    entry.sessionState = 'Recovering WhatsApp Web browser session...'
+    entry.lastError = reason
+    entry.updatedAt = new Date().toISOString()
+    client._dpDuesPilotActive = false
+    await persistSessionDb(b, { wa_web_status: 'reconnecting', wa_web_error: reason })
+    await client.destroy().catch(() => {})
+    if (!customClientFactory) await cleanupOrphanedSessionBrowser(b, { onlyDeadParents: true }).catch(() => {})
+    entry.destroying = false
+    if (scheduleReconnectRetry(b, entry, 'reconnect', reason)) {
+      await persistSessionDb(b, { wa_web_status: 'reconnecting', wa_web_error: reason })
+    } else {
+      entry.status = 'error'
+      entry.sessionState = 'Connection failed'
+      entry.lastError = reason
+      await persistSessionDb(b, { wa_web_status: 'error', wa_web_error: reason })
+    }
+  })().finally(() => {
+    entry.failurePromise = null
+  })
+  await entry.failurePromise
 }
 
 async function applyMessageAck(businessId, messageId, ack) {
@@ -372,6 +416,18 @@ export async function cleanupOrphanedSessionBrowser(businessId, { onlyDeadParent
 function attachClientListeners(entry, client, b) {
   if (client._dpListenersAttached) return
   client._dpListenersAttached = true
+  client._dpDuesPilotActive = true
+
+  client.on('dp_frame_error', (error) => {
+    void recoverFromAsyncClientFailure(entry, client, b, error).catch((failure) =>
+      console.error('WhatsApp Web recovery failed for workspace', b, sanitizeWaError(failure)),
+    )
+  })
+  client.on('dp_provider_error', (error) => {
+    void recoverFromAsyncClientFailure(entry, client, b, error).catch((failure) =>
+      console.error('WhatsApp Web provider recovery failed for workspace', b, sanitizeWaError(failure)),
+    )
+  })
 
   client.on('loading_screen', (percent, message) => {
     if (entry.destroying || entry.client !== client) return
@@ -473,6 +529,7 @@ function attachClientListeners(entry, client, b) {
 
   client.on('auth_failure', async (msg) => {
     if (entry.client !== client) return
+    client._dpDuesPilotActive = false
     const reason = sanitizeWaError(msg || 'WhatsApp authentication failed.')
     entry.qrDataUrl = ''
     entry.qrExpiresAt = null
@@ -497,6 +554,7 @@ function attachClientListeners(entry, client, b) {
 
   client.on('disconnected', async (reason) => {
     if (entry.client !== client) return
+    client._dpDuesPilotActive = false
     const desc = String(reason || 'Disconnected')
     const loggedOut = /LOGOUT|UNPAIRED/i.test(desc)
     entry.qrDataUrl = ''
@@ -511,7 +569,10 @@ function attachClientListeners(entry, client, b) {
     entry.updatedAt = new Date().toISOString()
     entry.client = null
     await client.destroy().catch(() => {})
-    if (loggedOut) await clearLocalAuthDir(b)
+    // A provider logout is surfaced for explicit owner recovery. Do not delete
+    // LocalAuth files here; only an explicit Reset/Disconnect action may clear
+    // the saved session, and the compatibility adapter must not make that
+    // destructive decision from an asynchronous navigation callback.
     await persistSessionDb(b, {
       wa_web_enabled: loggedOut ? 0 : 1,
       wa_web_status: 'disconnected',
@@ -744,6 +805,7 @@ export async function initSession(businessId, { mode = 'connect', keepRetryCount
       if (entry.client) {
         const stale = entry.client
         entry.client = null
+        stale._dpDuesPilotActive = false
         await stale.destroy().catch(() => {})
       }
       if (!customClientFactory) {
@@ -784,6 +846,7 @@ export async function initSession(businessId, { mode = 'connect', keepRetryCount
           !customClientFactory &&
           /browser is already running for/i.test(String(initErr?.message || ''))
         ) {
+          client._dpDuesPilotActive = false
           await client.destroy().catch(() => {})
           await cleanupOrphanedSessionBrowser(b, { onlyDeadParents: false })
           client = await createWhatsAppClient(b)
@@ -814,6 +877,7 @@ export async function initSession(businessId, { mode = 'connect', keepRetryCount
         msg = `WhatsApp Web timed out while initializing (${msg}).${diag?.url?.startsWith('chrome-error://') ? ' Network or DNS connection to web.whatsapp.com failed.' : ''}`
       }
       entry.destroying = true
+      if (client) client._dpDuesPilotActive = false
       await client?.destroy().catch(() => {})
       if (!customClientFactory) {
         await cleanupOrphanedSessionBrowser(b, { onlyDeadParents: true }).catch(() => {})
@@ -856,10 +920,17 @@ export async function resetSession(businessId) {
   const activeClient = entry.client
   entry.client = null
   if (activeClient) {
+    activeClient._dpDuesPilotActive = false
     await activeClient.destroy().catch(() => {})
   }
   if (pendingInit) {
     await pendingInit.catch(() => {})
+  }
+  const lateClient = entry.client
+  if (lateClient) {
+    entry.client = null
+    lateClient._dpDuesPilotActive = false
+    await lateClient.destroy().catch(() => {})
   }
   if (!customClientFactory) {
     await cleanupOrphanedSessionBrowser(b, { onlyDeadParents: false }).catch(() => {})
@@ -888,6 +959,7 @@ export async function disconnectSession(businessId) {
   entry.lastError = ''
   entry.updatedAt = new Date().toISOString()
   if (activeClient) {
+    activeClient._dpDuesPilotActive = false
     try {
       await activeClient.logout().catch(() => {})
     } finally {
@@ -896,6 +968,12 @@ export async function disconnectSession(businessId) {
   }
   if (pendingInit) {
     await pendingInit.catch(() => {})
+  }
+  const lateClient = entry.client
+  if (lateClient) {
+    entry.client = null
+    lateClient._dpDuesPilotActive = false
+    await lateClient.destroy().catch(() => {})
   }
   await clearLocalAuthDir(b)
   await persistSessionDb(b, {
@@ -962,6 +1040,16 @@ export function restoreWorkforceWhatsAppSessions() {
       const rows = await query(
         'SELECT business_id FROM workforce_settings WHERE wa_web_enabled=1',
       )
+      if (!isAutoRestoreEnabled()) {
+        for (const { business_id: b } of rows) {
+          const entry = getOrCreateEntry(b)
+          entry.status = 'disconnected'
+          entry.sessionState = 'Automatic restore disabled; connect manually.'
+          entry.lastError = ''
+          entry.updatedAt = new Date().toISOString()
+        }
+        return
+      }
       for (const { business_id: b } of rows) {
         const dir = path.join(SESSION_ROOT, `session-ws-${Number(b)}`)
         if (existsSync(dir) || customClientFactory) {
@@ -985,9 +1073,18 @@ export async function shutdownWhatsAppSessions() {
   for (const entry of sessions.values()) {
     clearRetryTimer(entry)
     entry.destroying = true
+    const pendingInit = entry.initPromise
+    if (entry.client) entry.client._dpDuesPilotActive = false
     if (entry.client) {
       await entry.client.destroy().catch(() => {})
       entry.client = null
+    }
+    if (pendingInit) await pendingInit.catch(() => {})
+    const lateClient = entry.client
+    if (lateClient) {
+      entry.client = null
+      lateClient._dpDuesPilotActive = false
+      await lateClient.destroy().catch(() => {})
     }
   }
 }
