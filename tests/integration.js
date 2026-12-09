@@ -288,6 +288,11 @@ test('MySQL-backed workspace lifecycle', async (t) => {
       assert.equal(demoInvoices.status, 200)
       assert.equal(demoInvoices.body.length, 9)
       assert.notEqual(demoInvoices.body.some((row) => row.id === id), true)
+      const seededIdentity = await one(
+        'SELECT provider_account_id,provider_payment_id FROM payments WHERE business_id=? ORDER BY id LIMIT 1',
+        [entered.body.user.business_id],
+      )
+      assert.match(seededIdentity.provider_account_id, /^demo-sandbox-/)
       assert.equal((await call(demo, 'get', '/settings/payments')).body.keyHint, '')
       assert.equal((await call(demo, 'post', '/settings/payments/test-connection', {})).status, 403)
       assert.equal((await call(demo, 'post', '/workforce/whatsapp/connect', {})).status, 403)
@@ -301,10 +306,20 @@ test('MySQL-backed workspace lifecycle', async (t) => {
       const demo2 = await call(otherDemo, 'post', '/demo/enter', {})
       assert.equal(demo2.status, 200, demo2.text)
       assert.notEqual(demo2.body.user.business_id, entered.body.user.business_id)
+      const secondIdentity = await one(
+        'SELECT provider_account_id,provider_payment_id FROM payments WHERE business_id=? ORDER BY id LIMIT 1',
+        [demo2.body.user.business_id],
+      )
+      assert.notEqual(secondIdentity.provider_account_id, seededIdentity.provider_account_id)
+      assert.notEqual(secondIdentity.provider_payment_id, seededIdentity.provider_payment_id)
       assert.equal((await call(otherDemo, 'get', '/invoices/' + demoInvoices.body[0].id)).status, 404)
+      const oldEmail = await one('SELECT u.email FROM users u JOIN businesses b ON b.user_id=u.id WHERE b.id=?', [entered.body.user.business_id])
       const reset = await call(demo, 'post', '/demo/reset', {})
       assert.equal(reset.status, 200, reset.text)
       assert.notEqual(reset.body.user.business_id, entered.body.user.business_id)
+      const newEmail = await one('SELECT u.email FROM users u JOIN businesses b ON b.user_id=u.id WHERE b.id=?', [reset.body.user.business_id])
+      assert.notEqual(newEmail.email, oldEmail.email)
+      assert.equal(await one('SELECT id FROM businesses WHERE id=?', [entered.body.user.business_id]), undefined)
       assert.equal((await call(demo, 'get', '/invoices/' + demoInvoices.body[0].id)).status, 404)
       assert.equal((await call(c, 'get', '/invoices/' + id)).status, 200)
       assert.equal((await call(demo, 'post', '/demo/exit', {})).status, 200)

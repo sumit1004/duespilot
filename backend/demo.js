@@ -1,9 +1,10 @@
 import { Router } from 'express'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { rateLimit } from 'express-rate-limit'
-import { env, one, query, tx, requireThat } from './db.js'
+import { env, one, query, tx, requireThat, exclusive } from './db.js'
 import { workspace } from './workspace.js'
 import { today, shiftDate, cents, decimal } from './domain.js'
+import { demoProviderAccount, demoProviderPaymentId, demoExternalReference } from './demoIdentity.js'
 
 const COOKIE = 'duespilot.demo.sid'
 const BUSINESS_NAME = 'Horizon Digital'
@@ -15,6 +16,13 @@ const enterLimit = rateLimit({
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   message: { error: 'Demo access is temporarily limited. Try again shortly.' },
+})
+const resetLimit = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'Demo resets are temporarily limited. Try again shortly.' },
 })
 
 const config = () => ({
@@ -90,13 +98,18 @@ export async function demoSessionMiddleware(req, _res, next) {
       [hash(token)],
     )
     if (!row) return next()
-    if (Number(row.request_count) >= config().maxRequests) {
+    const cleanupAction = req.path === '/demo/exit' || req.path === '/demo/reset'
+    if (Number(row.request_count) >= config().maxRequests && !cleanupAction) {
       return next(Object.assign(new Error('Demo session request limit reached. Reset the demo to continue.'), { status: 429, expose: true }))
     }
-    await query(
-      'UPDATE demo_sessions SET request_count=request_count+1,last_seen_at=UTC_TIMESTAMP() WHERE token_hash=?',
-      [row.token_hash],
-    )
+    if (!cleanupAction) {
+      const updated = await query(
+        'UPDATE demo_sessions SET request_count=request_count+1,last_seen_at=UTC_TIMESTAMP() WHERE token_hash=? AND request_count<? AND expires_at>UTC_TIMESTAMP()',
+        [row.token_hash, config().maxRequests],
+      )
+      if (!updated.affectedRows)
+        return next(Object.assign(new Error('Demo session request limit reached. Reset the demo to continue.'), { status: 429, expose: true }))
+    }
     req.demo = true
     req.b = row.business_id
     req.demoSession = { token, tokenHash: row.token_hash, businessId: row.business_id, name: row.name }
@@ -115,7 +128,7 @@ async function seedDemo(db, token) {
   const owner = await workspace(db, {
     name: 'Demo Visitor',
     business: BUSINESS_NAME,
-    email: `visitor-${token.slice(0, 18)}@${DEMO_EMAIL_DOMAIN}`,
+    email: `visitor-${token.slice(0, 18)}-${randomUUID().slice(0, 8)}@${DEMO_EMAIL_DOMAIN}`,
     hash: randomBytes(32).toString('hex'),
     demo: true,
   })
@@ -192,19 +205,22 @@ async function seedDemo(db, token) {
     )
     invoiceIds.push(created.insertId)
   }
+  const providerAccountId = demoProviderAccount(b)
   const seedPayment = async (invoiceId, amount, date, ref) => {
+    const providerPaymentId = demoProviderPaymentId(b, ref)
+    const externalRef = demoExternalReference(b, ref)
     const payment = await query(
       `INSERT INTO payments(business_id,invoice_id,amount,currency,paid_on,method,payment_source,status,reference,
        provider_payment_id,provider_account_id,provider_mode,is_test,verification_source,verified_at,request_key)
        VALUES(?,?,?,'INR',?,'UPI','Demo','Verified',?,?,?,?,1,'Demo seed',UTC_TIMESTAMP(),?)`,
-      [b, invoiceId, amount, date, ref, ref, 'demo-sandbox', 'demo', 'demo-seed-' + ref],
+      [b, invoiceId, amount, date, externalRef, providerPaymentId, providerAccountId, 'demo', 'demo-seed-' + externalRef],
       db,
     )
     await query(
       `INSERT INTO payment_reconciliations(business_id,invoice_id,payment_id,event_kind,provider,provider_account_id,provider_mode,
        provider_payment_id,external_ref,amount,status,summary,details,resolved_at)
-       VALUES(?,?,?,'Payment','demo','demo-sandbox','demo',?,?,?,'Reconciled',?,?,UTC_TIMESTAMP())`,
-      [b, invoiceId, payment.insertId, ref, ref, amount, `Simulated demo settlement ${ref}.`, JSON.stringify({ demo: true })],
+       VALUES(?,?,?,'Payment','demo',?,'demo',?,?,?,'Reconciled',?,?,UTC_TIMESTAMP())`,
+      [b, invoiceId, payment.insertId, providerAccountId, providerPaymentId, externalRef, amount, `Simulated demo settlement ${ref}.`, JSON.stringify({ demo: true })],
       db,
     )
   }
@@ -244,7 +260,7 @@ async function seedDemo(db, token) {
     await query(
       `INSERT INTO emails(business_id,invoice_id,direction,transport,address,subject,body,normalized_body,message_id,
        analysis,processing_status,processing_source,is_read,provider_status)
-       VALUES(?,?,?,\'Simulated\',?,?,?,?,\'Done\',\'Processed\',\'Demo\',1,\'Simulated\')`,
+       VALUES(?,?,?,\'Simulated\',?,?,?,?,?,\'Done\',\'Processed\',\'Demo\',1,\'Simulated\')`,
       [b, invoiceId, direction, address, subject, body, body, messageId],
       db,
     )
@@ -356,12 +372,16 @@ async function createSession(token, csrf) {
 
 router.post('/enter', enterLimit, async (_req, res) => {
   requireThat(!demoDisabled(), 404, 'Demo Mode is disabled.')
-  await cleanupExpired()
-  const active = await one('SELECT COUNT(*) n FROM demo_sessions WHERE expires_at>UTC_TIMESTAMP()')
-  requireThat(Number(active?.n || 0) < config().maxActive, 429, 'Demo capacity is full. Try again shortly.')
-  const token = randomBytes(32).toString('base64url')
-  const csrf = randomBytes(32).toString('hex')
-  const businessId = await createSession(token, csrf)
+  const session = await exclusive('duespilot:demo-entry', async () => {
+    await cleanupExpired()
+    const active = await one('SELECT COUNT(*) n FROM demo_sessions WHERE expires_at>UTC_TIMESTAMP()')
+    requireThat(Number(active?.n || 0) < config().maxActive, 429, 'Demo capacity is full. Try again shortly.')
+    const token = randomBytes(32).toString('base64url')
+    const csrf = randomBytes(32).toString('hex')
+    const businessId = await createSession(token, csrf)
+    return { token, csrf, businessId }
+  })
+  const { token, csrf, businessId } = session
   setCookie(res, token, config().ttlMinutes * 60)
   res.json(await demoProfileForBusiness(businessId, csrf))
 })
@@ -373,7 +393,7 @@ router.post('/exit', async (req, res) => {
   res.json({ ok: true, demoMode: false })
 })
 
-router.post('/reset', async (req, res) => {
+router.post('/reset', resetLimit, async (req, res) => {
   requireDemo(req)
   const oldBusinessId = req.b
   const token = req.demoSession.token
@@ -386,6 +406,7 @@ router.post('/reset', async (req, res) => {
   })
   req.b = businessId
   req.demoSession.businessId = businessId
+  setCookie(res, req.demoSession.token, config().ttlMinutes * 60)
   res.json(await demoProfileForBusiness(businessId, csrf))
 })
 
