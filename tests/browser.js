@@ -125,11 +125,11 @@ try {
   const exitNavigation = demoPage.waitForURL(origin + '/', { waitUntil: 'domcontentloaded' })
   await demoPage.getByRole('status').getByRole('button', { name: 'Exit Demo' }).click()
   const exit = await exitResponse
-  await exitNavigation
-  await demoPage.waitForLoadState('domcontentloaded')
   const exitBody = await exit.json().catch(() => ({}))
   assert.equal(exit.status(), 200, `Demo exit failed: HTTP ${exit.status()} ${String(exitBody.error || '').slice(0, 180)} URL=${demoPage.url()}`)
   assert.equal(exitBody.ok, true, `Demo exit returned no success confirmation at ${demoPage.url()}`)
+  await exitNavigation
+  await demoPage.waitForLoadState('domcontentloaded')
   const authAfterExitResponse = await demoPage.request.get(origin + '/api/auth/me')
   assert.equal(authAfterExitResponse.status(), 200)
   const authAfterExit = await authAfterExitResponse.json()
@@ -151,7 +151,10 @@ try {
   const peerExitResponse = demoPeerPage.waitForResponse((response) => response.url().endsWith('/api/demo/exit') && response.request().method() === 'POST')
   const peerExitNavigation = demoPeerPage.waitForURL(origin + '/', { waitUntil: 'domcontentloaded' })
   await demoPeerPage.getByRole('status').getByRole('button', { name: 'Exit Demo' }).click()
-  assert.equal((await peerExitResponse).status(), 200)
+  const peerExit = await peerExitResponse
+  const peerExitBody = await peerExit.json().catch(() => ({}))
+  assert.equal(peerExit.status(), 200)
+  assert.equal(peerExitBody.ok, true)
   await peerExitNavigation
   await demoPeerPage.waitForLoadState('domcontentloaded')
   await demoPeerPage.getByRole('heading', { name: /Stop chasing payments/ }).waitFor()
@@ -187,9 +190,11 @@ try {
   const ownerExitNavigation = page.waitForURL(origin + '/app/overview', { waitUntil: 'domcontentloaded' })
   await page.getByRole('status').getByRole('button', { name: 'Exit Demo' }).click()
   const ownerExit = await ownerExitResponse
+  const ownerExitBody = await ownerExit.json().catch(() => ({}))
+  assert.equal(ownerExit.status(), 200)
+  assert.equal(ownerExitBody.ok, true)
   await ownerExitNavigation
   await page.waitForLoadState('domcontentloaded')
-  assert.equal(ownerExit.status(), 200)
   const ownerAfterExitResponse = await page.request.get(origin + '/api/auth/me')
   assert.equal(ownerAfterExitResponse.status(), 200)
   const ownerAfterExit = await ownerAfterExitResponse.json()
