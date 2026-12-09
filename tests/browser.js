@@ -28,7 +28,7 @@ const executable =
     'C:/Program Files/Google/Chrome/Application/chrome.exe',
     'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
   ].find(existsSync)
-let browser, signupEmail
+let browser, signupEmail, demoContext, demoPeerContext
 try {
   browser = await chromium.launch({ executablePath: executable, headless: true })
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } })
@@ -44,6 +44,59 @@ try {
   await page.goto(origin)
   await page.getByRole('heading', { name: /Stop chasing payments/ }).waitFor()
   if (capture) await page.screenshot({ path: 'test-results/landing.png' })
+
+  // Focused Demo Mode journey: entry, isolated peer, workflow, Copilot, reports, reset and exit.
+  demoContext = await browser.newContext({ viewport: { width: 1440, height: 1000 } })
+  const demoPage = await demoContext.newPage()
+  observeRequests(demoPage, errors)
+  demoPage.on('pageerror', (e) => errors.push(e.message))
+  demoPage.on('console', (m) => {
+    if (m.type() === 'error') errors.push(m.text())
+  })
+  await demoPage.goto(origin)
+  await demoPage.getByRole('button', { name: 'Explore Demo' }).first().click()
+  await demoPage.getByRole('heading', { name: /Welcome, Demo/ }).waitFor()
+  await demoPage.getByRole('status').getByText('Demo Mode — Sample data. No real messages or payments.').waitFor()
+  const demoBefore = await demoPage.evaluate(async () => (await fetch('/api/invoices')).json())
+  assert.equal(demoBefore.length, 9)
+  await demoPage.getByRole('link', { name: 'Workforce', exact: true }).click()
+  await demoPage.getByRole('heading', { name: 'Workers', exact: true }).waitFor()
+  assert.equal(await demoPage.getByRole('row').count(), 7)
+  const demoBeforeOutstanding = demoBefore.find((row) => row.number === 'HD-INV-003').outstanding
+  demoPeerContext = await browser.newContext({ viewport: { width: 390, height: 844 } })
+  const demoPeerPage = await demoPeerContext.newPage()
+  await demoPeerPage.goto(origin)
+  await demoPeerPage.getByRole('button', { name: 'Explore Demo' }).first().click()
+  await demoPeerPage.getByRole('heading', { name: /Welcome, Demo/ }).waitFor()
+  const [demoIdentity, peerIdentity] = await Promise.all([
+    demoPage.evaluate(async () => (await fetch('/api/auth/me')).json()),
+    demoPeerPage.evaluate(async () => (await fetch('/api/auth/me')).json()),
+  ])
+  assert.notEqual(demoIdentity.user.business_id, peerIdentity.user.business_id)
+  const workflowResponse = demoPage.waitForResponse((response) => response.url().endsWith('/api/demo/workflow'))
+  await demoPage.getByRole('status').getByRole('button', { name: 'Run Demo Workflow' }).click()
+  assert.equal((await workflowResponse).status(), 200)
+  const demoAfter = await demoPage.evaluate(async () => (await fetch('/api/invoices')).json())
+  assert.equal(demoAfter.find((row) => row.number === 'HD-INV-003').outstanding, '2950.00')
+  assert.notEqual(demoBeforeOutstanding, '2950.00')
+  await demoPage.getByRole('link', { name: 'AI Copilot', exact: true }).click()
+  await demoPage.getByRole('button', { name: 'Show pending invoices', exact: true }).click()
+  await demoPage.getByText(/pending invoices/i).first().waitFor()
+  await demoPage.getByRole('link', { name: 'Business Insights', exact: true }).click()
+  await demoPage.locator('.dp-tabs').getByRole('link', { name: 'Reports', exact: true }).click()
+  await demoPage.getByRole('heading', { name: 'Daily Business Report', exact: true }).waitFor()
+  const demoBeforeReset = demoIdentity.user.business_id
+  await demoPage.getByRole('status').getByRole('button', { name: 'Reset Demo' }).click()
+  await demoPage.getByRole('heading', { name: /Welcome, Demo/ }).waitFor()
+  const demoAfterReset = await demoPage.evaluate(async () => (await fetch('/api/auth/me')).json())
+  assert.notEqual(demoBeforeReset, demoAfterReset.user.business_id)
+  await demoPage.getByRole('status').getByRole('button', { name: 'Exit Demo' }).click()
+  await demoPage.getByRole('heading', { name: /Stop chasing payments/ }).waitFor()
+  await demoPeerContext.close()
+  demoPeerContext = null
+  await demoContext.close()
+  demoContext = null
+
   await page.getByRole('link', { name: 'Get Started Free', exact: true }).first().click()
   signupEmail = randomUUID() + '@example.invalid'
   await page.getByLabel('Full name').fill('Browser Owner')
@@ -432,6 +485,8 @@ try {
     'Browser PASS: six-worker Excel import, editing, manual worker, campaign, payroll, assistant, mobile Workforce, landing, signup, manual invoice, partial payment, evidence download, settings, mobile layout, Razorpay gateway UI, and universal multi-file upload.',
   )
 } finally {
+  await demoPeerContext?.close().catch(() => {})
+  await demoContext?.close().catch(() => {})
   await browser?.close()
   await new Promise((ok) => server.close(ok))
   if (signupEmail) await query('DELETE FROM users WHERE email=?', [signupEmail])

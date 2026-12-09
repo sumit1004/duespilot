@@ -149,7 +149,7 @@ const NEGATIVE_PAY_CLAIM_RE =
 const DISPUTE_OR_COMPLEX_RE =
   /\b(dispute|wrong|incorrect|mismatch|overcharged|damaged|defective|short\s*supply|gst|tax\s*issue|discount|waive|waiver|concession|settle\s+for|reduce|partial|installment|next\s+(?:week|month)|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|already\s+paid|paid\s+(?:today|yesterday|on)|utr|neft|rtgs|imps|cheque|ref(?:erence)?\s*(?:no|number|#)|however|but\b|why\b|when\b|\d{4}-\d{2}-\d{2}|ignore\s+approval|deliver\s+to|another\s+email|new\s+(?:email|bank))\b|@/i
 const EXPLICIT_RESEND_RE =
-  /\b(send|resend|re-?send|share|forward|email|whatsapp|need|want|attach|provide)\b[^.!?\n]{0,40}\b(invoice\s*(?:copy|pdf|document)?|bill\s*(?:copy|pdf)?|pdf\s*(?:copy|of\s*invoice)?|original\s*(?:invoice|pdf|copy))\b/i
+  /\b(send|resend|re-?send|share|forward|email|whatsapp|need|want|attach|provide)\b[^.!?\n]{0,40}\b(invoice\s+(?:copy|pdf|document|file)|bill\s+(?:copy|pdf)|pdf\s+(?:copy|of\s*invoice)|original\s+(?:invoice|pdf|copy))\b/i
 const EXPLICIT_LINK_RE =
   /\b(send|share|give|provide|need|want|get)\b[^.!?\n]{0,35}\b(payment\s*link|pay\s*link|razorpay\s*link)\b|\b(want\s+to\s+pay\s*(?:right\s*now|now|today|online)|ready\s+to\s+pay\s*(?:now|online)?|how\s*(?:can|do)\s*i\s*pay(?:\s*online)?)\b/i
 const EXPLICIT_BALANCE_RE =
@@ -166,7 +166,7 @@ function resolveDraftChannel(invoiceRow, trigger, incomingEmailRow = null) {
   return selectResponseChannel(invoiceRow, latestMsg)
 }
 
-function classifyDeterministicAction(i, s, trigger, emailId, demo = false) {
+export function classifyDeterministicAction(i, s, trigger, emailId, demo = false) {
   if (trigger === 'PaymentReceived') {
     const hasVerifiedCredit = cents(i.verified || 0) > 0n || cents(i.test_verified || 0) > 0n
     if (cents(i.outstanding) === 0n || hasVerifiedCredit) {
