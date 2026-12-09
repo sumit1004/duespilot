@@ -25,13 +25,19 @@ function App() {
     [toast, setToast] = useState(null),
     timer = useRef(),
     loc = useLocation()
-  const load = () =>
-    api('/auth/me')
+  const authLoad = useRef(0)
+  const load = () => {
+    const request = ++authLoad.current
+    return api('/auth/me')
       .then((r) => {
+        if (request !== authLoad.current) return
         setUser(r.user)
         error('')
       })
-      .catch((e) => error(e.message))
+      .catch((e) => {
+        if (request === authLoad.current) error(e.message)
+      })
+  }
   useEffect(() => {
     if (loc.pathname === '/attendance') return
     load()
@@ -44,6 +50,13 @@ function App() {
     clearTimeout(timer.current)
     timer.current = setTimeout(() => setToast(null), 8000)
   }
+  useEffect(() => {
+    const message = sessionStorage.getItem('duespilot.demo.notice')
+    if (message) {
+      sessionStorage.removeItem('duespilot.demo.notice')
+      notify(message)
+    }
+  }, [])
   return (
     <AppContext.Provider value={{ user, setUser, notify }}>
       <Routes>

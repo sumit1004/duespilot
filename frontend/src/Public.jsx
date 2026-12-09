@@ -18,6 +18,7 @@ import {
 import { Brand, Field, Notice, Button, api, useApp } from './common'
 export function Landing() {
   const nav = useNavigate(),
+    { setUser } = useApp(),
     [menu, setMenu] = useState(false),
     [demoBusy, setDemoBusy] = useState(false),
     [demoError, setDemoError] = useState('')
@@ -25,7 +26,9 @@ export function Landing() {
     setDemoBusy(true)
     setDemoError('')
     try {
-      await api('/demo/enter', 'POST', {})
+      const r = await api('/demo/enter', 'POST', {})
+      if (!r?.user?.demo || !r.demoMode) throw new Error('Demo authorization was not confirmed.')
+      setUser(r.user)
       nav('/app/overview')
     } catch (e) {
       setDemoError(e.message)

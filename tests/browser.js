@@ -54,8 +54,20 @@ try {
     if (m.type() === 'error') errors.push(m.text())
   })
   await demoPage.goto(origin)
+  const entryResponse = demoPage.waitForResponse((response) => response.url().endsWith('/api/demo/enter') && response.request().method() === 'POST')
   await demoPage.getByRole('button', { name: 'Explore Demo' }).first().click()
-  await demoPage.getByRole('heading', { name: /Welcome, Demo/ }).waitFor()
+  const entry = await entryResponse
+  const entryBody = await entry.json().catch(() => ({}))
+  assert.equal(entry.status(), 200, `Demo entry failed: HTTP ${entry.status()} ${String(entryBody.error || '').slice(0, 180)} URL=${demoPage.url()}`)
+  assert.equal(entryBody.user?.demo, true, `Demo entry returned no authorized demo profile at ${demoPage.url()}`)
+  const authProfile = await demoPage.evaluate(async () => (await fetch('/api/auth/me')).json())
+  assert.equal(authProfile.user?.demo, true, `Demo cookie was not recognized at ${demoPage.url()}`)
+  try {
+    await demoPage.getByRole('heading', { name: /Welcome, Demo/ }).waitFor()
+  } catch (error) {
+    const visible = await demoPage.locator('[role="alert"], .notice.bad').allTextContents()
+    throw new Error(`Demo dashboard navigation failed at ${demoPage.url()}: ${visible.join(' | ').slice(0, 300)}; ${error.message}`, { cause: error })
+  }
   await demoPage.getByRole('status').getByText('Demo Mode — Sample data. No real messages or payments.').waitFor()
   const demoBefore = await demoPage.evaluate(async () => (await fetch('/api/invoices')).json())
   assert.equal(demoBefore.length, 9)
@@ -66,7 +78,9 @@ try {
   demoPeerContext = await browser.newContext({ viewport: { width: 390, height: 844 } })
   const demoPeerPage = await demoPeerContext.newPage()
   await demoPeerPage.goto(origin)
+  const peerEntryResponse = demoPeerPage.waitForResponse((response) => response.url().endsWith('/api/demo/enter') && response.request().method() === 'POST')
   await demoPeerPage.getByRole('button', { name: 'Explore Demo' }).first().click()
+  assert.equal((await peerEntryResponse).status(), 200)
   await demoPeerPage.getByRole('heading', { name: /Welcome, Demo/ }).waitFor()
   const [demoIdentity, peerIdentity] = await Promise.all([
     demoPage.evaluate(async () => (await fetch('/api/auth/me')).json()),
